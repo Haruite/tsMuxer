@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef LPCM_STREAM_READER_H_
 #define LPCM_STREAM_READER_H_
 
@@ -56,6 +57,14 @@ class LPCMStreamReader final : public SimplePacketizerReader
     void setFirstFrame(const bool value) { m_firstFrame = value; }
     bool beforeFileCloseEvent(File& file) override;
     void setHeadersType(LPCMHeaderType value);
+    // Decode a complete HDMV audio frame with the same channel ordering as a regular demux.
+    int demuxFrame(uint8_t* data, uint8_t* end, int& offset)
+    {
+        // The caller reuses the same memory for each new PES.
+        m_lastChannelRemapPos = nullptr;
+        int skip = 0;
+        return decodeFrame(data, end, skip, offset);
+    }
     // Why a disc or a TS cannot take the speaker layout of the WAV (planBdLayout), a sentence without the advice that
     // follows it, which names the output; empty when it can. A demux and a Matroska output keep the WAV's own channels
     // and take it.

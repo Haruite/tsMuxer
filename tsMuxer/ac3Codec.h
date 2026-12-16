@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef AC3_CODEC_H_
 #define AC3_CODEC_H_
 
@@ -17,6 +18,8 @@ class AC3Codec
     // The length of the AC-3 or E-AC-3 frame whose sync word is at p, from its header alone; 0 when p does not hold
     // one or the header is not all there.
     static int frameSizeAt(const uint8_t* p, const uint8_t* end);
+    // An aligned PES with the size of the previous frame. Keep changes only if the original CRC agrees.
+    static bool restoreFrameHeader(uint8_t* frame, int length, const uint8_t* previous);
 
     enum class AC3State
     {

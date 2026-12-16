@@ -1,0 +1,1234 @@
+// Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
+#include "playlistDemux.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+
+#include <fs/directory.h>
+#include <fs/systemlog.h>
+#include <fs/textfile.h>
+
+#include "encryptedInput.h"
+#include "metaDemuxer.h"
+#include "muxerManager.h"
+#include "pesPacket.h"
+#include "vodCoreException.h"
+#include "vod_common.h"
+
+namespace playlist
+{
+namespace
+{
+using Type = StreamType;
+using Slot = std::pair<string, int>;
+using Entry = const MPLSStreamInfo*;
+using Table = std::map<Slot, Entry>;
+using Tables = vector<Table>;
+using std::to_string;
+constexpr int64_t CLOCK = 90000;
+constexpr int64_t UNSET = -1;
+
+// The PiP PG entries follow the primary PG entries on disk, before IG.
+constexpr const char* CATEGORIES[] = {"video", "audio", "pg", "ig", "secondary-audio", "secondary-video", "pip-pg",
+                                      "dv"};
+constexpr int ORDER[] = {0, 1, 2, 6, 3, 4, 5, 7};
+
+Tables tables(const MPLSParser& parser)
+{
+    Tables all(parser.m_playItems.size());
+    for (size_t i = 0; i < all.size(); ++i)
+    {
+        const auto& streams = parser.streamsForItem(i);
+        const auto& counts = parser.stnTable(i).counts;
+        size_t index = 0;
+        for (int category : ORDER)
+            for (int n = 1; n <= counts[category] && index < streams.size(); ++n)
+                all[i].emplace(Slot{CATEGORIES[category], n}, &streams[index++]);
+    }
+    return all;
+}
+
+string codecName(const Type type)
+{
+    switch (type)
+    {
+    case Type::VIDEO_MPEG2: return "mpeg2video";
+    case Type::VIDEO_H264: return "h264";
+    case Type::VIDEO_MVC: return "mvc";
+    case Type::VIDEO_H265: return "hevc";
+    case Type::VIDEO_VC1: return "vc1";
+    case Type::AUDIO_AC3: return "ac3";
+    case Type::AUDIO_EAC3:
+    case Type::AUDIO_EAC3_SECONDARY: return "eac3";
+    case Type::AUDIO_TRUE_HD: return "truehd";
+    case Type::AUDIO_DTS: return "dts";
+    case Type::AUDIO_DTS_HD: return "dts_hd";
+    case Type::AUDIO_DTS_HD_MA: return "dts_hd_ma";
+    case Type::AUDIO_DTS_HD_SECONDARY: return "dts_express";
+    case Type::AUDIO_LPCM: return "pcm_bluray";
+    case Type::SUB_PGS: return "pgs";
+    case Type::SUB_IGS: return "igs";
+    case Type::SUB_TGS: return "textst";
+    default: return "unknown";
+    }
+}
+
+vector<int64_t> positions(const MPLSParser& parser)
+{
+    vector<int64_t> pos{0};
+    for (const auto& item : parser.m_playItems)
+    {
+        if (item.OUT_time < item.IN_time)
+            THROW(ERR_SOURCE, "Invalid IN/OUT of PlayItem " << pos.size())
+        pos.push_back(pos.back() + 2LL * (item.OUT_time - item.IN_time));
+    }
+    return pos;
+}
+
+string pathOf(const string& playlist, const string& clip)
+{
+    if (clip.size() != 5 || clip.find_first_not_of("0123456789") != string::npos)
+        THROW(ERR_SOURCE, "Invalid Blu-ray clip name in " << playlist)
+    return METADemuxer::mplsTrackToFullName(playlist, clip);
+}
+
+int64_t subStart(const MPLSParser& parser, const vector<int64_t>& pos, const MPLSSubPlayItem& sub)
+{
+    if (sub.syncPlayItem < 0 || static_cast<size_t>(sub.syncPlayItem) >= parser.m_playItems.size() ||
+        sub.OUT_time <= sub.IN_time)
+        THROW(ERR_SOURCE, "Invalid SubPlayItem timing or sync_PlayItem_id")
+    return pos[sub.syncPlayItem] +
+           2LL * (static_cast<int64_t>(sub.syncStart) - parser.m_playItems[sub.syncPlayItem].IN_time);
+}
+
+string conflict(const M2TSStreamInfo& a, const M2TSStreamInfo& b)
+{
+    const auto changed = [](int x, int y) { return x && y && x != y; };
+    if (a.stream_coding_type != b.stream_coding_type)
+        return "stream type changes from " + codecName(a.stream_coding_type) + " to " + codecName(b.stream_coding_type);
+    if (changed(a.video_format, b.video_format) || changed(a.frame_rate_index, b.frame_rate_index))
+        return "video format or frame rate changes";
+    if (changed(a.audio_presentation_type, b.audio_presentation_type) ||
+        changed(a.sampling_frequency_index, b.sampling_frequency_index))
+        return "channel format or sample rate changes";
+    if (changed(a.character_code, b.character_code))
+        return "text character set changes";
+    return {};
+}
+
+void describeStream(Value& v, const M2TSStreamInfo& stream)
+{
+    v.number("pid", stream.streamPID).number("streamType", static_cast<int>(stream.stream_coding_type))
+        .text("codec", codecName(stream.stream_coding_type)).text("language", stream.language_code);
+    if (isVideoStreamType(stream.stream_coding_type))
+        v.number("videoFormat", stream.video_format).number("frameRateIndex", stream.frame_rate_index);
+    if (isAudioStreamType(stream.stream_coding_type))
+        v.number("audioPresentationType", stream.audio_presentation_type)
+            .number("sampleRateIndex", stream.sampling_frequency_index);
+    if (stream.stream_coding_type == Type::SUB_TGS)
+        v.number("characterCode", stream.character_code);
+}
+
+// A single small probe covers all TrueHD PIDs in this clip. No decision is
+// reported for a PID with too few packets in the probe.
+std::map<int, int> coreProbe(const string& name)
+{
+    File file;
+    std::map<int, int> cores;
+    if (!file.open(name.c_str(), File::ofRead))
+        return cores;
+    vector<uint8_t> bytes(192 * 4096);
+    const int n = file.read(bytes.data(), static_cast<uint32_t>(bytes.size()));
+    for (int i = 0; i + 192 <= n; i += 192)
+    {
+        auto* ts = reinterpret_cast<TSPacket*>(bytes.data() + i + 4);
+        if (ts->syncByte != 0x47 || !ts->payloadStart || !ts->dataExists || ts->getHeaderSize() > 171)
+            continue;
+        const auto* p = bytes.data() + i + 4 + ts->getHeaderSize();
+        const int header = 9 + p[8];
+        if (header > 188 - ts->getHeaderSize() || memcmp(p, "\0\0\1", 3))
+            continue;
+        if (p[3] == 0xbd && header + 8 <= 188 - ts->getHeaderSize() &&
+            !memcmp(p + header + 4, "\xf8\x72\x6f\xba", 4))
+            cores[ts->getPID()] = 41;
+        if (p[3] != 0xfd || !(p[7] & 1) || header < 12 || p[header - 2] != 0x81)
+            continue;
+        int& count = cores[ts->getPID()];
+        if (p[header - 1] == 0x76)
+            count = -1;
+        else if (p[header - 1] == 0x72 && count >= 0)
+            ++count;
+    }
+    return cores;
+}
+
+int64_t integer(const string& value, const string& key)
+{
+    int64_t n = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), n);
+    if (result.ec != std::errc() || result.ptr != value.data() + value.size() || n < 0)
+        THROW(ERR_USAGE, "Invalid " << key << " value '" << value << "'. Expected a nonnegative integer.")
+    return n;
+}
+
+int indexOf(const string& s, const string& key, int max)
+{
+    const int64_t n = integer(s, key);
+    if (!n || n > max)
+        THROW(ERR_USAGE, key << " must be in 1.." << max)
+    return static_cast<int>(n);
+}
+
+std::pair<string, string> option(const string& token)
+{
+    const auto eq = token.find('=');
+    return {trimStr(token.substr(0, eq)), eq == string::npos ? "" : unquoteStr(trimStr(token.substr(eq + 1)))};
+}
+
+void ranges(const string& text, Request& req)
+{
+    size_t at = 0;
+    for (;;)
+    {
+        const auto sep = text.find_first_of(",;", at);
+        const string value = trimStr(text.substr(at, sep - at));
+        const auto mid = value.find_first_of(":-");
+        if (mid == string::npos)
+            THROW(ERR_USAGE, "Expected --playlist-ranges=start:end[,start:end...] in 90 kHz ticks")
+        req.ranges.push_back({integer(trimStr(value.substr(0, mid)), "range start"),
+                              integer(trimStr(value.substr(mid + 1)), "range end")});
+        if (sep == string::npos)
+            break;
+        at = sep + 1;
+    }
+}
+
+Selection select(const vector<string>& fields, Request& req)
+{
+    if (fields.size() < 3)
+        THROW(ERR_USAGE, "A playlist demux line needs a codec, a playlist and track= or stn=")
+    Selection sel;
+    sel.codec = trimStr(fields[0]);
+    const string path = unquoteStr(trimStr(fields[1]));
+    const auto ext = strToLowerCase(extractFileExt(path));
+    if (ext != "mpls" && ext != "mpl")
+        THROW(ERR_USAGE, "Playlist demux requires an MPLS source, got " << path)
+    if (!req.source.empty() && path != req.source)
+        THROW(ERR_USAGE, "All tracks of a playlist demux must name the same playlist.")
+    req.source = path;
+    for (size_t i = 2; i < fields.size(); ++i)
+    {
+        const auto [key, value] = option(fields[i]);
+        if (key.empty())
+            continue;
+        if (!sel.params.emplace(key, value).second)
+            THROW(ERR_USAGE, "Duplicate playlist track option " << key)
+        if (key == "track")
+            sel.pid = indexOf(value, key, 8190);
+        else if (key == "stn")
+        {
+            const auto colon = value.find(':');
+            sel.category = strToLowerCase(value.substr(0, colon));
+            if (colon == string::npos || (std::find(std::begin(CATEGORIES), std::end(CATEGORIES), sel.category) ==
+                                         std::end(CATEGORIES) && sel.category != "textst"))
+                THROW(ERR_USAGE, "Unknown STN selector '" << value << "'. Use stn=audio:1, for example.")
+            sel.number = indexOf(value.substr(colon + 1), key, 255);
+        }
+        else if (key == "angle")
+        {
+            const int angle = indexOf(value, key, 255);
+            if (req.angle != 1 && req.angle != angle)
+                THROW(ERR_USAGE, "The tracks must use one playlist angle.")
+            req.angle = angle;
+        }
+        else if (key != "lang" && key != "timeshift" && key != "fps" && key != "keep-text" && key != "keep-textst" &&
+                 key != "drop-ac3-core" && key != "down-to-ac3" && key != "down-to-dts" && key != "w64" &&
+                 key != "no-truehd-repair" && key != "no-audio-repair" && key != "secondary" &&
+                 key != "no-forced-track")
+            THROW(ERR_USAGE, "Unsupported playlist demux track option " << key)
+    }
+    if ((sel.pid != 0) == (sel.number != 0))
+        THROW(ERR_USAGE, "Select exactly one of track=PID and stn=category:number on each line.")
+    return sel;
+}
+}  // namespace
+
+string Selection::label() const
+{
+    return pid ? "track_" + to_string(pid) : category + "_" + to_string(number);
+}
+
+bool parseRequest(const string& meta, Request& req)
+{
+    TextFile file(meta.c_str(), File::ofRead);
+    string line;
+    vector<vector<string>> tracks;
+    vector<std::pair<string, string>> opts;
+    bool selected = false;
+    for (file.readLine(line); !line.empty(); file.readLine(line))
+    {
+        line = trimStr(line);
+        if (line.empty() || line.front() == '#')
+            continue;
+        if (strStartWith(line, "MUXOPT"))
+        {
+            for (const auto& token : splitQuotedStr(MuxerManager::muxOptLine(line).c_str(), ' '))
+            {
+                const auto [key, value] = option(token);
+                if (key.empty() || key == "MUXOPT")
+                    continue;
+                if (key == "--playlist-start" || key == "--playlist-end" || key == "--playlist-range" ||
+                    key == "--playlist-ranges" || key == "--demux-result")
+                    selected = true;
+                opts.emplace_back(key, value);
+            }
+        }
+        else
+        {
+            auto& fields = tracks.emplace_back(splitQuotedStr(line.c_str(), ','));
+            for (size_t i = 2; i < fields.size(); ++i)
+                selected |= option(fields[i]).first == "stn";
+        }
+    }
+    if (!selected)
+        return false;
+    int64_t start = UNSET, end = UNSET;
+    for (const auto& [key, value] : opts)
+    {
+        if (key == "--playlist-start" || key == "--playlist-end")
+        {
+            auto& t = key == "--playlist-start" ? start : end;
+            if (t != UNSET)
+                THROW(ERR_USAGE, "Duplicate " << key << ". Use --playlist-ranges for multiple intervals.")
+            t = integer(value, key);
+        }
+        else if (key == "--playlist-range" || key == "--playlist-ranges")
+            ranges(value, req);
+        else if (key == "--demux-result")
+            req.report = value;
+        else if (key == "--ffmpeg")
+            req.ffmpeg = value;
+        else if (key == "--no-chapters")
+            req.chapters = false;
+        else if (key == "--cut-pictures" && (value == "cover" || value == "inside"))
+            req.inside = value == "inside";
+        else if (key != "--demux" && !(key == "--playlist-clips" && value == "played"))
+            THROW(ERR_USAGE, "Unsupported playlist demux option " << key)
+    }
+    if (!req.ranges.empty() && (start >= 0 || end >= 0))
+        THROW(ERR_USAGE, "Do not mix --playlist-start/--playlist-end with --playlist-ranges.")
+    if (req.ranges.empty())
+        req.ranges.push_back({start < 0 ? 0 : start, end});
+    if (req.report.empty())
+        req.report = "result.json";
+    std::set<string> labels;
+    for (const auto& fields : tracks)
+    {
+        const auto& sel = req.tracks.emplace_back(select(fields, req));
+        if (!labels.insert(sel.label()).second)
+            THROW(ERR_USAGE, "Duplicate selection " << sel.label())
+    }
+    if (req.tracks.empty())
+        THROW(ERR_USAGE, "No playlist tracks selected.")
+    return true;
+}
+
+void describe(Value& doc, const MPLSParser& parser, const string& path)
+{
+    const auto entries = tables(parser);
+    const auto pos = positions(parser);
+    std::map<Slot, Entry> slots;
+    std::map<string, std::map<int, int>> cores;
+    doc.number("timeBase", CLOCK).number("playlistDuration", pos.back());
+    auto& clips = doc.list("playItems");
+    std::map<string, std::map<int, CLPIStreamInfo>> physical;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        const auto& item = parser.m_playItems[i];
+        const string file = pathOf(path, item.fileName);
+        auto& clip = clips.addObject();
+        clip.number("playItem", i).text("clip", item.fileName).number("start", pos[i]).number("end", pos[i + 1])
+            .number("in", 2LL * item.IN_time).number("out", 2LL * item.OUT_time)
+            .number("connectionCondition", item.connection_condition).flag("missingFile", !fileExists(file));
+        std::set<int> named;
+        for (const auto& [key, s] : entries[i])
+        {
+            slots.emplace(key, s);
+            if (!parser.isInMainClip(*s))
+                continue;
+            named.insert(s->streamPID);
+            if (s->stream_coding_type == Type::AUDIO_TRUE_HD && !cores.count(file))
+                cores[file] = coreProbe(file);
+        }
+        if (!physical.count(file))
+        {
+            CLPIParser info;
+            const string clpi = METADemuxer::findBluRayFile(extractFileDir(file), "CLIPINF", item.fileName + ".clpi");
+            if (!clpi.empty() && info.parse(clpi.c_str()))
+                physical[file].swap(info.m_streamInfo);
+            else
+                physical[file] = {};
+        }
+        for (const auto& [pid, s] : physical.at(file))
+            if (!named.count(pid))
+                describeStream(clip.list("hiddenStreams").addObject(), s);
+    }
+    auto& logical = doc.list("logicalTracks");
+    for (const auto& [key, base] : slots)
+    {
+        auto& track = logical.addObject();
+        track.text("category", key.first).number("number", key.second)
+            .text("codec", codecName(base->stream_coding_type)).text("language", base->language_code);
+        auto& list = track.list("occurrences");
+        int hasCore = 0;
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            auto& o = list.addObject();
+            o.number("playItem", i);
+            auto it = entries[i].find(key);
+            if (it == entries[i].end())
+            {
+                o.nullValue("pid").text("reason", "not declared in this STN table");
+                continue;
+            }
+            const auto& stream = *it->second;
+            describeStream(o, stream);
+            const string reason = conflict(*base, stream);
+            if (!reason.empty())
+                o.text("conflict", reason);
+            if (!parser.isInMainClip(stream))
+            {
+                o.number("subPath", stream.refSubPathId).number("subClip", stream.refSubClipId);
+                if (static_cast<size_t>(stream.refSubPathId) >= parser.m_subPaths.size())
+                    o.text("reason", "missing SubPath");
+            }
+            if (stream.stream_coding_type == Type::AUDIO_TRUE_HD)
+            {
+                const int n = cores[pathOf(path, parser.m_playItems[i].fileName)][stream.streamPID];
+                if (n < 0 || n > 40)
+                {
+                    o.flag("hasAc3Core", n < 0);
+                    if (n < 0 || !hasCore)
+                        hasCore = n < 0 ? 1 : -1;
+                }
+                else
+                    o.nullValue("hasAc3Core");
+            }
+            if (isVideoStreamType(stream.stream_coding_type))
+                o.number("dynamicRange", stream.dynamicRange);
+            if (key.first == "dv")
+                if (auto bl = entries[i].find({"video", 1}); bl != entries[i].end())
+                    o.number("basePid", bl->second->streamPID);
+        }
+        if (hasCore)
+            track.flag("hasAc3Core", hasCore > 0);
+        else if (base->stream_coding_type == Type::AUDIO_TRUE_HD)
+            track.nullValue("hasAc3Core");
+    }
+    auto& paths = doc.list("subPaths");
+    for (size_t i = 0; i < parser.m_subPaths.size(); ++i)
+    {
+        const auto& sp = parser.m_subPaths[i];
+        auto& sub = paths.addObject();
+        sub.number("subPath", i).number("type", sp.type);
+        for (size_t j = 0; j < sp.items.size(); ++j)
+        {
+            const auto& item = sp.items[j];
+            auto& o = sub.list("items").addObject();
+            o.number("subPlayItem", j).number("syncPlayItem", item.syncPlayItem)
+                .number("syncStart", 2LL * item.syncStart)
+                .number("in", 2LL * item.IN_time).number("out", 2LL * item.OUT_time);
+            for (const auto& name : sp.subClips.at(j))
+                o.list("clips").addText(name);
+            if (static_cast<size_t>(item.syncPlayItem) < entries.size() && item.OUT_time > item.IN_time)
+                o.number("start", subStart(parser, pos, item));
+            else
+                o.text("reason", "invalid SubPlayItem timing");
+        }
+    }
+}
+
+namespace
+{
+struct KeyTime
+{
+    int64_t key = -1, shown = -1, before = -1;
+};
+
+struct Index
+{
+    int videoPid = -1;
+    int64_t first = -1, last = -1;
+    vector<ClipEntryPoint> keys;
+    std::map<size_t, KeyTime> times;
+    CLPIParser info;
+    bool exists = false;
+    string file;
+    explicit Index(const string& path) : file(path)
+    {
+        exists = fileExists(file);
+        const string name =
+            METADemuxer::findBluRayFile(extractFileDir(file), "CLIPINF", extractFileName(file) + ".clpi");
+        if (name.empty())
+            return;
+        if (info.parse(name.c_str()))
+        {
+            first = 2LL * info.presentation_start_time;
+            last = 2LL * info.presentation_end_time;
+        }
+        if (!readClipEntryPoints(name, videoPid, keys))
+            keys.clear();
+    }
+
+    const KeyTime& at(size_t i)
+    {
+        if (auto it = times.find(i); it != times.end())
+            return it->second;
+        KeyTime t;
+        if (!METADemuxer::keyPictureTimes(file, videoPid, keys[i], t.key, t.shown, t.before))
+            THROW(ERR_SOURCE, "Cannot verify CLPI entry at SPN " << keys[i].spn << " of " << file)
+        return times.emplace(i, t).first->second;
+    }
+
+    // EP_map discards nine PTS bits. Resolve only ambiguous edges against PES.
+    size_t boundary(int64_t pts, bool ceil)
+    {
+        const auto it = std::lower_bound(keys.begin(), keys.end(), pts & ~int64_t{511},
+                                         [](const auto& k, int64_t t) { return k.pts < t; });
+        size_t i = static_cast<size_t>(it - keys.begin());
+        while (i < keys.size() && keys[i].pts <= pts && at(i).key < pts)
+            ++i;
+        if (!ceil && i > 0 && (i == keys.size() || keys[i].pts > pts || at(i).key > pts))
+            --i;
+        return i;
+    }
+
+    void bounds(Span& span, const bool inside)
+    {
+        span.firstInClip = first >= 0 && span.in <= first + 2;
+        span.lastInClip = last > 0 && span.out >= last - 2;
+        span.videoStart = span.in;
+        span.videoEnd = span.out;
+        if (!exists || span.type == Type::SUB_TGS)
+            return;
+        const bool video = isVideoStreamType(span.type);
+        if (keys.empty())
+        {
+            if (video && (!span.firstInClip || !span.lastInClip))
+                THROW(ERR_SOURCE, "No CLPI video entry points for a safe cut of " << file)
+            return;
+        }
+        const size_t a = span.firstInClip ? 0 : boundary(span.in, inside && video && !span.continuesPrevious);
+        const size_t b = span.lastInClip ? keys.size() : boundary(span.out, !inside || !video || span.continuedByNext);
+        if (video)
+        {
+            if (a >= b || a >= keys.size())
+                THROW(ERR_SOURCE, "No complete video access interval in this range of " << file)
+            if (!span.firstInClip && !span.continuesPrevious)
+                span.videoStart = at(a).key;
+            if (!span.continuedByNext)
+            {
+                if (b < keys.size())
+                    span.videoEnd = at(b).key;
+                else if (last > 0)
+                    span.videoEnd = last;
+            }
+        }
+        // Allow pre-roll for audio and graphics multiplexed before the video.
+        if (a > 2)
+            span.readFirst = static_cast<int64_t>(keys[a - 2].spn) * 192;
+        if (b < keys.size())
+        {
+            size_t stop = b;
+            while (stop < keys.size() && keys[stop].pts < keys[b].pts + 2 * CLOCK)
+                ++stop;
+            if (stop < keys.size())
+                span.readEnd = static_cast<int64_t>(keys[stop].spn) * 192;
+        }
+    }
+};
+
+using Indexes = std::map<string, Index>;
+struct Track
+{
+    vector<Piece> parts;
+    vector<Interval> gaps;
+    string error;
+};
+
+Entry selected(const MPLSParser& parser, const Table& table, const Selection& sel)
+{
+    if (sel.pid || sel.category == "textst")
+    {
+        int texts = 0;
+        for (const auto& [slot, entry] : table)
+        {
+            if (sel.pid && entry->streamPID == sel.pid && parser.isInMainClip(*entry))
+                return entry;
+            if (!sel.pid && entry->stream_coding_type == Type::SUB_TGS && ++texts == sel.number)
+                return entry;
+        }
+        return nullptr;
+    }
+    auto it = table.find({sel.category, sel.number});
+    return it == table.end() ? nullptr : it->second;
+}
+
+void attributes(Span& span, const M2TSStreamInfo& entry)
+{
+    span.pid = entry.streamPID;
+    span.type = entry.stream_coding_type;
+    span.language = entry.language_code;
+    span.charset = entry.character_code;
+    const bool video = isVideoStreamType(span.type);
+    span.format = video ? entry.video_format : entry.audio_presentation_type;
+    span.rate = video ? entry.frame_rate_index : entry.sampling_frequency_index;
+}
+
+void plan(Track& track, const Selection& sel, const Request& req, const Interval& range, const MPLSParser& parser,
+          const Tables& entries, const vector<int64_t>& pos, Indexes& indexes)
+{
+    vector<Span> spans;
+    std::set<std::pair<int, size_t>> subItems;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        const auto* stream = selected(parser, entries[i], sel);
+        if (stream && !parser.isInMainClip(*stream))
+        {
+            const int ref = stream->refSubPathId;
+            if (static_cast<size_t>(ref) >= parser.m_subPaths.size())
+                THROW(ERR_SOURCE, "Invalid SubPath " << ref << " in PlayItem " << i)
+            const auto& sub = parser.m_subPaths[ref];
+            for (size_t j = 0; j < sub.items.size(); ++j)
+            {
+                const auto& item = sub.items[j];
+                const auto origin = subStart(parser, pos, item);
+                const auto a = (std::max)(range.start, origin);
+                const auto b = (std::min<int64_t>)(range.end, origin + 2LL * (item.OUT_time - item.IN_time));
+                if (a >= b || !subItems.emplace(ref, j).second)
+                    continue;
+                const auto* atSync = selected(parser, entries.at(item.syncPlayItem), sel);
+                const auto* mapped = atSync && atSync->refSubPathId == ref ? atSync : stream;
+                if (static_cast<size_t>(mapped->refSubClipId) >= sub.subClips.at(j).size())
+                    THROW(ERR_SOURCE, "Missing clip entry in SubPath " << ref << ", SubPlayItem " << j)
+                Span& span = spans.emplace_back();
+                span.item = item.syncPlayItem;
+                span.subPath = ref;
+                span.subItem = static_cast<int>(j);
+                span.file = pathOf(req.source, sub.subClips[j][mapped->refSubClipId]);
+                attributes(span, *mapped);
+                span.start = a;
+                span.end = b;
+                span.in = 2LL * item.IN_time + a - origin;
+                span.out = span.in + b - a;
+            }
+            continue;
+        }
+        const auto a = (std::max)(range.start, pos[i]);
+        const auto b = (std::min)(range.end, pos[i + 1]);
+        if (a >= b || (!stream && !sel.pid))
+            continue;
+        const auto& item = parser.m_playItems[i];
+        const string path = pathOf(req.source, item.fileName);
+        const M2TSStreamInfo* info = stream;
+        if (!info)
+        {
+            const auto& physical = indexes.try_emplace(path, path).first->second.info.m_streamInfo;
+            if (auto it = physical.find(sel.pid); it != physical.end())
+                info = &it->second;
+            else
+                continue;
+        }
+        Span& span = spans.emplace_back();
+        span.item = i;
+        span.file = path;
+        attributes(span, *info);
+        span.start = a;
+        span.end = b;
+        span.in = 2LL * item.IN_time + a - pos[i];
+        span.out = span.in + b - a;
+    }
+    std::stable_sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.start < b.start; });
+    // Two adjacent PlayItems can divide one GOP of the same clip. Only
+    // widen the outer edges. A deliberate replay keeps a separate visit.
+    for (size_t i = 1; i < spans.size(); ++i)
+    {
+        auto& before = spans[i - 1];
+        auto& after = spans[i];
+        if (before.subPath < 0 && after.subPath < 0 && before.file == after.file && before.pid == after.pid &&
+            before.end == after.start && before.out == after.in)
+            before.continuedByNext = after.continuesPrevious = true;
+    }
+    int64_t last = range.start;
+    for (auto& span : spans)
+    {
+        if (span.start < last)
+            THROW(ERR_SOURCE, "Overlapping SubPlayItems for " << sel.label())
+        if (span.start > last)
+            track.gaps.push_back({last, span.start});
+        auto& index = indexes.try_emplace(span.file, span.file).first->second;
+        const bool split = track.parts.empty() || span.start > last || span.subPath >= 0 || !index.exists ||
+                           track.parts.back().spans.back().subPath >= 0 ||
+                           !indexes.at(track.parts.back().spans.back().file).exists;
+        if (split)
+            track.parts.emplace_back();
+        auto& part = track.parts.back();
+        if (!part.spans.empty())
+        {
+            const auto& prev = part.spans.front();
+            if (span.type != prev.type || (prev.format && span.format && prev.format != span.format) ||
+                (prev.rate && span.rate && prev.rate != span.rate))
+                part.fail(span, "Incompatible stream type, format or rate at PlayItem " + to_string(span.item) +
+                                    ", PID " + to_string(span.pid));
+        }
+        if (!index.exists)
+            part.fail(span, "Source clip is missing: " + span.file);
+        else
+            try
+            {
+                index.bounds(span, req.inside);
+            }
+            catch (const VodCoreException& e)
+            {
+                part.fail(span, e.m_errStr);
+            }
+        last = span.end;
+        part.spans.push_back(std::move(span));
+    }
+    if (last < range.end)
+        track.gaps.push_back({last, range.end});
+    if (track.parts.empty() &&
+        std::none_of(entries.begin(), entries.end(), [&](const Table& t) { return selected(parser, t, sel); }))
+        track.error = "Unknown playlist track " + sel.label();
+}
+
+struct Route
+{
+    Piece* piece;
+    const Selection* choice;
+    size_t index;
+    const Span& span() const { return piece->spans[index]; }
+};
+
+struct Window
+{
+    int64_t first, end;
+    vector<Route> routes;
+};
+
+struct Input
+{
+    string file;
+    int64_t size = 0;
+    vector<Route> routes;
+    vector<Window> windows;
+    string error;
+    void prepare()
+    {
+        File source;
+        if (!fileExists(file) || !source.open(file.c_str(), File::ofRead) || !source.size(&size) || size < 192)
+        {
+            error = "Cannot read source " + file;
+            return;
+        }
+        std::stable_sort(routes.begin(), routes.end(), [](const auto& a, const auto& b)
+                         { return a.span().readFirst < b.span().readFirst; });
+        for (const auto& route : routes)
+        {
+            auto& span = route.piece->spans[route.index];
+            const auto end = span.readEnd < 0 ? size : (std::min)(size, span.readEnd);
+            span.readEnd = end;
+            if (span.readFirst >= end)
+            {
+                route.piece->fail(span, "CLPI byte range is outside " + file);
+                continue;
+            }
+            if (windows.empty() || span.readFirst > windows.back().end)
+                windows.push_back({span.readFirst, end, {}});
+            auto& w = windows.back();
+            w.end = (std::max)(w.end, end);
+            w.routes.push_back(route);
+        }
+    }
+};
+
+// One bounded assembler per physical PID, not one buffer per range or per
+// logical track. A bad PES is attributed to that PID and its consumers.
+struct Assembler
+{
+    Packet pes;
+    vector<const Route*> routes;
+    bool active = false;
+    int counter = -1;
+
+    void begin(const uint8_t* p, int n, int64_t byte)
+    {
+        active = true;
+        pes.bytes.clear();
+        pes.error.clear();
+        pes.pts = pes.dts = -1;
+        pes.expected = pes.substream = -1;
+        pes.byte = byte;
+        if (n < 6 || p[0] || p[1] || p[2] != 1)
+        {
+            pes.error = "Invalid PES start";
+            return;
+        }
+        int len = p[4] << 8 | p[5];
+        int h = 6;
+        if (p[3] != 0xbf)
+        {
+            if (n < 9 || (h = 9 + p[8]) > n || ((p[7] & 128) && h < 14) || ((p[7] & 64) && h < 19))
+            {
+                pes.error = "Invalid PES header length";
+                return;
+            }
+            const auto time = [](const uint8_t* q)
+            {
+                return (static_cast<int64_t>(q[0] & 14) << 29) | (q[1] << 22) | ((q[2] & 254) << 14) |
+                       (q[3] << 7) | (q[4] >> 1);
+            };
+            if (p[7] & 128)
+                pes.pts = time(p + 9);
+            if ((p[7] & 192) == 192)
+                pes.dts = time(p + 14);
+            if (p[3] == 0xfd && (p[7] & 1))
+            {
+                int k = h;
+                while (k > 9 && p[k - 1] == 0xff) --k;
+                if (k >= 12 && p[k - 2] == 0x81 && (p[k - 3] & 1))
+                    pes.substream = p[k - 1];
+            }
+        }
+        if (len)
+        {
+            pes.expected = len + 6 - h;
+            if (pes.expected < 0)
+                pes.error = "Invalid PES payload length";
+        }
+        append(p + h, n - h);
+    }
+
+    void append(const uint8_t* data, int n)
+    {
+        if (!active || !pes.error.empty())
+            return;
+        if (pes.expected >= 0)
+            n = (std::min)(n, pes.expected - static_cast<int>(pes.bytes.size()));
+        if (pes.bytes.size() + n > 256 * 1024 * 1024)
+        {
+            pes.error = "PES buffer overflow, one access unit exceeds 256 MiB";
+            return;
+        }
+        pes.bytes.insert(pes.bytes.end(), data, data + n);
+    }
+};
+
+struct Dispatcher
+{
+    MuxerManager& owner;
+    const Request& req;
+    string dir;
+    std::map<Piece*, std::unique_ptr<Output>> active;
+    int64_t read = 0, total = 0;
+    int progress = -1;
+
+    void discard(Piece& piece)
+    {
+        if (active.erase(&piece) && !piece.name.empty())
+            deleteFile(dir + piece.name);
+    }
+
+    template <typename Action>
+    void consume(const Route& r, Action action)
+    {
+        auto& part = *r.piece;
+        if (!part.error.empty() || part.success)
+            return;
+        try
+        {
+            auto& output = active[&part];
+            if (!output)
+                output = std::make_unique<Output>(part, *r.choice, dir, req.ffmpeg, owner);
+            action(*output);
+            return;
+        }
+        catch (const VodCoreException& e)
+        {
+            if (stopSignal())
+                throw;
+            part.fail(r.span(), e.m_errStr);
+        }
+        catch (const std::exception& e)
+        {
+            part.fail(r.span(), e.what());
+        }
+        discard(part);
+    }
+
+    void send(Assembler& a)
+    {
+        if (!a.active)
+            return;
+        auto& p = a.pes;
+        if (p.expected >= 0 && p.bytes.size() != static_cast<size_t>(p.expected) && p.error.empty())
+            p.error = "Incomplete PES payload";
+        for (const auto* route : a.routes)
+        {
+            const auto& span = route->span();
+            if (p.byte < span.readFirst || (span.readEnd >= 0 && p.byte >= span.readEnd))
+                continue;
+            consume(*route, [&](Output& out) { out.packet(route->index, p); });
+        }
+        a.active = false;
+    }
+
+    void scan(File& source, const Input& input, const Window& w)
+    {
+        if (source.seek(w.first) < 0)
+            THROW(ERR_SOURCE, "Cannot seek to " << w.first << " in " << input.file)
+        std::array<Assembler*, 8192> byPid{};
+        std::map<int, Assembler> selected;
+        for (const auto& r : w.routes)
+        {
+            const int pid = r.span().pid;
+            if (pid <= 0 || pid >= 8191)
+            {
+                r.piece->fail(r.span(), "Invalid TS PID " + to_string(pid));
+                continue;
+            }
+            byPid[pid] = &selected[pid];
+            byPid[pid]->routes.push_back(&r);
+        }
+        vector<uint8_t> data(8192 * 192);
+        for (int64_t at = w.first; at < w.end;)
+        {
+            if (stopSignal())
+                THROW(ERR_COMMON, "Playlist extraction stopped")
+            const auto bytes = static_cast<int>((std::min<int64_t>)(w.end - at, data.size()));
+            if (source.read(data.data(), bytes) != bytes || bytes % 192)
+                THROW(ERR_SOURCE, "Short M2TS read in " << input.file << " at byte " << at)
+            for (int pos = 0; pos < bytes; pos += 192)
+            {
+                const auto* p = data.data() + pos + 4;
+                if (*p != 0x47)
+                    THROW(ERR_SOURCE, "Lost M2TS sync in " << input.file << " at byte " << at + pos)
+                auto* assembler = byPid[(p[1] & 31) << 8 | p[2]];
+                if (!assembler || !(p[3] & 16))
+                    continue;
+                Assembler& a = *assembler;
+                const int skip = p[3] & 32 ? 5 + p[4] : 4;
+                const bool start = p[1] & 64;
+                if (start)
+                    send(a);
+                if (skip >= 188 || (p[1] & 128) || (p[3] & 192))
+                {
+                    a.active = true;
+                    a.pes.byte = at + pos;
+                    a.pes.error = "Invalid or scrambled TS packet";
+                    continue;
+                }
+                const int count = p[3] & 15;
+                if (start)
+                    a.begin(p + skip, 188 - skip, at + pos);
+                else if (a.active)
+                {
+                    if (a.counter >= 0 && count != (a.counter + 1) % 16)
+                        a.pes.error = "Continuity counter discontinuity in PES";
+                    a.append(p + skip, 188 - skip);
+                }
+                a.counter = count;
+                if (a.active && a.pes.expected >= 0 && a.pes.bytes.size() == static_cast<size_t>(a.pes.expected))
+                    send(a);
+            }
+            at += bytes;
+            read += bytes;
+            const int percent = static_cast<int>(99.0 * read / (std::max<int64_t>)(1, total));
+            if (percent > progress)
+            {
+                progress = percent;
+                LTRACE(LT_INFO, 2, progress << "% complete");
+            }
+        }
+        for (auto& [pid, a] : selected)
+            if (w.end == input.size || a.pes.expected >= 0)
+                send(a);
+    }
+
+    void process(Input& input)
+    {
+        try
+        {
+            if (input.error.empty() && !input.windows.empty())
+            {
+                checkEncryptedInput(input.file, true);
+                File source;
+                if (!source.open(input.file.c_str(), File::ofRead))
+                    THROW(ERR_SOURCE, "Cannot open " << input.file)
+                for (const auto& w : input.windows)
+                    scan(source, input, w);
+            }
+        }
+        catch (const VodCoreException& e)
+        {
+            if (stopSignal())
+                throw;
+            input.error = e.m_errStr;
+        }
+        for (const auto& r : input.routes)
+        {
+            auto& piece = *r.piece;
+            if (!input.error.empty())
+                piece.fail(r.span(), input.error);
+            if (!piece.error.empty())
+                discard(piece);
+            else if (r.index + 1 == piece.spans.size())
+            {
+                consume(r, [](Output& out) { out.close(); });
+                active.erase(&piece);
+                piece.success = piece.error.empty();
+            }
+        }
+    }
+};
+
+void addPart(Value& v, const FileResult& p, const vector<Span>& spans, const string& dir, int64_t origin)
+{
+    const auto& first = spans.front();
+    const auto start = p.start >= 0 ? p.start : first.start;
+    const auto end = p.end >= 0 ? p.end : spans.back().end;
+    v.number("start", start).number("end", end).text("codec", p.codec)
+        .text("sourceCodec", codecName(first.type)).number("frames", p.frames)
+        .number("samples", p.samples).number("sampleRate", p.sampleRate).number("bytes", p.bytes)
+        .number("droppedBytes", p.dropped).number("resyncs", p.resyncs).number("recoveredUnits", p.recovered)
+        .number("repairedUnits", p.repaired).number("paddedUnits", p.padded).number("unfilledUnits", p.unfilled);
+    for (const auto& problem : p.damage)
+        v.list("damage").addObject().number("playItem", problem.item).number("pid", problem.pid)
+            .number("byte", problem.byte).number("size", problem.size).text("reason", problem.reason);
+    if (p.empty)
+        v.text("status", "empty");
+    else if (p.success)
+    {
+        const int64_t delay = p.first - origin;
+        v.text("path", dir + p.name).number("firstPts", p.first).number("lastPts", p.last)
+            .number("delay", delay).number("delayMs", std::llround(delay / 90.0))
+            .number("delayFromPartStart", p.first - start)
+            .number("fileOffset", first.type == Type::SUB_TGS || first.type == Type::SUB_PGS ? start - origin : delay)
+            .text("status", p.unfilled || p.resyncs ? "partial" : "success");
+    }
+    else
+        v.text("status", "failed").text("error", p.error).number("failedPlayItem", p.failedItem)
+            .number("failedPid", p.failedPid);
+    for (const auto& s : spans)
+    {
+        if (s.start >= end || s.end <= start)
+            continue;
+        auto& o = v.list("occurrences").addObject();
+        const int64_t a = (std::max)(s.start, start), b = (std::min)(s.end, end);
+        o.number("playItem", s.item).number("pid", s.pid).text("source", s.file)
+            .number("start", a).number("end", b).number("in", a - s.offset()).number("out", b - s.offset())
+            .number("readFirstByte", s.readFirst).number("readEndByte", s.readEnd)
+            .number("pesCount", s.packets).text("language", s.language);
+        if (s.firstPts >= 0 && s.start == a && s.end == b)
+            o.number("firstSourcePts", s.firstPts).number("lastSourcePts", s.lastPts);
+        if (isVideoStreamType(s.type))
+            o.number("videoStart", s.videoStart + s.offset()).number("videoEnd", s.videoEnd + s.offset());
+        if (s.subPath >= 0)
+            o.number("subPath", s.subPath).number("subPlayItem", s.subItem).number("characterCode", s.charset);
+    }
+}
+}  // namespace
+
+void Piece::fail(const Span& span, const string& reason)
+{
+    if (!error.empty())
+        return;
+    error = reason;
+    failedItem = span.item;
+    failedPid = span.pid;
+    LTRACE(LT_WARN, 2, "Playlist demux, PlayItem " << span.item << ", PID " << span.pid << " of " << span.file
+                                                    << ": " << reason);
+}
+
+int run(Request& req, MuxerManager& owner, const string& work, const string& destination, string& json)
+{
+    MPLSParser parser;
+    if (!parser.parse(req.source.c_str()))
+        THROW(ERR_SOURCE, "Cannot read playlist " << req.source)
+    parser.selectAngle(req.angle);
+    const auto entries = tables(parser);
+    const auto pos = positions(parser);
+    const auto duration = pos.back();
+    Indexes indexes;
+    std::map<std::pair<size_t, string>, Input> inputs;
+    vector<vector<Track>> results(req.ranges.size());
+    for (size_t i = 0; i < req.ranges.size(); ++i)
+    {
+        auto& range = req.ranges[i];
+        if (range.end < 0)
+            range.end = duration;
+        if (range.end <= range.start || range.end > duration)
+            THROW(ERR_USAGE, "Invalid playlist interval " << range.start << ".." << range.end
+                            << " for duration " << duration << " ticks")
+        results[i].resize(req.tracks.size());
+        for (size_t t = 0; t < req.tracks.size(); ++t)
+        {
+            auto& result = results[i][t];
+            const auto& choice = req.tracks[t];
+            try
+            {
+                plan(result, choice, req, range, parser, entries, pos, indexes);
+            }
+            catch (const VodCoreException& e)
+            {
+                result.error = e.m_errStr;
+                result.parts.clear();
+            }
+            for (size_t j = 0; j < result.parts.size(); ++j)
+            {
+                auto& part = result.parts[j];
+                part.name = extractFileName(req.source) + "." +
+                            (req.ranges.size() > 1 ? "range_" + to_string(i + 1) + "." : "") + choice.label();
+                if (result.parts.size() > 1)
+                    part.name += ".part_" + to_string(j + 1);
+                for (size_t k = 0; k < part.spans.size(); ++k)
+                {
+                    auto& span = part.spans[k];
+                    if (!part.error.empty() && indexes.at(span.file).exists)
+                        continue;
+                    size_t visit = span.item;
+                    // Consecutive non-repeating PlayItems of one file share their byte windows.
+                    while (visit > 0 && parser.m_playItems[visit].fileName == parser.m_playItems[visit - 1].fileName &&
+                           parser.m_playItems[visit].IN_time >= parser.m_playItems[visit - 1].OUT_time)
+                        --visit;
+                    auto& input = inputs[{visit, span.file}];
+                    input.file = span.file;
+                    input.routes.push_back({&part, &choice, k});
+                }
+            }
+        }
+    }
+
+    Dispatcher reader{owner, req, closeDirPath(work), {}};
+    for (auto& [key, input] : inputs)
+    {
+        input.prepare();
+        for (const auto& w : input.windows) reader.total += w.end - w.first;
+    }
+    for (auto& [key, input] : inputs)
+        reader.process(input);
+
+    Value doc;
+    doc.number("format", 1).text("source", req.source).number("timeBase", CLOCK)
+        .number("duration", duration).number("readBytes", reader.read);
+    int64_t windows = 0;
+    bool failed = false, partial = false, any = false;
+    doc.list("reads");
+    for (const auto& [key, input] : inputs)
+    {
+        if (!input.error.empty())
+        {
+            doc.list("sourceErrors").addObject().text("path", input.file).text("error", input.error);
+            failed = true;
+        }
+        for (const auto& w : input.windows)
+        {
+            ++windows;
+            doc.list("reads").addObject().text("path", input.file)
+                .number("firstByte", w.first).number("endByte", w.end);
+        }
+    }
+    doc.number("readWindows", windows);
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        const auto& range = req.ranges[i];
+        auto& r = doc.list("ranges").addObject();
+        int64_t origin = range.start;
+        for (const auto& track : results[i])
+            if (!track.parts.empty() && track.parts.front().success &&
+                isVideoStreamType(track.parts.front().spans.front().type))
+            {
+                origin = track.parts.front().first;
+                break;
+            }
+        r.number("number", i + 1).number("start", range.start).number("end", range.end).number("outputStart", origin);
+        if (req.chapters)
+            for (const auto& mark : parser.m_marks)
+            {
+                if (static_cast<size_t>(mark.m_playItemID) >= entries.size())
+                    continue;
+                const auto at = pos[mark.m_playItemID] + 2LL * (static_cast<int64_t>(mark.m_markTime) -
+                                                               parser.m_playItems[mark.m_playItemID].IN_time);
+                if (at >= range.start && at < range.end)
+                    r.list("chapters").addNumber(at - origin);
+            }
+        bool rangeSuccess = false, rangeErrors = false, rangeFailed = false;
+        for (size_t t = 0; t < req.tracks.size(); ++t)
+        {
+            const auto& result = results[i][t];
+            const auto& choice = req.tracks[t];
+            auto& row = r.list("tracks").addObject();
+            row.text("selector", choice.pid ? to_string(choice.pid) : choice.category + ":" + to_string(choice.number))
+                .text("requestedCodec", choice.codec);
+            if (choice.pid)
+                row.number("pid", choice.pid);
+            else
+                row.text("category", choice.category).number("number", choice.number);
+            if (!result.error.empty())
+                row.text("error", result.error);
+            auto gapList = result.gaps;
+            for (const auto& p : result.parts)
+                gapList.insert(gapList.end(), p.gaps.begin(), p.gaps.end());
+            std::sort(gapList.begin(), gapList.end(), [](auto a, auto b) { return a.start < b.start; });
+            auto& gaps = row.list("gaps");
+            for (const auto& g : gapList)
+                gaps.addObject().number("start", g.start).number("end", g.end);
+            auto& parts = row.list("parts");
+            int64_t frames = 0, samples = 0, bytes = 0;
+            size_t good = 0;
+            bool incomplete = !gapList.empty();
+            bool bad = !result.error.empty();
+            for (const auto& p : result.parts)
+            {
+                for (const auto& previous : p.completed)
+                {
+                    addPart(parts.addObject(), previous, p.spans, closeDirPath(destination), origin);
+                    frames += previous.frames;
+                    samples += previous.samples;
+                    bytes += previous.bytes;
+                    ++good;
+                }
+                addPart(parts.addObject(), p, p.spans, closeDirPath(destination), origin);
+                if (p.success && !p.empty)
+                {
+                    frames += p.frames;
+                    samples += p.samples;
+                    bytes += p.bytes;
+                    ++good;
+                }
+                incomplete |= !p.success || p.unfilled || p.resyncs;
+                bad |= !p.success;
+            }
+            row.number("frames", frames).number("samples", samples).number("bytes", bytes);
+            failed |= bad;
+            any |= good > 0;
+            rangeSuccess |= good > 0;
+            rangeErrors |= bad || incomplete;
+            rangeFailed |= bad;
+            partial |= incomplete;
+            row.text("status", !good ? (bad ? "failed" : "empty") : incomplete ? "partial" : "success");
+        }
+        r.text("status", !rangeSuccess ? (rangeFailed ? "failed" : "empty") : rangeErrors ? "partial" : "success");
+    }
+    doc.text("status", !any ? (failed ? "failed" : "empty") : failed || partial ? "partial" : "success");
+    doc.write(json, 0);
+    json += '\n';
+    return failed ? 2 : 0;
+}
+}  // namespace playlist

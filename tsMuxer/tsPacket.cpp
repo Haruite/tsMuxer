@@ -730,6 +730,7 @@ void CLPIParser::parseProgramInfo(uint8_t* buffer, const uint8_t* end, std::vect
         {
             const auto pid = reader.getBits<uint16_t>(16);
             CLPIStreamInfo streamInfo;
+            streamInfo.streamPID = pid;
             streamInfo.parseStreamCodingInfo(reader);
             streamInfoMap[pid] = streamInfo;
         }
@@ -1833,8 +1834,15 @@ void MPLSParser::parseSubPaths(const uint8_t* data, const int len, const int cou
         for (int k = 0; k < subPlayItems && q + 7 <= end; ++k)
         {
             const int itemLength = data[q] << 8 | data[q + 1];
+            const int itemEnd = q + 2 + itemLength;
+            if (itemEnd > end || itemLength < 28)
+                break;
             subPath.clips.emplace_back(reinterpret_cast<const char*>(data + q + 2), 5);
-            if (q + 30 <= end)
+            auto& clips = subPath.subClips.emplace_back();
+            clips.push_back(subPath.clips.back());
+            if ((data[q + 14] & 1) && q + 32 <= itemEnd)
+                for (int j = 1, p = q + 32; j < data[q + 30] && p + 10 <= itemEnd; ++j, p += 10)
+                    clips.emplace_back(reinterpret_cast<const char*>(data + p), 5);
             {
                 const auto be32 = [data](const int at)
                 {
@@ -1963,9 +1971,7 @@ StreamType MPLSParser::validateSelectedStream(const int pid, const std::string& 
     uint8_t format = 0, rate = 0;
     for (size_t i = 0; i < m_stnTables.size(); ++i)
     {
-        // chooseRepresentativeStnTable swapped the selected table into m_streamInfo.
-        const auto& streams = i == m_chosenStnItem ? m_streamInfo : m_stnTables[i].streams;
-        for (const auto& stream : streams)
+        for (const auto& stream : streamsForItem(i))
         {
             if (stream.streamPID != pid || !isInMainClip(stream))
                 continue;
@@ -3378,6 +3384,7 @@ MPLSStreamInfo::MPLSStreamInfo(const MPLSStreamInfo& other) : M2TSStreamInfo(oth
     isSSPG = other.isSSPG;
     SS_PG_offset_sequence_id = other.SS_PG_offset_sequence_id;
     refSubPathId = other.refSubPathId;
+    refSubClipId = other.refSubClipId;
     isPiP = other.isPiP;
     hangsOffEntry = other.hangsOffEntry;
     dynamicRange = other.dynamicRange;
@@ -3429,7 +3436,7 @@ void MPLSStreamInfo::parseStreamEntry(BitStreamReader& reader)
     else if (type == 2)
     {
         refSubPathId = reader.getBits<int>(8);
-        reader.skipBits(8);  // ref_to_subClip_entry_id
+        refSubClipId = reader.getBits<int>(8);
         streamPID = reader.getBits<int>(16);
         reader.skipBits(32);
     }

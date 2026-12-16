@@ -26,6 +26,11 @@ std::vector<uint8_t> decodeTrueHD(const std::string& ffmpeg, const std::vector<u
 // Verify a quiet sequence, or generate digital silence for a supported layout on empty input.
 bool quietTrueHD(const std::string& ffmpeg, std::vector<uint8_t>& data, int rate, int channels, int frames);
 
+std::vector<uint8_t> encodeSilence(const std::string& ffmpeg, const std::string& format, int rate, int channels,
+                                   int bitrate);
+bool quietFrame(const std::string& ffmpeg, const std::string& format, const std::vector<uint8_t>& frame,
+                int samples, int channels);
+
 struct Spec
 {
     enum class Kind

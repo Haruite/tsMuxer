@@ -612,6 +612,7 @@ struct MPLSStreamInfo : M2TSStreamInfo
     PIPParams pipParams;
     // The sub path a stream entry of type 2, 3 or 4 names (ref_to_SubPath_id), -1 for an entry of type 1
     int refSubPathId = -1;
+    int refSubClipId = 0;
     // The dynamic_range_type of a video entry (UHD playlists): 0 SDR, 1 HDR10, 2 Dolby Vision. Read for the title
     // listing only (discTitles.cpp); a playlist that is written takes its value from the stream, never from this.
     uint8_t dynamicRange = 0;
@@ -647,6 +648,7 @@ struct MPLSSubPath
 {
     int type = 0;
     std::vector<std::string> clips;
+    std::vector<std::vector<std::string>> subClips;  // base clip followed by additional entries of each item
     std::vector<MPLSSubPlayItem> items;  // one for each clip that has them whole
 };
 
@@ -738,6 +740,12 @@ struct MPLSParser
     void parse(uint8_t* buffer, int len);
     int compose(uint8_t* buffer, int bufferSize, DiskType dt);
 
+    // STN entries in disc order. The representative table was moved into m_streamInfo.
+    [[nodiscard]] const std::vector<MPLSStreamInfo>& streamsForItem(size_t i) const
+    {
+        return i == m_chosenStnItem ? m_streamInfo : m_stnTables.at(i).streams;
+    }
+    [[nodiscard]] const MPLSStnTable& stnTable(size_t i) const { return m_stnTables.at(i); }
     [[nodiscard]] StreamType validateSelectedStream(int pid, const std::string& playlist) const;
     [[nodiscard]] MPLSStreamInfo getStreamByPID(int pid) const;
     [[nodiscard]] std::vector<MPLSStreamInfo> getPgStreams() const;

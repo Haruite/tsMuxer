@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "ac3Codec.h"
 
 #include <fs/systemlog.h>
@@ -449,6 +450,27 @@ int AC3Codec::frameSizeAt(const uint8_t* p, const uint8_t* end)
     if (fscod == 3 || frmsizecod > 37)
         return 0;
     return ff_ac3_frame_sizes[frmsizecod][fscod] * 2;
+}
+
+bool AC3Codec::restoreFrameHeader(uint8_t* frame, int length, const uint8_t* previous)
+{
+    if (length < 8 || frameSizeAt(previous, previous + length) != length || (frame[5] >> 3) != (previous[5] >> 3))
+        return false;
+    uint8_t original[5];
+    std::copy_n(frame, 5, original);
+    frame[0] = 0x0b;
+    frame[1] = 0x77;
+    if ((frame[5] >> 3) > 10)
+    {
+        frame[2] = static_cast<uint8_t>((frame[2] & 0xf8) | (previous[2] & 7));
+        frame[3] = previous[3];
+    }
+    else
+        frame[4] = previous[4];
+    if (crc32(frame + 2, length - 4))
+        return true;
+    std::copy_n(original, 5, frame);
+    return false;
 }
 
 int AC3Codec::decodeFrame(uint8_t* buf, uint8_t* end, int& skipBytes)

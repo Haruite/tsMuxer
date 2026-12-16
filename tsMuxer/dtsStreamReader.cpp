@@ -1,6 +1,9 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "dtsStreamReader.h"
+
+#include <memory>
 
 #include <fs/systemlog.h>
 
@@ -294,6 +297,15 @@ uint8_t* DTSStreamReader::findFrame(uint8_t* buff, uint8_t* end)
     return nullptr;
 }
 
+DTSStreamReader::HdFormat DTSStreamReader::inspectExtension(uint8_t* data, size_t size)
+{
+    auto reader = std::make_unique<DTSStreamReader>();
+    if (size < 9 || reader->decodeHdInfo(data, data + size) != static_cast<int>(size))
+        return {};
+    return {reader->m_hdType, reader->hd_pi_sample_rate, reader->hd_pi_channels,
+            reader->hd_bitDepth, reader->m_hdSpeakerMask};
+}
+
 int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
 {
     try
@@ -316,7 +328,7 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
         }
         if (m_hdType == DTSHD_SUBTYPE::DTS_SUBTYPE_UNINITIALIZED)
         {
-            if (buff + headerSize + 4 > end)
+            if (end - buff < headerSize + 4)
                 return NOT_ENOUGH_BUFFER;
             const auto hdAudioData = UnalignedPtr<uint32_t>(buff + headerSize);
             switch (my_ntohl(*hdAudioData))
@@ -421,6 +433,7 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
                 }
                 hd_pi_sample_rate = dtshd_samplerate[nuMaxSampleRate];
                 hd_bitDepth = nuBitResolution;
+                m_hdSpeakerMask = nuSpkrActivityMask;
 
                 // Divided by the sample rate, the frames of a 96 kHz stream without a core were timed at half their
                 // length, so its sound ran twice as fast as the picture; and the bitrate of a 96 kHz stream was given
@@ -503,6 +516,8 @@ struct DtsExssAsset
     int extMask = 0;         ///< which extension components this asset carries
     int xllOffset = 0;       ///< byte offset of the XLL component inside the frame
     int xllSize = 0;         ///< byte size of the XLL component
+    int assetSizeBit = 0, xllSizeBit = 0, afterSync = 0, descriptorEnd = 0;
+    int syncOffset = -1;
     int xllDelayFrames = 0;  ///< non zero means the XLL frame began in an earlier frame
 };
 
@@ -559,13 +574,15 @@ static int parseLbrParameters(BitStreamReader& reader)
 
 static int parseXllParameters(BitStreamReader& reader, const DtsExssHeader& h, DtsExssAsset& a)
 {
+    a.xllSizeBit = reader.getBitsCount();
     const int size = static_cast<int>(reader.getBits(h.sizeNBits)) + 1;
     if (reader.getBit())  // sync word present in this frame
     {
         reader.skipBits(4);  // PBR smoothing buffer size
         const unsigned delayBits = reader.getBits(5) + 1;
         a.xllDelayFrames = static_cast<int>(reader.getBits(delayBits));
-        reader.skipBits(h.sizeNBits);  // sync word offset
+        a.syncOffset = static_cast<int>(reader.getBits(h.sizeNBits));
+        a.afterSync = reader.getBitsCount();
     }
     return size;
 }
@@ -728,7 +745,8 @@ static bool parseAssetDescriptor(BitStreamReader& reader, const DtsExssHeader& h
         left -= compSize[i];
     }
 
-    seekToBit(reader, descrStart + descrSize * 8);
+    a.descriptorEnd = descrStart + descrSize * 8;
+    seekToBit(reader, a.descriptorEnd);
     return true;
 }
 
@@ -827,73 +845,139 @@ static bool xllTrailerWord(const uint8_t* buf, const int len, uint32_t& word)
     return true;
 }
 
+static bool parseExss(uint8_t* buff, const uint8_t* end, DtsExssHeader& h, DtsExssAsset (&assets)[8])
+{
+    BitStreamReader reader{};
+    reader.setBuffer(buff, end);
+    if (reader.getBits(32) != DTSStreamReader::DTS_HD_PREFIX)
+        return false;
+    reader.skipBits(8);  // user defined bits
+    const unsigned nuSubStreamIndex = reader.getBits(2);
+    const bool isBlownUpHeader = reader.getBit();
+
+    h.headerSize = static_cast<int>(reader.getBits(isBlownUpHeader ? 12 : 8)) + 1;
+    h.sizeNBits = isBlownUpHeader ? 20 : 16;
+    h.frameSize = static_cast<int>(reader.getBits(h.sizeNBits)) + 1;
+    if (h.headerSize < 6 || h.headerSize > h.frameSize || end - buff < h.frameSize)
+        return false;
+    // The header CRC covers everything past the sync word and the user
+    // defined bits, so a bad walk is rejected before it can reach the badge.
+    if (dtsCrc16(buff + 5, h.headerSize - 5) != 0)
+        return false;
+
+    h.staticFieldsPresent = reader.getBit();
+    h.nAssets = 1;
+    if (h.staticFieldsPresent)
+    {
+        reader.skipBits(2);  // reference clock code
+        reader.skipBits(3);  // frame duration code
+        if (reader.getBit())
+        {
+            reader.skipBits(18);  // time stamp, high bits
+            reader.skipBits(18);  // time stamp, low bits
+        }
+        const int nAudioPresent = static_cast<int>(reader.getBits(3)) + 1;
+        h.nAssets = static_cast<int>(reader.getBits(3)) + 1;
+        unsigned active[8] = {};
+        for (int i = 0; i < nAudioPresent; ++i) active[i] = reader.getBits(nuSubStreamIndex + 1);
+        for (int i = 0; i < nAudioPresent; ++i) skipBitsLong(reader, std::popcount(active[i]) * 8);
+        h.mixMetadataEnabled = reader.getBit();
+        if (h.mixMetadataEnabled)
+        {
+            reader.skipBits(2);  // mix metadata adjustment level
+            const unsigned spkrMaskNBits = (reader.getBits(2) + 1) << 2;
+            h.nMixOutConfigs = static_cast<int>(reader.getBits(2)) + 1;
+            for (int i = 0; i < h.nMixOutConfigs; ++i)
+                h.nMixOutChs[i] = std::popcount(reader.getBits(spkrMaskNBits));
+        }
+    }
+
+    int offset = h.headerSize;
+    for (int i = 0; i < h.nAssets; ++i)
+    {
+        assets[i].assetSizeBit = reader.getBitsCount();
+        assets[i].offset = offset;
+        assets[i].size = static_cast<int>(reader.getBits(h.sizeNBits)) + 1;
+        offset += assets[i].size;
+        if (offset > h.frameSize)
+            return false;
+    }
+    for (int i = 0; i < h.nAssets; ++i)
+    {
+        if (!parseAssetDescriptor(reader, h, assets[i]))
+            return false;
+    }
+    return true;
+}
+
+// An XLL frame may start in one extension and finish in the next. At a broken splice
+// keep the exact end of the last complete frame and remove only the following prefix.
+// The core, the complete XLL samples and every descriptor after this asset stay intact.
+int DTSStreamReader::closeXll(uint8_t* prev, int prevSize, uint8_t* last, int lastSize)
+{
+    try
+    {
+        DtsExssHeader p, h;
+        DtsExssAsset before[8], assets[8];
+        if (!parseExss(prev, prev + prevSize, p, before) || !parseExss(last, last + lastSize, h, assets) ||
+            p.nAssets != 1 || h.nAssets != 1 || h.frameSize != lastSize || p.frameSize != prevSize)
+            return 0;
+        const auto& a = assets[0];
+        const auto& b = before[0];
+        if (!(a.extMask & DCA_EXT_EXSS_XLL) || !(b.extMask & DCA_EXT_EXSS_XLL) ||
+            a.xllSize != a.size || b.xllSize != b.size ||
+            a.xllOffset + a.xllSize != lastSize || a.xllDelayFrames != 1 || b.xllDelayFrames != 1 ||
+            a.syncOffset <= 0 || a.syncOffset + 4 > a.xllSize || b.syncOffset < 0 || b.syncOffset + 12 > b.xllSize ||
+            a.descriptorEnd > (h.headerSize - 2) * 8 || a.afterSync > a.descriptorEnd)
+            return 0;
+        uint8_t* start = prev + b.xllOffset + b.syncOffset;
+        uint8_t* cut = last + a.xllOffset + a.syncOffset;
+        BitStreamReader reader{};
+        reader.setBuffer(start, prev + b.xllOffset + b.xllSize);
+        if (reader.getBits(32) != DTS_SYNC_XLL || reader.getBits(4))
+            return 0;
+        const int header = static_cast<int>(reader.getBits(8)) + 1;
+        const auto bits = reader.getBits(5) + 1;
+        const auto length = reader.getBits(bits) + 1ULL;
+        if (header < 8 || header > b.xllSize - b.syncOffset || dtsCrc16(start + 4, header - 4) ||
+            length != static_cast<unsigned>(b.xllSize - b.syncOffset + a.syncOffset) ||
+            memcmp(cut, "\x41\xa2\x95\x47", 4))
+            return 0;
+
+        const auto put = [last](int at, int width, int value)
+        {
+            for (int bit = width - 1; bit >= 0; --bit, ++at)
+            {
+                const int mask = 128 >> (at & 7);
+                last[at / 8] = static_cast<uint8_t>((last[at / 8] & ~mask) | ((value >> bit & 1) ? mask : 0));
+            }
+        };
+        const int size = a.xllOffset + a.syncOffset;
+        put(h.sizeNBits == 16 ? 51 : 55, h.sizeNBits, size - 1);
+        put(a.assetSizeBit, h.sizeNBits, a.syncOffset - 1);
+        put(a.xllSizeBit, h.sizeNBits, a.syncOffset - 1);
+        const int flag = a.xllSizeBit + h.sizeNBits;
+        put(flag, 1, 0);
+        for (int i = flag + 1, j = a.afterSync; i < a.descriptorEnd; ++i, ++j)
+            put(i, 1, j < a.descriptorEnd ? (last[j / 8] >> (7 - j % 8)) & 1 : 0);
+        put((h.headerSize - 2) * 8, 16, dtsCrc16(last + 5, h.headerSize - 7));
+        return size;
+    }
+    catch (BitStreamException&)
+    {
+        return 0;
+    }
+}
+
 void DTSStreamReader::probeDtsX(uint8_t* buff, const uint8_t* end)
 {
     m_dtsxFramesProbed++;
     try
     {
-        BitStreamReader reader{};
-        reader.setBuffer(buff, end);
-        if (reader.getBits(32) != DTS_HD_PREFIX)
-            return;
-        reader.skipBits(8);  // user defined bits
-        const unsigned nuSubStreamIndex = reader.getBits(2);
-        const bool isBlownUpHeader = reader.getBit();
-
         DtsExssHeader h;
-        h.headerSize = static_cast<int>(reader.getBits(isBlownUpHeader ? 12 : 8)) + 1;
-        h.sizeNBits = isBlownUpHeader ? 20 : 16;
-        h.frameSize = static_cast<int>(reader.getBits(h.sizeNBits)) + 1;
-        if (h.headerSize < 6 || h.headerSize > h.frameSize || buff + h.frameSize > end)
-            return;
-        // The header CRC covers everything past the sync word and the user
-        // defined bits, so a bad walk is rejected before it can reach the badge.
-        if (dtsCrc16(buff + 5, h.headerSize - 5) != 0)
-            return;
-
-        h.staticFieldsPresent = reader.getBit();
-        h.nAssets = 1;
-        if (h.staticFieldsPresent)
-        {
-            reader.skipBits(2);  // reference clock code
-            reader.skipBits(3);  // frame duration code
-            if (reader.getBit())
-            {
-                reader.skipBits(18);  // time stamp, high bits
-                reader.skipBits(18);  // time stamp, low bits
-            }
-            const int nAudioPresent = static_cast<int>(reader.getBits(3)) + 1;
-            h.nAssets = static_cast<int>(reader.getBits(3)) + 1;
-            unsigned active[8] = {};
-            for (int i = 0; i < nAudioPresent; ++i) active[i] = reader.getBits(nuSubStreamIndex + 1);
-            for (int i = 0; i < nAudioPresent; ++i) skipBitsLong(reader, std::popcount(active[i]) * 8);
-            h.mixMetadataEnabled = reader.getBit();
-            if (h.mixMetadataEnabled)
-            {
-                reader.skipBits(2);  // mix metadata adjustment level
-                const unsigned spkrMaskNBits = (reader.getBits(2) + 1) << 2;
-                h.nMixOutConfigs = static_cast<int>(reader.getBits(2)) + 1;
-                for (int i = 0; i < h.nMixOutConfigs; ++i)
-                    h.nMixOutChs[i] = std::popcount(reader.getBits(spkrMaskNBits));
-            }
-        }
-
         DtsExssAsset assets[8];
-        int offset = h.headerSize;
-        for (int i = 0; i < h.nAssets; ++i)
-        {
-            assets[i].offset = offset;
-            assets[i].size = static_cast<int>(reader.getBits(h.sizeNBits)) + 1;
-            offset += assets[i].size;
-            if (offset > h.frameSize)
-                return;
-        }
-        for (int i = 0; i < h.nAssets; ++i)
-        {
-            if (!parseAssetDescriptor(reader, h, assets[i]))
-                return;
-        }
-
+        if (!parseExss(buff, end, h, assets))
+            return;
         for (int i = 0; i < h.nAssets; ++i)
         {
             const DtsExssAsset& a = assets[i];

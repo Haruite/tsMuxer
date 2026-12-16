@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef META_DEMUXER_H_
 #define META_DEMUXER_H_
 
@@ -378,6 +379,8 @@ class METADemuxer final : public AbstractDemuxer
     // stream file of its own (measured on a sample of the file): the size the image is estimated from
     [[nodiscard]] int64_t selectedSourceSize();
     // The STREAM folder of the disc a playlist belongs to, with a separator at its end; empty when there is none.
+    static bool keyPictureTimes(const std::string& file, int pid, const ClipEntryPoint& key, int64_t& keyPts,
+                                int64_t& firstShown, int64_t& lastBefore);
     static std::string playlistStreamDir(const std::string& mplsFileName);
     static std::string mplsTrackToFullName(const std::string& mplsFileName, const std::string& mplsNum);
     static std::string mplsTrackToSSIFName(const std::string& mplsFileName, const std::string& mplsNum);

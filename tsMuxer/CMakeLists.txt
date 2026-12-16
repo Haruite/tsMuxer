@@ -66,6 +66,8 @@ add_executable (tsmuxer
   metaDemuxer.cpp
   mlpCodec.cpp
   mlpStreamReader.cpp
+  discAudio.cpp
+  audioRepair.cpp
   trueHDRepair.cpp
   trueHDAC3MergeReader.cpp
   movDemuxer.cpp
@@ -81,6 +83,8 @@ add_executable (tsmuxer
   nalUnits.cpp
   opusStreamReader.cpp
   pesPacket.cpp
+  playlistDemux.cpp
+  playlistOutput.cpp
   programStreamDemuxer.cpp
   pgsStreamReader.cpp
   simplePacketizerReader.cpp

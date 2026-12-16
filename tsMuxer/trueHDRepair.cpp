@@ -5,15 +5,11 @@
 #include <algorithm>
 #include <cstring>
 
-#include <fs/directory.h>
-#include <fs/file.h>
 #include <fs/systemlog.h>
 
 #include "abstractDemuxer.h"
 #include "audioConvert.h"
 #include "dvLayerPicture.h"
-#include "metaDemuxer.h"
-#include "pesPacket.h"
 #include "vod_common.h"
 
 namespace
@@ -28,60 +24,16 @@ bool major(const uint8_t* data, const size_t size)
     return size >= MLP_FULL_HEADER_LEN && memcmp(data + 4, "\xf8\x72\x6f\xba", 4) == 0;
 }
 
-// Read only the start or tail of a possible alternate clip. A PES must be complete,
-// marked as TrueHD and carry exactly one AU. Never demux unrelated tracks into the output.
 template <class Take>
 bool readUnits(const std::string& name, const int pid, const bool opening, Take take)
 {
-    File file;
-    int64_t size = 0;
-    if (!file.open(name.c_str(), File::ofRead) || !file.size(&size) || size <= 0 || size % 192)
-        return false;
-    const auto len = static_cast<uint32_t>((std::min<int64_t>)(size, 192 * (opening ? 16384 : 131072)));
-    std::vector<uint8_t> data(len);
-    if (file.seek(opening ? 0 : size - len) < 0 || file.read(data.data(), len) != static_cast<int>(len))
-        return false;
-    int left = 0;
-    int64_t pts = -1;
-    std::vector<uint8_t> unit;
-    for (uint32_t i = 0; i < len; i += 192)
+    return discAudio::readPes(name, pid, opening, [&](int64_t pts, int id, discAudio::Bytes& unit)
     {
-        uint8_t* pkt = data.data() + i + 4;
-        if (pkt[0] != 0x47)
-            return false;
-        if (((pkt[1] & 31) << 8 | pkt[2]) != pid || !(pkt[3] & 16))
-            continue;
-        const int offset = 4 + ((pkt[3] & 32) ? 1 + pkt[4] : 0);
-        if ((pkt[1] & 0x80) || (pkt[3] & 0xc0) || offset >= 188)
-        {
-            left = 0;
-            continue;
-        }
-        uint8_t* p = pkt + offset;
-        if (pkt[1] & 0x40)
-        {
-            left = 0;
-            unit.clear();
-            if (188 - offset < 17 || memcmp(p, "\0\0\1\xfd", 4) || (p[7] & 0x81) != 0x81)
-                continue;
-            const int header = PESPacket::HEADER_SIZE + p[8];
-            if (header < 17 || header > 188 - offset || p[header - 2] != 0x81 || p[header - 1] != 0x72)
-                continue;
-            pts = reinterpret_cast<PESPacket*>(p)->getPts();
-            left = (p[4] << 8 | p[5]) + 6 - header;
-            p += header;
-        }
-        if (left <= 0)
-            continue;
-        const int n = (std::min)(left, static_cast<int>(pkt + 188 - p));
-        unit.insert(unit.end(), p, p + n);
-        left -= n;
-        if (!left && unit.size() >= 8 && MLPCodec::getFrameSize(unit.data()) == static_cast<int>(unit.size()))
-            if (!take(pts, unit))
-                return false;
-    }
-    return true;
+        return id != 0x72 || unit.size() < 8 || MLPCodec::getFrameSize(unit.data()) != static_cast<int>(unit.size()) ||
+               take(pts, unit);
+    });
 }
+
 // A TrueHD restart carries a check of the preceding decoded samples. At a splice
 // it is the new, generated restart that must describe the preceding real samples.
 // Never alter an intact source AU to hide a failed check.
@@ -208,36 +160,8 @@ void setCheck(std::vector<uint8_t>& block, const Restart& r, uint8_t check)
 
 TrueHDRepair::TrueHDRepair(const int pid, const std::vector<std::string>& files,
                            const std::vector<MPLSPlayItem>& items, const std::string& ffmpeg)
-    : m_pid(pid), m_ffmpeg(ffmpeg)
+    : m_pid(pid), m_clips(discAudio::clips(pid, files, items, StreamType::AUDIO_TRUE_HD)), m_ffmpeg(ffmpeg)
 {
-    // A raw M2TS still supplies individual PTS. Only its own clip information,
-    // if available, can establish that sound is missing at the very end.
-    if (items.empty() && files.size() == 1)
-    {
-        const std::string file = unquoteStr(files.front());
-        const auto path = METADemuxer::findBluRayFile(extractFileDir(file), "CLIPINF", extractFileName(file) + ".clpi");
-        CLPIParser clpi;
-        if (!path.empty() && clpi.parse(path.c_str()) && clpi.presentation_end_time > clpi.presentation_start_time &&
-            clpi.m_streamInfo.count(pid) && clpi.m_streamInfo.at(pid).stream_coding_type == StreamType::AUDIO_TRUE_HD)
-            m_clips.push_back({file, 2LL * clpi.presentation_start_time, 2LL * clpi.presentation_end_time, 0});
-        else
-            m_clips.push_back({file, 0, 0, 0});
-        return;
-    }
-    int64_t at = 0;
-    for (size_t i = 0; i < items.size(); ++i)
-    {
-        const auto& item = items[i];
-        const int64_t start = item.part.startCut ? item.part.firstShown() : 2LL * item.IN_time;
-        const int64_t end = item.part.endPts >= 0 ? item.part.shownEnd : 2LL * item.OUT_time;
-        if (end <= start || i >= files.size())
-        {
-            m_disabled = true;
-            break;
-        }
-        m_clips.push_back({unquoteStr(files[i]), start, end, at});
-        at += end - start;
-    }
 }
 
 // Repair a damaged size word only when the PES length, last substream end and
@@ -269,35 +193,6 @@ bool TrueHDRepair::fixLength(uint8_t* data, const size_t size) const
     return false;
 }
 
-// Index the clip information files once per STREAM directory, only after a gap.
-void TrueHDRepair::indexCopies()
-{
-    const auto& clip = m_clips[m_clip];
-    const std::string dir = extractFileDir(clip.file);
-    if (m_indexDir == dir)
-        return;
-    m_indexDir = dir;
-    m_copies.clear();
-    const std::string info = METADemuxer::findBluRayFile(dir, "CLIPINF", extractFileName(clip.file) + ".clpi");
-    if (info.empty())
-        return;
-    std::vector<std::string> entries;
-    findFiles(extractFileDir(info), "*.clpi", &entries, true);
-    std::sort(entries.begin(), entries.end());
-    for (const auto& name : entries)
-    {
-        CLPIParser clpi;
-        if (!clpi.parse(name.c_str()))
-            continue;
-        const auto track = clpi.m_streamInfo.find(m_pid);
-        if (track == clpi.m_streamInfo.end() || track->second.stream_coding_type != StreamType::AUDIO_TRUE_HD)
-            continue;
-        const auto other = METADemuxer::findBluRayFile(dir, "STREAM", extractFileName(name) + ".m2ts");
-        if (!other.empty())
-            m_copies.push_back({other, 2LL * clpi.presentation_start_time, 2LL * clpi.presentation_end_time, 0});
-    }
-}
-
 // Equal PID and duration alone prove nothing. Require matching clip clocks
 // (CLPI and MPLS can round OUT by one 45 kHz tick), two consecutive byte-identical
 // AUs at their original PTS and uninterrupted times after the match.
@@ -306,8 +201,7 @@ bool TrueHDRepair::recover(MemoryBlock& out, const int missing)
     const auto& clip = m_clips[m_clip];
     if (m_prev.pts < 0 || m_last.pts - m_prev.pts != STEP || clip.end - m_last.pts > MAX_GAP * STEP)
         return false;
-    indexCopies();
-    for (const auto& copy : m_copies)
+    for (const auto& copy : m_copies.find(m_clips[m_clip], StreamType::AUDIO_TRUE_HD))
     {
         const auto& other = copy.file;
         if (copy.start != clip.start || std::abs(copy.end - clip.end) > 2 ||
@@ -360,9 +254,8 @@ bool TrueHDRepair::findQuietOpening(const std::string& ffmpeg)
 {
     if (ffmpeg.empty() || m_seed.size() < MLP_FULL_HEADER_LEN)
         return false;
-    indexCopies();
     int tried = 0;
-    for (const auto& copy : m_copies)
+    for (const auto& copy : m_copies.find(m_clips[m_clip], StreamType::AUDIO_TRUE_HD))
     {
         if (copy.file == m_clips.front().file)
             continue;

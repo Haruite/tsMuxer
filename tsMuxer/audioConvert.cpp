@@ -381,14 +381,14 @@ std::string checkTrack(const std::string& ffmpeg, const Source& source)
 }
 }  // namespace
 
-static std::vector<uint8_t> trueHDHelper(const std::string& ffmpeg, const std::vector<uint8_t>& data, const int rate,
-                                         const int channels)
+static std::vector<uint8_t> audioHelper(const std::string& ffmpeg, const std::vector<uint8_t>& data, const int rate,
+                                        const int channels, const std::string& format = "truehd", const int bitrate = 0)
 {
     if (ffmpeg.empty())
         return {};
     const bool encode = data.empty();
     std::string why;
-    const auto raw = tempFile("thd", why);
+    const auto raw = tempFile(format == "truehd" ? "thd" : format, why);
     const auto pcm = tempFile("pcm", why);
     if (raw.empty() || pcm.empty())
         return {};
@@ -407,7 +407,11 @@ static std::vector<uint8_t> trueHDHelper(const std::string& ffmpeg, const std::v
     {
         const std::string layout = channels == 1 ? "mono" : channels == 2 ? "stereo" : "5.1(side)";
         args.insert(args.end(), {"-f", "lavfi", "-i", "anullsrc=r=" + std::to_string(rate) + ":cl=" + layout,
-                                 "-frames:a", "32", "-c:a", "truehd", "-strict", "-2", "-f", "truehd", textOf(raw)});
+                                 "-frames:a", format == "truehd" ? "32" : "4", "-c:a",
+                                 format == "dts" ? "dca" : format, "-strict", "-2"});
+        if (bitrate > 0)
+            args.insert(args.end(), {"-b:a", std::to_string(bitrate)});
+        args.insert(args.end(), {"-f", format, textOf(raw)});
     }
     else
     {
@@ -418,7 +422,9 @@ static std::vector<uint8_t> trueHDHelper(const std::string& ffmpeg, const std::v
             return {};
         if (channels == 2 || channels == 6)
             args.insert(args.end(), {"-downmix", channels == 2 ? "stereo" : "5.1(side)"});
-        args.insert(args.end(), {"-f", "truehd", "-i", textOf(raw), "-f", "s32le", textOf(pcm)});
+        if (format != "truehd")
+            args.insert(args.end(), {"-err_detect", "explode"});
+        args.insert(args.end(), {"-f", format, "-i", textOf(raw), "-f", "s32le", textOf(pcm)});
     }
     int code = -1;
     const int ran = batch::runHelper(ffmpeg, args, 15, code, true);
@@ -436,11 +442,46 @@ static std::vector<uint8_t> trueHDHelper(const std::string& ffmpeg, const std::v
     return bytes;
 }
 
+static bool quietSamples(const std::vector<uint8_t>& decoded, int samples)
+{
+    if (samples <= 0)
+        return false;
+    if (decoded.size() != static_cast<size_t>(samples) * 4)
+        return false;
+    for (int i = 0; i < samples * 4; i += 4)
+    {
+        const int top = decoded[i + 2] | (decoded[i + 3] << 8);
+        if (top != 0 && top != 65535)
+            return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> encodeSilence(const std::string& ffmpeg, const std::string& format, int rate, int channels,
+                                   int bitrate)
+{
+    if ((channels != 1 && channels != 2 && channels != 6) || bitrate <= 0)
+        return {};
+    return audioHelper(ffmpeg, {}, rate, channels, format, bitrate);
+}
+
+bool quietFrame(const std::string& ffmpeg, const std::string& format, const std::vector<uint8_t>& frame,
+                int samples, int channels)
+{
+    if (frame.empty() || samples < 1 || samples > 8192 || channels < 1 || channels > 8)
+        return false;
+    // Check the transition back into the same compressed frame, including any decoder history.
+    std::vector<uint8_t> repeated;
+    for (int i = 0; i < 4; ++i)
+        repeated.insert(repeated.end(), frame.begin(), frame.end());
+    return quietSamples(audioHelper(ffmpeg, repeated, 0, 0, format), samples * channels * 4);
+}
+
 std::vector<uint8_t> decodeTrueHD(const std::string& ffmpeg, const std::vector<uint8_t>& data, const int presentation)
 {
     if (data.empty())
         return {};
-    return trueHDHelper(ffmpeg, data, 0, presentation);
+    return audioHelper(ffmpeg, data, 0, presentation);
 }
 
 bool quietTrueHD(const std::string& ffmpeg, std::vector<uint8_t>& data, const int rate, const int channels,
@@ -452,21 +493,13 @@ bool quietTrueHD(const std::string& ffmpeg, std::vector<uint8_t>& data, const in
     {
         if (channels != 1 && channels != 2 && channels != 6)
             return false;
-        data = trueHDHelper(ffmpeg, {}, rate, channels);
+        data = audioHelper(ffmpeg, {}, rate, channels);
         return !data.empty();
     }
     // Peak below -90 dBFS on every channel. A small compressed frame alone says nothing about its volume.
     const int samples = frames * (rate / 1200) * channels;
     const auto decoded = decodeTrueHD(ffmpeg, data, 0);
-    if (decoded.size() != static_cast<size_t>(samples) * 4)
-        return false;
-    for (int i = 0; i < samples * 4; i += 4)
-    {
-        const int top = decoded[i + 2] | (decoded[i + 3] << 8);
-        if (top != 0 && top != 65535)
-            return false;
-    }
-    return true;
+    return quietSamples(decoded, samples);
 }
 
 std::string parse(const std::string& text, Spec& spec)

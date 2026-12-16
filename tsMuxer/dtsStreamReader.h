@@ -58,6 +58,13 @@ class DTSStreamReader final : public SimplePacketizerReader
     void setDownconvertToDTS(const bool value) { m_downconvertToDTS = value; }
     [[nodiscard]] bool getDownconvertToDTS() const { return m_downconvertToDTS; }
     [[nodiscard]] DTSHD_SUBTYPE getDTSHDMode() const { return m_hdType; }
+    struct HdFormat
+    {
+        DTSHD_SUBTYPE type;
+        int rate, channels, depth, mask;
+    };
+    static HdFormat inspectExtension(uint8_t* data, size_t size);
+    static int closeXll(uint8_t* prev, int prevSize, uint8_t* last, int lastSize);
     void setNewStyleAudioPES(const bool value) { m_useNewStyleAudioPES = value; }
     int getFreq() override { return hd_pi_sample_rate ? hd_pi_sample_rate : pi_sample_rate; }
     // The core's rate where a DTS-HD part above it has its own. With down-to-dts only the core is written, so the
@@ -127,6 +134,7 @@ class DTSStreamReader final : public SimplePacketizerReader
 
    private:
     DTSHD_SUBTYPE m_hdType;
+    int m_hdSpeakerMask = 0;
     enum class DTSDecodeState
     {
         stDecodeDTS,

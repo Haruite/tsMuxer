@@ -2527,6 +2527,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     }
     // the reader's codec: the one asked for, or PGS for an ASS or SSA track drawn with libass
     string codec = codecName;
+    StreamType discType = StreamType::RESERVED;
     // A disc pair is listed as A_AC3. For lossless-only demux use the same AU reader as an
     // explicit A_MLP line. An ordinary AC-3 or E-AC-3 track must still use its own reader.
     const bool dropCore = m_demuxOutput && codec == "A_AC3" && addParams.count("drop-ac3-core") &&
@@ -2624,6 +2625,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             {
                 const int mainPid = SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid;
                 const StreamType type = mplsInfo.validateSelectedStream(mainPid, unquotedStreamName);
+                discType = type;
                 if (dropCore && type == StreamType::AUDIO_TRUE_HD)
                     codec = "A_MLP";
             }
@@ -2958,7 +2960,10 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         const std::string ext = strToUpperCase(extractFileExt(unquoteStr(trimStr(fileList[0]))));
         const int named = videoCodecId(codec);
         int pmtCodec = 0;
-        if ((named != 0 || probeCore) &&
+        const bool probeAudio = m_demuxOutput && mplsInfoList.empty() && ext == "M2TS" &&
+                                (codec == "A_AC3" || codec == "A_DTS" || codec == "A_LPCM") &&
+                                !addParams.count("no-audio-repair");
+        if ((named != 0 || probeCore || probeAudio) &&
             (ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T"))
         {
             TSDemuxer pmt(m_readManager, "");
@@ -2966,7 +2971,9 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             std::map<int32_t, TrackInfo> tracks;
             pmt.getTrackList(tracks);
             if (const auto t = tracks.find(pid); t != tracks.end())
-                switch (static_cast<StreamType>(t->second.m_trackType))
+            {
+                discType = static_cast<StreamType>(t->second.m_trackType);
+                switch (discType)
                 {
                 case StreamType::AUDIO_TRUE_HD:
                     if (probeCore)
@@ -2993,6 +3000,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 default:
                     pmtCodec = -1;  // another stream type: the data says what it is
                 }
+            }
         }
         if (named != 0 && pmtCodec != 0 && pmtCodec != named)
         {
@@ -3616,16 +3624,27 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             {
                 const bool played = m_playlistClipsPlayed && !mplsInfoList.empty();
                 const bool clip = mplsInfoList.empty() && fileList.size() == 1 && strEndWith(tmpname, ".m2ts");
-                const bool repair = m_demuxOutput && codec == "A_MLP" && (played || clip) &&
-                                    !addParams.count("no-truehd-repair");
-                const bool join = played && !anyPart && fileList.size() > 1 && (codec == "A_MLP" || codec == "A_DTS");
-                if (join || repair)
+                const bool fix = m_demuxOutput && (played || clip) && !addParams.count("no-audio-repair");
+                const bool repair = fix && codec == "A_MLP" && !addParams.count("no-truehd-repair");
+                const bool coreOnly = addParams.count("down-to-ac3") || addParams.count("down-to-dts");
+                const bool audio = fix && (codec == "A_AC3" || codec == "A_DTS" || codec == "A_LPCM") &&
+                                   discAudio::Repair::supports(discType, coreOnly);
+                const bool join = !audio && played && !anyPart && fileList.size() > 1 &&
+                                  (codec == "A_MLP" || codec == "A_DTS");
+                if (join || repair || audio)
                 {
                     const auto items = mergePlayItems(mplsInfoList);
                     if (join)
                         ts->setPlaylistSound(pid, items);
                     if (repair)
                         ts->setTrueHDRepair(pid, fileList, items, m_convertFfmpeg);
+                    if (audio)
+                    {
+                        ts->setAudioRepair(pid, discType, fileList, items, m_convertFfmpeg, coreOnly);
+                        // Correcting CC5 joins a second time would remove complete frames.
+                        if (auto* packetizer = dynamic_cast<SimplePacketizerReader*>(codecReader))
+                            packetizer->setMPLSInfo({});
+                    }
                 }
             }
         }
@@ -4480,7 +4499,7 @@ static bool isKnownTrackParam(const std::string& name)
         "delPulldown", "stretch", "3d-plane", "hdr10-override", "save-srt",
         // audio
         "down-to-ac3", "down-to-dts", "merge-ac3-track", "merge-ac3-file", "drop-ac3-core", "split-ac3-core", "w64",
-        "convert", "stereo", "no-truehd-repair",
+        "convert", "stereo", "no-truehd-repair", "no-audio-repair",
         // picture in picture
         "pipCorner", "pipHOffset", "pipVOffset", "pipScale", "pipLumma",
         // text subtitles
@@ -7189,7 +7208,7 @@ std::vector<MPLSParser> METADemuxer::getMplsInfo(const string& mplsFileName, con
 // without its 9 lowest bits), and the times of the first and the last picture shown before it of the pictures that
 // follow it in the order of decoding, as an open GOP has them (-1: none). False when the clip file does not have the
 // picture where the map says.
-static bool keyPictureTimes(const string& m2tsFileName, const int pid, const ClipEntryPoint& key, int64_t& keyPts,
+bool METADemuxer::keyPictureTimes(const string& m2tsFileName, const int pid, const ClipEntryPoint& key, int64_t& keyPts,
                             int64_t& firstShown, int64_t& lastBefore)
 {
     lastBefore = -1;
@@ -7846,13 +7865,15 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
                                 << " MiB of the file, as a track that starts late or stops for a while, and more "
                                    "than "
                                 << MAX_DEMUX_BUFFER_SIZE / (1024 * 1024)
-                                << " MiB of another track of it wait to be muxed. tsMuxeR waits for such a track in a "
+                                << " MiB of track " << itr1->first << " wait to be muxed. "
+                                   "tsMuxeR waits for such a track in a "
                                    "transport stream or a Matroska file only: remux the file into one of them, or "
                                    "mux the track from a file of its own.")
                     if (ext != "MOV" && ext != "MP4" && ext != "M4V" && ext != "M4A")
                         THROW(ERR_CONTAINER_STREAM_NOT_SYNC,
                               "Reading buffer overflow: more than "
-                                  << MAX_DEMUX_BUFFER_SIZE / (1024 * 1024) << " MiB of one track of "
+                                  << MAX_DEMUX_BUFFER_SIZE / (1024 * 1024) << " MiB of track " << itr1->first
+                                  << " while reading track " << pid << " of "
                                   << demuxerData.m_streamName
                                   << " wait to be muxed. Either a picture of it is larger than 256 MiB, which tsMuxeR "
                                      "cannot read, or the tracks of the file are far out of step: check the fps= of "

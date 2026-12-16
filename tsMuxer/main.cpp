@@ -43,6 +43,7 @@
 #include "movDemuxer.h"
 #include "mpegStreamReader.h"
 #include "muxerManager.h"
+#include "playlistDemux.h"
 #include "pgsStreamReader.h"
 #include "sampleCutter.h"
 #include "simplePacketizerReader.h"
@@ -1981,6 +1982,16 @@ All parameters in this group start with two dashes:
                       (pt-BR) is written as its ISO 639-2 code in this form.
                       Unlike the options below it is a command line argument, not
                       a MUXOPT entry, so that it also applies when listing a file.
+--playlist-start=<ticks> / --playlist-end=<ticks>
+                      Demux an interval of one MPLS in 90 kHz ticks, end excluded.
+--playlist-ranges=<start:end,...>
+                      Demux several intervals in one pass. Each has its own files.
+--demux-result=<file.json>
+                      Write the playlist extraction report (default result.json).
+                      In playlist demux use stn=audio:1, stn=video:1, stn=pg:1,
+                      etc. to follow an STN slot, or track=PID for a physical PID.
+                      Add no-audio-repair to an audio line to disable recovery
+                      and padding for that track during disc extraction.
 --playlist-clips=<how> How the clips of a Blu-ray playlist are muxed. played,
                       the default, takes from each clip only the part its play
                       item plays: from the key picture at or before the point
@@ -6483,6 +6494,8 @@ static int runTsMuxer(int argc, char** argv)
                                        onDisc(clipInfoDir + item.fileName + (shortExt ? ".CPI" : ".clpi")));
                 }
                 // The lengths and marks of the play items, as the mux places them (the default of --playlist-clips)
+                if (jsonListing::active)
+                    playlist::describe(jsonListing::doc(), mplsParser, argv[1]);
                 METADemuxer::cutPlayItems(mplsParser, argv[1], listPlaylistPlayed);
 
                 size_t markIndex = 0;
@@ -6596,12 +6609,14 @@ static int runTsMuxer(int argc, char** argv)
                         clip.seconds("inSeconds", item.IN_time / 45000.0);
                         clip.seconds("outSeconds", item.OUT_time / 45000.0);
                         clip.seconds("startSeconds", static_cast<double>(prevFileOffset) / 45000.0);
-                        // what the playlist plays in all, up to and with this clip
-                        d.seconds("durationSeconds",
-                                  static_cast<double>(prevFileOffset + item.OUT_time - item.IN_time) / 45000.0);
+                        clip.number("actualIn", 2LL * item.IN_time).number("actualOut", 2LL * item.OUT_time)
+                            .number("firstByte", item.part.firstByte).number("endByte", item.part.endByte);
                         if (!missingName.empty())
                             clip.text("missingFile", missingName);
                         for (const double mark : clipMarks) clip.list("chapters").addSeconds(mark);
+                        // Adding a member to d can invalidate the reference to its clips array.
+                        d.seconds("durationSeconds",
+                                  static_cast<double>(prevFileOffset + item.OUT_time - item.IN_time) / 45000.0);
                     }
                     prevFileOffset += mplsParser.m_playItems[i].OUT_time - mplsParser.m_playItems[i].IN_time;
                 }
@@ -7171,6 +7186,56 @@ static int runTsMuxer(int argc, char** argv)
         else
         {
             KeepOldOutput keepOld;  // made first, so it is ended last: the demux has closed its files by then
+            playlist::Request request;
+            if (playlist::parseRequest(argv[1], request))
+            {
+                if (!demuxAsked)
+                    THROW(ERR_USAGE, "Playlist extraction options require MUXOPT --demux.")
+                const string destination = unquoteStr(argv[2]);
+                if (!isValidFileName(destination))
+                    THROW(ERR_USAGE, "Invalid playlist extraction destination")
+                const auto report = fsPath(request.report);
+                if (strToLowerCase(extractFileExt(request.report)) != "json")
+                    THROW(ERR_USAGE, "--demux-result needs a .json file name.")
+                const auto target = report.has_parent_path() ? report : fsPath(destination) / report;
+                std::error_code ec;
+                if (std::filesystem::equivalent(target, fsPath(argv[1]), ec) ||
+                    std::filesystem::equivalent(target, fsPath(request.source), ec))
+                    THROW(ERR_USAGE, "The demux report would overwrite an input file.")
+                const string work = keepOld.forDemuxFolder(destination, 0);
+                createDir(work, true);
+                MuxerManager owner(readManager, matroskaMuxerFactory);
+                string json;
+                int status = 2;
+                try
+                {
+                    const auto absolute = std::filesystem::absolute(fsPath(destination)).lexically_normal();
+                    status = playlist::run(request, owner, work, utf8Path(absolute), json);
+                }
+                catch (const VodCoreException& e)
+                {
+                    if (e.m_errCode != ERR_SOURCE)
+                        throw;
+                    jsonListing::Value error;
+                    error.number("format", 1).text("source", request.source).text("status", "failed");
+                    error.list("sourceErrors").addObject().text("path", request.source).text("error", e.m_errStr);
+                    error.write(json, 0);
+                    LTRACE(LT_ERROR, 2, e.m_errStr);
+                }
+                KeepOldOutput keepReport;
+                const string path = report.has_parent_path() ? keepReport.forFile(request.report, 0)
+                                                             : closeDirPath(work) + request.report;
+                File file;
+                if (!file.open(path.c_str(), File::ofWrite) ||
+                    file.write(json.data(), static_cast<uint32_t>(json.size())) != static_cast<int>(json.size()) ||
+                    !file.close())
+                    THROW(ERR_OUTPUT, "Cannot write playlist demux report " << request.report)
+                keepOld.commit();
+                keepReport.commit();
+                reportJobComplete();
+                LTRACE(LT_INFO, 2, "Playlist demux " << (status ? "finished with errors." : "complete."));
+                return status;
+            }
             MuxerManager sMuxer(readManager, singleFileMuxerFactory);
             const ReportTracks reportTracks(sMuxer);
             sMuxer.openMetaFile(argv[1]);

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "discAudio.h"
 #include "mlpCodec.h"
 #include "tsPacket.h"
 
@@ -20,14 +21,13 @@ class TrueHDRepair
                  const std::string& ffmpeg);
     void write(MemoryBlock& out, size_t clip, int64_t pts, uint8_t* data, size_t size);
     void finish(MemoryBlock& out);
+    [[nodiscard]] int64_t fixed() const { return m_fixed; }
+    [[nodiscard]] int64_t recovered() const { return m_recovered; }
+    [[nodiscard]] int64_t filled() const { return m_filled; }
+    [[nodiscard]] int64_t unfilled() const { return m_unfilled; }
 
    private:
     using Bytes = std::vector<uint8_t>;
-    struct Clip
-    {
-        std::string file;
-        int64_t start, end, position;
-    };
     struct Unit
     {
         int64_t pts = -1;
@@ -35,7 +35,6 @@ class TrueHDRepair
     };
     bool fixLength(uint8_t* data, size_t size) const;
     bool recover(MemoryBlock& out, int missing);
-    void indexCopies();
     bool findQuietOpening(const std::string& ffmpeg);
     bool prepareSilence();
     void pad(MemoryBlock& out, int missing);
@@ -43,10 +42,9 @@ class TrueHDRepair
     int64_t due(int64_t at) const;
 
     int m_pid;
-    std::vector<Clip> m_clips;
+    std::vector<discAudio::Clip> m_clips;
     std::string m_ffmpeg;
-    std::string m_indexDir;
-    std::vector<Clip> m_copies;
+    discAudio::Copies m_copies;
     MLPCodec m_codec;
     size_t m_clip = 0;
     int64_t m_first = INT64_MIN;

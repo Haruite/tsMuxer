@@ -14,6 +14,7 @@
 
 #include "aac.h"
 #include "abstractDemuxer.h"
+#include "audioRepair.h"
 #include "bufferedReader.h"
 #include "bufferedReaderManager.h"
 #include "ioContextDemuxer.h"
@@ -33,7 +34,11 @@ class TSDemuxer final : public AbstractDemuxer
     int64_t getDemuxedSize() override;
     int simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize) override;
     void getTrackList(std::map<int32_t, TrackInfo>& trackList) override;
-    int getLastReadRez() override { return m_lastReadRez; }
+    int getLastReadRez() override
+    {
+        // The last physical block can precede the audio frames released by finish().
+        return m_lastReadRez == BufferedReader::DATA_EOF && !m_audioPes.empty() ? 0 : m_lastReadRez;
+    }
     // The demuxer of a mux (not of a listing or a probe) says at the end of the file what of its tracks was damaged
     void setReportDamage() { m_reportDamage = true; }
     [[nodiscard]] bool isTextStPid(int pid) const;
@@ -141,11 +146,18 @@ class TSDemuxer final : public AbstractDemuxer
     void setLaterFiles(const std::vector<std::string>& files) { m_laterFiles = files; }
     void setMPLSInfo(const std::vector<MPLSPlayItem>& mplsInfo) { m_mplsInfo = mplsInfo; }
     void setPlaylistSound(int pid, const std::vector<MPLSPlayItem>& items);
-    void setLosslessTrueHD(int pid) { m_losslessPes.try_emplace(pid); }
+    void setLosslessTrueHD(int pid) { m_audioPes.try_emplace(pid); }
+    void setAudioRepair(int pid, StreamType type, const std::vector<std::string>& files,
+                        const std::vector<MPLSPlayItem>& items, const std::string& ffmpeg, bool coreOnly)
+    {
+        auto clips = discAudio::clips(pid, files, items, type);
+        m_audioPes[pid].companion = type == StreamType::AUDIO_TRUE_HD;
+        m_audioPes[pid].sound = std::make_unique<discAudio::Repair>(type, std::move(clips), ffmpeg, coreOnly);
+    }
     void setTrueHDRepair(int pid, const std::vector<std::string>& files, const std::vector<MPLSPlayItem>& items,
                          const std::string& ffmpeg)
     {
-        m_losslessPes[pid].repair = std::make_unique<TrueHDRepair>(pid, files, items, ffmpeg);
+        m_audioPes[pid].repair = std::make_unique<TrueHDRepair>(pid, files, items, ffmpeg);
     }
     std::vector<std::pair<int64_t, int64_t>> takeTimeGaps(int pid) override;
     [[nodiscard]] int64_t getFileDurationNano() const override;
@@ -203,18 +215,21 @@ class TSDemuxer final : public AbstractDemuxer
     void convertDvbSubtitlePes(int pid, DvbSubtitlePes& sub, DemuxedData& demuxedData, bool last, int64_t& discardSize);
     void readProgramTables(uint8_t* data, const uint8_t* lastFrameAddr, bool laterClip, bool firstBlock);
 
-    // A bounded TrueHD PES is handed on only when its entire payload is present.
-    struct LosslessPes
+    // Keep bounded audio PES packets separate across clip boundaries.
+    struct AudioPes
     {
         int left = 0;  // zero skips the core and orphan continuations, -1 is an unbounded PES
         std::vector<uint8_t> pending;
         bool warned = false;
         std::unique_ptr<TrueHDRepair> repair;
+        std::unique_ptr<discAudio::Repair> sound;
+        bool companion = false;
         int64_t pts = -1;
-        void reset(int pid);
+        size_t clip = 0;
+        void reset(int pid, MemoryBlock* out);
         void start(PESPacket& pes, const uint8_t* packetEnd);
     };
-    std::map<int, LosslessPes> m_losslessPes;
+    std::map<int, AudioPes> m_audioPes;
 
     // A playlist of which only the part each play item plays is muxed: one ClipPart for each clip file, and what is
     // kept of each stream in the part being read (see keptInPart)

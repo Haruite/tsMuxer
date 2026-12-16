@@ -12,6 +12,25 @@ It also damages a TrueHD length field, removes 100 ms before a clip boundary, an
 repaired audio against the original. A mismatched alternate must be rejected, the missing samples
 must decode as silence, and a matching alternate must restore the original bytes.
 
+For the playlist interface run `python scripts/check_playlist_demux.py path/to/tsmuxer`.
+It also needs FFprobe. The checks cover range selection and shared reads, PID switches,
+shared and missing slots, source and track failures, native TextST blocks, a PlayItem
+boundary inside a GOP, and 24-bit LPCM round-tripping through Wave64.
+
+Run `python scripts/check_audio_repair.py path/to/tsmuxer` with the same tools and
+the FFmpeg E-AC-3 encoder. The script checks AC-3, E-AC-3, DTS, 24-bit LPCM and
+the AC-3 companion of TrueHD. It removes whole frames and partial PES payloads,
+damages Dolby frame headers, and compares the PID and STN extraction paths.
+It checks overlapping ranges, helper failure, the per-track opt-out, strict
+decoding, PCM sample boundaries, rejecting a mismatched fragment and restoring
+a matching copy byte for byte.
+
+For DTS-HD MA and 7.1 Dolby Digital Plus, use a disc with the corresponding
+streams. Check the reported frame counts and decode the entire file with
+`ffmpeg -v error -xerror -err_detect explode -i <track> -f null -`. Check
+the retained profile and channel count with FFprobe. Include a splice where
+an XLL frame straddles two extension packets.
+
 ## Manual checks
 
 The following checks use a short file of your own. A minute or two of H.264 or HEVC video

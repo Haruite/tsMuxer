@@ -1,5 +1,6 @@
 // Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "jsonListing.h"
 
 #include <cmath>
@@ -230,6 +231,15 @@ Value& Value::flag(const std::string& key, const bool value)
     v = Value();
     v.m_kind = Kind::Literal;
     v.m_text = value ? "true" : "false";
+    return *this;
+}
+
+Value& Value::nullValue(const std::string& key)
+{
+    Value& v = member(key);
+    v = Value();
+    v.m_kind = Kind::Literal;
+    v.m_text = "null";
     return *this;
 }
 

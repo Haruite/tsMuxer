@@ -460,6 +460,7 @@ stereo            | Adds a stereo track of the same sound, converted as `convert
 down-to-dts       | Available only for DTS-HD tracks. Filter out HD part. 
 down-to-ac3       | For TRUE-HD and E-AC3 (DD+) tracks. Keep the AC-3 core, drop the HD part. 
 drop-ac3-core     | **Matroska output or demux, TrueHD only.** A Blu-ray TrueHD stream carries an AC-3 core beside its lossless part. Matroska writes the core as a track of its own; with drop-ac3-core it is left out and the lossless stream is kept alone. A demux then writes `.thd` instead of `.ac3+thd`. A TS or a Blu-ray keeps the core, so it is ignored there with a warning.
+no-audio-repair   | **Blu-ray audio demux only.** Disable automatic recovery and padding for this track, including lossless TrueHD.
 no-truehd-repair  | **Lossless TrueHD demux only.** Keep extraction without recovery or gap filling. See the TrueHD extraction notes below.
 split-ac3-core    | **Demux only, disc TrueHD with its core only** (an A_AC3 line, without drop-ac3-core or down-to-ac3). Writes the two halves as `.thd` and `.ac3` files of their own beside the `.ac3+thd` file that holds the pair, in one pass. Anywhere else it is ignored with a warning.
 secondary         | Mux as secondary audio.  Available for DD+ and DTS-Express. 
@@ -468,6 +469,146 @@ w64               | **Demux only, LPCM only.** Write the track as Wave64 (`.w64`
 stretch           | Stretch audio by a given factor. Can be a decimal value or a fraction (e.g. 25/24), from 0.5 up to 2. Useful for fixing A/V sync issues caused by frame rate discrepancies. Audio tracks only: on a video or subtitle track it is ignored with a warning.
 merge-ac3-track   | **MKV only, A_MLP only.** Matroska track number of a classic AC-3 stream to interleave with this TrueHD track for Blu-ray-style muxing. Requires `track=<TrueHD track number>`. Do not add the AC-3 track as a separate meta line.
 merge-ac3-file    | **A_MLP only.** Path to an external classic AC-3 (`.ac3`) file to interleave with a standalone TrueHD (`.thd`) stream for Blu-ray-style muxing.
+
+### Extracting multiple ranges from one Blu-ray playlist
+
+Run `tsMuxeR episodes.meta output` with a meta file such as
+
+```text
+MUXOPT --demux --playlist-ranges=0:5400000,5400000:10800000 --demux-result=result.json
+V_MPEGH/ISO/HEVC, "BDMV/PLAYLIST/00800.mpls", stn=video:1
+A_MLP, "BDMV/PLAYLIST/00800.mpls", stn=audio:1
+S_HDMV/PGS, "BDMV/PLAYLIST/00800.mpls", stn=pg:1
+```
+
+This example extracts the first and second minutes to separate sets of files.
+Select the codecs and slots shown by `tsMuxeR --json BDMV/PLAYLIST/00800.mpls`.
+All lines must name the same MPLS. Use a folder as the destination. The presence
+of `stn=`, a playlist range option or `--demux-result` selects this extraction
+mode. Existing PID-only jobs without these options use the regular demuxer.
+
+#### Intervals and input reads
+
+- Times are integer ticks at 90,000 Hz from the start of the original playlist.
+  Each interval includes its start and excludes its end. Ranges may overlap,
+  repeat or appear out of order. Output numbering follows the requested order.
+- For one interval, use `--playlist-start=5400000 --playlist-end=10800000`.
+  An omitted endpoint defaults to the start or end of the playlist.
+  Alternatively repeat `--playlist-range=start:end` or supply the comma-separated
+  list above. Choose one form. Use these options in place of `--cut-start` and
+  `--cut-end` on this path.
+- Only intersecting PlayItems are scheduled. The CLPI entry point map bounds
+  the read with pre-roll and space for late packets. Adjacent and overlapping
+  byte ranges in a clip visit share a scan across all selected PIDs and outputs.
+  A playlist that plays a clip again can require another visit.
+- Video covers the interval from the preceding random access point to the
+  following one. `--cut-pictures=inside` selects complete GOPs inside it.
+  A video cut without usable entry points is reported as a track failure.
+  Audio uses its own frame timestamps. An interval beginning inside a GOP can
+  therefore have video pre-roll. Check the actual times in the report.
+- The mode accepts native Blu-ray streams. Use the regular mux path for
+  encoding, rendering or stream transformations outside this selection mode.
+
+#### Track selection and gaps
+
+Each line takes either `track=4352` for a physical PID or `stn=audio:1` for
+the first primary audio entry of each PlayItem. The STN number is one-based
+within `video`, `audio`, `pg`, `ig`, `secondary-audio`, `secondary-video`,
+`pip-pg` or `dv`. Several slots may use the same PID. A PID present in the
+clip but absent from the STN can still be requested by its physical number.
+
+A missing slot leaves a gap on the source timeline. The continuous parts on
+either side get separate files. Discontinuities in ordinary audio can also
+start a new file. Audio repair applies independently within each continuous
+part and range. Add `no-audio-repair` to a track line to disable it.
+For LPCM, `w64` selects Wave64.
+
+Use `S_HDMV/TEXTST` with the corresponding `stn=pg:N` or the TextST-only
+number `stn=textst:N`. The demuxer follows the referenced SubPath, maps
+each SubPlayItem's IN/OUT through its sync PlayItem and sync start, and
+writes native Matroska subtitle files. Each subclip keeps its own dialog
+style as CodecPrivate and the original presentation bytes. The block
+timestamps and durations reflect any cut. No subtitle rendering is involved.
+
+#### Reading JSON
+
+The MPLS listing includes `playlistDuration`, `playItems` with original
+IN/OUT and CLPI-only streams, `logicalTracks` with one occurrence per
+PlayItem, and `subPaths`. A missing PID is JSON null. `hasAc3Core` is null
+when a short probe cannot establish whether a companion is present.
+`clips` gives the actual played bounds and byte offsets. PlayItem,
+SubPath and SubPlayItem indices are zero-based.
+
+A playlist demux writes `result.json` by default. A plain name given with
+`--demux-result` goes in the output folder. A path with a directory is
+used as given. Multiple ranges have `.range_N.` in their file names.
+Use the reported paths to locate outputs.
+
+| Member | Meaning |
+|---|---|
+| `timeBase`, `duration` | Ticks per second and original playlist duration in ticks |
+| `reads`, `readWindows`, `readBytes` | Merged media byte intervals and totals, excluding index reads, probes and any audio recovery reads |
+| `ranges[]` | Requested `start` and `end`, actual video `outputStart`, chapters relative to that origin and selected tracks |
+| `tracks[]` | Selector, requested codec, totals, gaps on the playlist clock and independent parts |
+| `parts[]` | Path, source and output codecs, span, first and last PTS, frame and sample counts, bytes and recovery counters |
+| `occurrences[]` | Original PlayItem, physical PID, clip, source timing, read window and any SubPath reference |
+| `delay`, `delayMs` | First presentation relative to the range's output origin in ticks and rounded milliseconds |
+| `fileOffset` | Where to place the file's time zero relative to the output origin. SUP and MKS already carry local timestamps |
+| `damage`, `error`, `sourceErrors` | Dropped packet locations when available, track failure details and input-level errors |
+
+A declared gap or an interval without cues can give `partial` or `empty`
+with exit code 0. Inspect `gaps`, `resyncs` and `unfilledUnits` before
+joining files. A track failure sets a nonzero exit code and identifies the
+affected part. Completed files of other tracks remain available. A source
+failure affects all consumers of that input. Invalid job syntax is rejected
+before extraction.
+
+### Repairing Blu-ray audio during extraction
+
+Repair runs automatically for a single M2TS, played MPLS clips and playlist
+ranges. Select tracks by PID or STN slot. A raw audio file has no timestamps
+for missing frames, so uncorrected holes can shift all later sound.
+
+```text
+MUXOPT --demux --demux-result=result.json
+A_DTS, "BDMV/PLAYLIST/00800.mpls", stn=audio:2
+A_AC3, "BDMV/PLAYLIST/00800.mpls", stn=audio:3
+```
+
+The demuxer counts complete frames on the 90 kHz playlist clock. A normal
+initial delay is preserved. A gap is rounded against the cumulative output
+duration. Whole-frame extraction can still leave a small offset at a join.
+An initial or final fragment can establish missing time. A standalone M2TS
+needs a matching CLPI to establish the remaining duration after the last PES.
+
+- For AC-3 and E-AC-3, an intact PES can supply a damaged sync or length
+  field when the preceding frame format and the original CRC agree.
+- A matching clip can supply the missing audio. The demuxer checks CLPI
+  times, PID, codec, two preceding frames at their exact timestamps and
+  available fragment bytes. An interior repair also checks the next frame.
+  The search reads bounded windows. A distant or ambiguous copy may be missed.
+- DTS-HD MA and High Resolution with a core keep the core and extension
+  together. At a truncated MA boundary, the demuxer can close a two-packet
+  XLL frame and update its extension header and CRC when the sizes, sync
+  position and delay establish the exact end of the audio.
+- If recovery falls short, AC-3, standalone E-AC-3 and DTS core tracks can
+  use compatible FFmpeg-encoded silence. The demuxer can also reuse a
+  verified quiet frame from a compatible opening. DTS-HD needs the complete
+  HD frame. A 7.1 Dolby Digital Plus pair needs both substreams and an
+  eight-channel decode. FFmpeg checks repeated frames for the expected sample
+  count and a peak below -90 dBFS. Use `--ffmpeg=<file>` to select it.
+- LPCM preserves complete sample groups in a truncated frame and fills the
+  remainder with zeros. Original recovery and LPCM padding work without FFmpeg.
+- `down-to-ac3` on a TrueHD PID repairs the extracted companion.
+  Combined AC-3/TrueHD output, coreless DTS Express and unsupported packet
+  layouts do not receive synthetic audio.
+
+Inspect `repairedUnits`, `recoveredUnits`, `paddedUnits` and `unfilledUnits`
+in each result part. For these codecs one unit represents a frame including
+its dependent data. A part can have `status=success` and still contain
+padding. Silence preserves timing but cannot restore dialogue. Gaps over
+ten seconds or without compatible silence are reported as unfilled.
+Use the reported gaps and offsets to position separate files.
 
 ### Extracting lossless TrueHD from a Blu-ray playlist
 
@@ -495,7 +636,7 @@ The following steps run automatically for Blu-ray TrueHD with one timed unit per
   seconds or without compatible padding are reported and left unfilled.
 
 Add `no-truehd-repair` to the track line for an extraction without these steps.
-Combined AC-3/TrueHD output and extraction of the AC-3 companion are unchanged.
+Combined AC-3/TrueHD output keeps the original interleaving.
 
 ### TrueHD + AC-3 Compatibility Core Merge
 

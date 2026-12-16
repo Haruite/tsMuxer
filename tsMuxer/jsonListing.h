@@ -1,5 +1,6 @@
 // Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef JSON_LISTING_H_
 #define JSON_LISTING_H_
 
@@ -34,6 +35,7 @@ class Value
     Value& number(const std::string& key, int64_t value);
     Value& seconds(const std::string& key, double value);
     Value& flag(const std::string& key, bool value);
+    Value& nullValue(const std::string& key);
     Value& list(const std::string& key);    // the list of that name, made when it is not there
     Value& object(const std::string& key);  // the object of that name, made when it is not there
     [[nodiscard]] bool has(const std::string& key) const;
