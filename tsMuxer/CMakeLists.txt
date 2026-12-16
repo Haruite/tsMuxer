@@ -83,6 +83,9 @@ add_executable (tsmuxer
   nalUnits.cpp
   opusStreamReader.cpp
   pesPacket.cpp
+  bdmvClip.cpp
+  bdmvInfo.cpp
+  clipTransport.cpp
   playlistDemux.cpp
   playlistOutput.cpp
   programStreamDemuxer.cpp

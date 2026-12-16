@@ -4499,7 +4499,7 @@ static bool isKnownTrackParam(const std::string& name)
         "delPulldown", "stretch", "3d-plane", "hdr10-override", "save-srt",
         // audio
         "down-to-ac3", "down-to-dts", "merge-ac3-track", "merge-ac3-file", "drop-ac3-core", "split-ac3-core", "w64",
-        "convert", "stereo", "no-truehd-repair", "no-audio-repair",
+        "convert", "stereo", "no-truehd-repair", "no-audio-repair", "output-pid",
         // picture in picture
         "pipCorner", "pipHOffset", "pipVOffset", "pipScale", "pipLumma",
         // text subtitles

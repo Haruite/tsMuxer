@@ -31,6 +31,23 @@ streams. Check the reported frame counts and decode the entire file with
 the retained profile and channel count with FFprobe. Include a splice where
 an XLL frame straddles two extension packets.
 
+### Single-clip Blu-ray checks
+
+Run `python scripts/check_bdmv_clip.py path/to/tsmuxer` with the same
+tools. It generates test streams and checks output PID reservations,
+retained audio PIDs, a byte-identical clone, remapping, SUP and audio
+insertion, a multi-packet PMT and a synthetic interactive graphics PES
+round trip. It compares every retained transport packet with the source
+including ATS. Negative tests cover collisions, unsafe overwrites, bandwidth,
+queue limits, alignment, timing, CRCs, stream types, entry point addresses
+and an absent TrueHD companion. Existing output must survive failed writes.
+
+For a real disc, run the deep check on a copy of the M2TS and matching
+CLPI. Add a clip-relative SUP, then compare the original and final hashes,
+timestamps, entry point counts and reported warnings. Include a clip with
+two video indexes when testing UHD. Test interactive menu navigation in a
+player with the original authoring structures and the revised playlist.
+
 ## Manual checks
 
 The following checks use a short file of your own. A minute or two of H.264 or HEVC video

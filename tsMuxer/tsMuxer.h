@@ -1,5 +1,6 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef TS_MUXER_H_
 #define TS_MUXER_H_
 
@@ -14,6 +15,7 @@
 #include "avPacket.h"
 #include "hevc.h"
 #include "limits.h"
+#include "outputPid.h"
 
 enum V3Flags
 {
@@ -56,6 +58,7 @@ class TSMuxer final : public AbstractMuxer
    public:
     TSMuxer(MuxerManager* owner);
     ~TSMuxer() override;
+    void reservePid(int index, int pid) { m_outputPids.reserve(index, pid); }
     void intAddStream(const std::string& streamName, const std::string& codecName, int streamIndex,
                       const std::map<std::string, std::string>& params, AbstractStreamReader* codecReader) override;
     bool doFlush() override;
@@ -224,6 +227,7 @@ class TSMuxer final : public AbstractMuxer
     int m_patPmtDelta;  // how often write PAT/PMT
     bool m_m2tsMode;
     int m_curFileNum;
+    OutputPids m_outputPids;
     bool m_bluRayMode;
     bool m_hdmvDescriptors;
     // 64 bit: a split size is a byte count and 4 GiB is a perfectly ordinary one. As a uint32_t it

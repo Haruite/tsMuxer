@@ -1,5 +1,6 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "muxerManager.h"
 #include "audioConvert.h"
 #include "dvLayerPicture.h"
@@ -486,6 +487,25 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
     for (size_t i = 0; i < ci.size(); ++i) order[i] = i;
     if (dynamic_cast<TSMuxer*>(m_mainMuxer.get()) != nullptr)
         order = transportStreamAddOrder(ci, m_discoveryData);
+
+    for (const auto& si : ci)
+    {
+        const auto requested = si.m_addParams.find("output-pid");
+        if (requested == si.m_addParams.end() && !m_keepSourcePids)
+            continue;
+        auto* ts = dynamic_cast<TSMuxer*>(si.m_isSubStream && m_allowStereoMux ? m_subMuxer.get() : m_mainMuxer.get());
+        if (!ts)
+            THROW(ERR_USAGE, "output-pid and --keep-source-pids require transport stream or disc output")
+        const int index = si.m_streamReader->getStreamIndex();
+        if (requested != si.m_addParams.end())
+            ts->reservePid(index, OutputPids::parse(requested->second));
+        else
+        {
+            const auto ext = strToLowerCase(extractFileExt(unquoteStr(si.m_streamName)));
+            if (si.m_pid > 0 && (ext == "ts" || ext == "m2ts" || ext == "mts" || ext == "m2t" || ext == "mpls"))
+                ts->reservePid(index, si.m_pid);
+        }
+    }
 
     for (const size_t i : order)
     {
@@ -1723,6 +1743,7 @@ void MuxerManager::warnUnknownMuxOpts(const string& opts)
                                                       "--minbitrate",
                                                       "--mplsOffset",
                                                       "--new-audio-pes",
+                                                      "--keep-source-pids",
                                                       "--no-asyncio",
                                                       "--no-chapters",
                                                       "--no-dv-layer",
@@ -1776,6 +1797,12 @@ void MuxerManager::parseMuxOpt(const string& opts)
                 m_ptsOffset = llround(timeToFloat(paramPair[1]) * 90000.0);
             else
                 m_ptsOffset = strToInt64(paramPair[1].c_str()) * 2;  // source in a 45Khz clock
+        }
+        else if (paramPair[0] == "--keep-source-pids")
+        {
+            if (paramPair.size() != 1)
+                THROW(ERR_USAGE, "--keep-source-pids does not take a value")
+            m_keepSourcePids = true;
         }
         else if (paramPair[0] == "--no-asyncio")
             setAsyncMode(false);

@@ -44,6 +44,7 @@
 #include "mpegStreamReader.h"
 #include "muxerManager.h"
 #include "playlistDemux.h"
+#include "bdmvClip.h"
 #include "pgsStreamReader.h"
 #include "sampleCutter.h"
 #include "simplePacketizerReader.h"
@@ -1982,6 +1983,20 @@ All parameters in this group start with two dashes:
                       (pt-BR) is written as its ISO 639-2 code in this form.
                       Unlike the options below it is a command line argument, not
                       a MUXOPT entry, so that it also applies when listing a file.
+--check-bdmv-clip[=deep] [--clip-profile=bd|uhd|uhd-high] <clip.m2ts>
+                      Standalone command. Read a clip and CLPI and print JSON.
+                      Deep mode adds ES hashes, timing, queues and TrueHD checks.
+--bdmv-clip           MUXOPT. Write one numbered M2TS, CLPI and JSON report
+                      to a folder. Use track=PID lines from a single clip or
+                      --source-clip=<file.m2ts> for all source streams.
+--clip-info=<file>    Use this CLPI instead of looking beside the M2TS and
+                      in CLIPINF. --export-ig also saves selected menu PES.
+--preserve-es         Require the clip path. Keep original timing and ES
+                      bytes and verify them on read-back. Implicit for clips.
+--keep-source-pids    Retain TS input PIDs. Use output-pid= on a track for
+                      an explicit decimal or hexadecimal PID assignment.
+--clip-buffers=<video,audio,graphics>
+                      Per-stream queue limits in bytes. Zero is unlimited.
 --playlist-start=<ticks> / --playlist-end=<ticks>
                       Demux an interval of one MPLS in 90 kHz ticks, end excluded.
 --playlist-ranges=<start:end,...>
@@ -5983,6 +5998,26 @@ int main(int argc, char** argv)
     }
     argv = argv_vec.data();
 #endif
+    if (argc >= 2 && (string(argv[1]) == "--check-bdmv-clip" || string(argv[1]) == "--check-bdmv-clip=deep"))
+    {
+        string profile, buffers;
+        if (argc < 3)
+            return ExitCode::Usage;
+        for (int i = 2; i < argc - 1; ++i)
+        {
+            const string arg = argv[i];
+            if (strStartWith(arg, "--clip-profile=") && profile.empty() && arg.size() > 15)
+                profile = arg.substr(15);
+            else if (strStartWith(arg, "--clip-buffers=") && buffers.empty() && arg.size() > 15)
+                buffers = arg.substr(15);
+            else
+            {
+                std::cerr << "Unknown clip check argument " << arg << std::endl;
+                return ExitCode::Usage;
+            }
+        }
+        return bdmv::check(argv[argc - 1], string(argv[1]) == "--check-bdmv-clip=deep", profile, buffers);
+    }
     // ** --json ** (jsonListing.h): the listing of a source as one JSON document, and no line of text. Before
     // everything else, as from here on nothing but the document goes to the standard output; and around everything
     // else, so that the document is written on whatever way the run ends.
@@ -6723,6 +6758,62 @@ static int runTsMuxer(int argc, char** argv)
             argv[1] = madeMeta.name.data();
         }
         refuseUnreadableMeta(argv[1]);
+        bdmv::Job clipJob;
+        if (bdmv::parse(argv[1], clipJob))
+        {
+            const auto stem = extractFileName(clipJob.source);
+            auto destination = unquoteStr(argv[2]);
+            if (strToLowerCase(extractFileExt(destination)) == "m2ts")
+            {
+                if (extractFileName(destination) != stem)
+                    THROW(ERR_USAGE, "Clip output must preserve the source clip number " << stem)
+                destination = extractFileDir(destination);
+                if (destination.empty())
+                    destination = ".";
+            }
+            const auto folder = fsPath(destination);
+            if (!isValidFileName(destination) ||
+                (std::filesystem::exists(folder) && !std::filesystem::is_directory(folder)))
+                THROW(ERR_USAGE, "A BDMV clip needs an output directory")
+            // Do not let an output path alias any of the source media or the job file.
+            vector<string> extensions{".m2ts", ".clpi", ".json"};
+            if (clipJob.exportIg)
+            {
+                const bdmv::Info input(clipJob.info);
+                for (const auto& [pid, coding] : input.streams)
+                    if (coding.front() == 0x91)
+                    {
+                        int dest = clipJob.all ? pid : 0;
+                        for (const auto& track : clipJob.tracks)
+                            if (track.source == pid)
+                                dest = track.pid ? track.pid : pid;
+                        if (dest)
+                            extensions.push_back("." + std::to_string(dest) + ".ig.pes");
+                    }
+            }
+            for (const auto& ext : extensions)
+            {
+                const auto target = folder / fsPath(stem + ext);
+                const auto aliases = [&](const string& path)
+                {
+                    std::error_code error;
+                    return std::filesystem::equivalent(target, fsPath(path), error);
+                };
+                if (aliases(clipJob.source) || aliases(clipJob.info) || aliases(argv[1]))
+                    THROW(ERR_USAGE, "Clip destination would overwrite the source")
+                for (const auto& t : clipJob.tracks)
+                    if (aliases(t.file))
+                        THROW(ERR_USAGE, "Clip destination would overwrite a track")
+            }
+            KeepOldOutput keepOld;
+            const auto work = keepOld.forDemuxFolder(destination, 0);
+            createDir(work, true);
+            bdmv::write(clipJob, work);
+            keepOld.commit();
+            reportJobComplete();
+            LTRACE(LT_INFO, 2, "BDMV clip " << stem << " written and verified.");
+            return 0;
+        }
         DiskType dt =
             checkBluRayMux(argv[1], autoChapterLen, customChapterList, chapterInfo, firstMplsOffset, firstM2tsOffset,
                            insertBlankPL, blankNum, stereoMode, isoDiskLabel, demuxAsked, discNumbersGiven);

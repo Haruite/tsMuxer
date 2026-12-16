@@ -470,6 +470,103 @@ stretch           | Stretch audio by a given factor. Can be a decimal value or a
 merge-ac3-track   | **MKV only, A_MLP only.** Matroska track number of a classic AC-3 stream to interleave with this TrueHD track for Blu-ray-style muxing. Requires `track=<TrueHD track number>`. Do not add the AC-3 track as a separate meta line.
 merge-ac3-file    | **A_MLP only.** Path to an external classic AC-3 (`.ac3`) file to interleave with a standalone TrueHD (`.thd`) stream for Blu-ray-style muxing.
 
+### Choosing transport stream PIDs
+
+Use `output-pid=4354` or `output-pid=0x1102` on a track in a TS, M2TS
+or disc job. `track=` still selects the input. `--keep-source-pids`
+retains the PIDs of transport stream inputs, including played MPLS
+clips. An explicit output PID takes precedence. All requested PIDs are
+reserved before automatic assignment, even if the track appears last.
+The muxer rejects duplicate PIDs, system PIDs, the PMT and dedicated
+PCR PIDs and the null PID. Disc output also checks the stream's PID
+group. A PID assignment alone gives no guarantee of byte preservation.
+
+### Replacing one Blu-ray clip
+
+Use `--bdmv-clip` with one numbered M2TS and its matching CLPI. Run
+`tsmuxer job.meta output-folder`. The example below writes
+`00001.m2ts`, `00001.clpi` and `00001.json`. You can also supply the
+output M2TS path with the same clip number. Choose a different directory
+from the source. The original playlist, navigation and backup files
+are outside this job.
+
+To add a subtitle and retain every track in the clip, use this meta file.
+
+```text
+MUXOPT --bdmv-clip --source-clip="BDMV/STREAM/00001.m2ts"
+S_HDMV/PGS, "Chinese.sup", lang=zho
+```
+
+To select the source streams individually, omit `--source-clip`.
+Only listed streams are retained. This example keeps the main video and
+one audio stream, moves that audio to PID 4352 and adds a new AC-3 track.
+
+```text
+MUXOPT --bdmv-clip --keep-source-pids --preserve-es
+auto, "BDMV/STREAM/00001.m2ts", track=4113
+A_AC3, "BDMV/STREAM/00001.m2ts", track=4354, output-pid=4352
+A_AC3, "Chinese.ac3", output-pid=4353, lang=zho
+```
+
+- The clip number comes from the five-digit M2TS name. The CLI looks for
+  the CLPI beside the clip, then in CLIPINF. Supply `--clip-info="path"`
+  for an explicit location. Keep the indexed main video and PCR carrier.
+- `--keep-source-pids` and `--preserve-es` are implicit in this mode.
+  Retained streams keep the complete original TS packets except for
+  requested PID changes. This includes pre-roll, tails, original ATS,
+  PCR, PTS and DTS, video headers, audio companions and menu data.
+  Audio demux repair is bypassed. Options that would transform the
+  retained streams are rejected.
+- For newly added tracks, use a SUP file with clip-relative times,
+  48 kHz AC-3 or 48 kHz big-endian DTS core. Audio begins at the CLPI
+  presentation start. A signed `timeshift=` adjusts an added track.
+  Prepare each input for the destination clip's duration. The writer
+  fails if it cannot deliver every packet before its decoding time.
+- Use `S_HDMV/IGS` for an existing interactive graphics PID. The writer
+  carries its original PES, PMT descriptors and CLPI coding information.
+  Add `--export-ig` to save the timed PES of each selected menu stream
+  as `00001.<pid>.ig.pes`. A new `S_HDMV/IGS` line without `track=`
+  accepts these bounded PES on their original clock. Raw graphics
+  segments alone lack the timestamps. Button and menu editing is outside
+  this mode.
+- The writer uses available packet slots and gaps in the arrival schedule.
+  It updates the PMT, ProgramInfo, source packet count and EP_map SPNs,
+  then pads the output to 6144 bytes. It keeps compatible CLPI sections.
+  A single ATC, STC and program sequence is required. Edits that would
+  invalidate SSIF extents or unknown extension references are rejected.
+- A full read-back verifies the new pair before publishing it. The JSON
+  report includes the input and output PID mapping, presentation bounds
+  in 90 kHz ticks, packet counts, verification status and per-track
+  hashes. Inspect `warnings` even when all hashes match. Preserved
+  source defects, including short audio frames, can remain in the output.
+
+### Checking an M2TS and CLPI pair
+
+```text
+tsmuxer --check-bdmv-clip "BDMV/STREAM/00001.m2ts"
+tsmuxer --check-bdmv-clip=deep --clip-profile=uhd "out/00001.m2ts"
+```
+
+Both commands return JSON. The regular check scans the transport stream,
+including alignment, packet count, PAT and PMT checksums, stream types,
+actual PIDs, continuity, ATS spacing and PCR intervals. Each indexed
+entry must lead to a PES on the correct PID with the recorded PTS at
+the precision of the EP map. The profile defaults to the CLPI version
+and recording rate. `--clip-profile=bd`, `uhd` and `uhd-high` select
+the muxer's 48, 109 and 127.9 Mbit/s transport ceilings.
+
+The deep check also reports SHA-256 of elementary data and PES headers,
+checks the TrueHD companion and measures late payload and peak bytes
+waiting for their decoding time. A standalone check computes fingerprints.
+Clip writing compares them against the source or the added PES.
+`--clip-buffers=video,audio,graphics` takes three integer byte limits per
+PID, in that order, with zero disabling a limit. The profile and buffer
+options also work on the clip's MUXOPT line. The queue estimate removes
+payload at DTS, falling back to PTS. It is a scheduling diagnostic.
+Full decoder buffer simulation and player certification require separate
+validation. A failed structural check or exceeded explicit limit returns
+a nonzero exit code. Warnings are reported with a zero exit code.
+
 ### Extracting multiple ranges from one Blu-ray playlist
 
 Run `tsMuxeR episodes.meta output` with a meta file such as

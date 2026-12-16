@@ -1,5 +1,6 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "tsMuxer.h"
 #include "opusStreamReader.h"
 
@@ -510,6 +511,11 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
         tsStreamIndex = (V3_flags & 0x1e ? 0x12A0 : 0x1200) + m_pgsTrackCnt;
         m_pgsTrackCnt++;
     }
+    const int defaultPid = tsStreamIndex;
+    tsStreamIndex = m_outputPids.assign(streamIndex, defaultPid, m_bluRayMode, isV3());
+    if (codecName[0] == 'V' && !isSecondary && !isDvEnhancement && !m_dvBasePids.empty() &&
+        m_dvBasePids.back() == defaultPid)
+        m_dvBasePids.back() = tsStreamIndex;
     m_extIndexToTSIndex[streamIndex] = tsStreamIndex;
 
     // ** EACH TRACK OF THE OUTPUT IS NAMED WITH ITS PID. ** A transport stream or a disc gives each track a PID of its
