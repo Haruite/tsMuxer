@@ -59,3 +59,4 @@ bin/w64.zip
 /build.ninja
 *.log
 .DS_Store
+.idea
