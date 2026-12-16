@@ -19,7 +19,7 @@ constexpr int STEP = 75;  // 90 kHz ticks
 constexpr int MAX_GAP = 12000;  // a ten second discontinuity is more likely to be a different clock
 constexpr size_t SEED_UNITS = 32;
 
-bool major(const uint8_t* data, const size_t size)
+bool isTrueHDMajorSync(const uint8_t* data, const size_t size)
 {
     return size >= MLP_FULL_HEADER_LEN && memcmp(data + 4, "\xf8\x72\x6f\xba", 4) == 0;
 }
@@ -76,7 +76,7 @@ uint8_t crc(const uint8_t* p, const int first, const int end, const uint8_t poly
 // metadata and unrecognised extension data are opaque and kept byte for byte.
 std::vector<Restart> restarts(const std::vector<uint8_t>& group)
 {
-    if (group.size() < 32 || !major(group.data(), group.size()))
+    if (group.size() < 32 || !isTrueHDMajorSync(group.data(), group.size()))
         return {};
     const size_t size = MLPCodec::getFrameSize(group.data());
     if (size > group.size())
@@ -168,7 +168,8 @@ TrueHDRepair::TrueHDRepair(const int pid, const std::vector<std::string>& files,
 // original parity all agree. A short payload with missing samples cannot pass this test.
 bool TrueHDRepair::fixLength(uint8_t* data, const size_t size) const
 {
-    if (size < MLP_FULL_HEADER_LEN || size > 8190 || (size & 1) || major(data, size) || !m_codec.m_substreams)
+    if (size < MLP_FULL_HEADER_LEN || size > 8190 || (size & 1) || isTrueHDMajorSync(data, size) ||
+        !m_codec.m_substreams)
         return false;
     size_t pos = 4, end = 0;
     for (int i = 0; i < m_codec.m_substreams; ++i)
@@ -225,7 +226,7 @@ bool TrueHDRepair::recover(MemoryBlock& out, const int missing)
             // MPLS can round OUT one 45 kHz tick below the donor CLPI. Keep
             // the final dependent unit in that sliver only with its end-of-stream
             // marker and zero discard padding. The next gap absorbs the one AU.
-            if (pts == clip.end && (pts >= copy.end || major(data.data(), data.size()) ||
+            if (pts == clip.end && (pts >= copy.end || isTrueHDMajorSync(data.data(), data.size()) ||
                                     memcmp(data.data() + data.size() - 6, "\xd2\x34\xe0\x00", 4)))
                 return true;
             if (count >= missing + 2 || pts > clip.end || data.size() < MLP_FULL_HEADER_LEN ||
@@ -268,7 +269,7 @@ bool TrueHDRepair::findQuietOpening(const std::string& ffmpeg)
         {
             if (candidate.empty())
             {
-                if (!major(data.data(), data.size()) || memcmp(data.data() + 8, m_seed.data() + 8, 4) ||
+                if (!isTrueHDMajorSync(data.data(), data.size()) || memcmp(data.data() + 8, m_seed.data() + 8, 4) ||
                     (data[20] >> 4) != m_codec.m_substreams)
                     return false;
             }
@@ -308,7 +309,8 @@ bool TrueHDRepair::prepareSilence()
     m_seed.clear();
     m_offsets.resize(1);
     Bytes encoded;
-    if (!audioConvert::quietTrueHD(ffmpeg, encoded, rate, channels, 16) || !major(encoded.data(), encoded.size()))
+    if (!audioConvert::quietTrueHD(ffmpeg, encoded, rate, channels, 16) ||
+        !isTrueHDMajorSync(encoded.data(), encoded.size()))
         return false;
     MLPCodec check;
     if (!check.decodeFrame(encoded.data(), encoded.data() + encoded.size()) || check.m_channels != channels ||
@@ -317,7 +319,7 @@ bool TrueHDRepair::prepareSilence()
     size_t p = 0;
     while (p + 4 <= encoded.size() && m_offsets.size() <= SEED_UNITS)
     {
-        if (p && major(encoded.data() + p, encoded.size() - p))
+        if (p && isTrueHDMajorSync(encoded.data() + p, encoded.size() - p))
             break;
         const int size = MLPCodec::getFrameSize(encoded.data() + p);
         if (size < 8 || p + size > encoded.size())
@@ -418,7 +420,7 @@ void TrueHDRepair::write(MemoryBlock& out, const size_t clip, const int64_t pts,
     }
     const auto& item = m_clips[clip];
     const int64_t at = item.position + pts - item.start;
-    const bool sync = major(data, size);
+    const bool sync = isTrueHDMajorSync(data, size);
     if (m_first == INT64_MIN)
         m_first = at;
     if (MLPCodec::getFrameSize(data) != static_cast<int>(size))
