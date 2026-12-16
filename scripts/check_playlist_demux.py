@@ -158,6 +158,20 @@ def check(root, exe):
     require(listing["playlistDuration"] == 1440000 and report["timeBase"] == 90000, "time base")
     print("09  Logical track, physical track and result JSON")
 
+    raw = disc.parent.parent / "STREAM/00000.m2ts"
+    physical = [("V_MPEG4/ISO/AVC", "track=4113"), ("A_AC3", "track=4352")]
+    single = demux("standalone", raw, physical, "--check-pmt")
+    audio = single["ranges"][0]["tracks"][1]["parts"][0]
+    require(not single["durationEstimated"] and single["duration"] == 360000, "CLPI timebase")
+    require(payload(single, t=1) == source[1][:block] and audio["channels"] == 2 and
+            audio["samples"] == 4 * audio["sampleRate"], "standalone audio report")
+    detached = root / "without clip info.m2ts"
+    detached.write_bytes(raw.read_bytes())
+    loose = demux("detached", detached, physical, "--check-pmt")
+    require(loose["durationEstimated"] and payload(loose) == payload(single) and
+            payload(loose, t=1) == payload(single, t=1), "no synthetic tail from PCR")
+    print("    Standalone M2TS reports with and without CLPI")
+
     failure = demux("failure", disc, [VIDEO, TRUEHD, SECOND], code=2)
     require(failure["status"] == "partial" and payload(failure) == source[0] and
             payload(failure, t=2) == source[2], "unaffected outputs")
@@ -165,7 +179,28 @@ def check(root, exe):
     require(error["status"] == "failed" and error["failedPid"] == 4352 and "error" in error, "error location")
     missing = demux("missing", disc.with_name("99999.mpls"), [VIDEO], code=2)
     require(missing["status"] == "failed" and missing["sourceErrors"], "source error")
-    print("10  Track error isolation and missing input")
+    def conflict(data, i, pos, end):
+        data[end - 21] = 0x82  # DTS in STN, AC-3 in the PMT
+
+    mismatch = demux("mismatch", rewrite(disc, 7, conflict), [VIDEO, ("A_DTS", "stn=audio:1")],
+                     "--check-pmt", code=2)
+    bad = mismatch["ranges"][0]["tracks"][1]
+    require(bad.get("error") and not bad["parts"] and payload(mismatch) == source[0], "fatal PMT conflict")
+
+    # A missing PID can close the previous file before the reader notices the missing PlayItem.
+    clip = raw.with_name("00002.m2ts")
+    original = clip.read_bytes()
+    damaged = bytearray(original)
+    for offset in range(0, len(damaged), 192):
+        if struct.unpack_from(">H", damaged, offset + 5)[0] & 8191 == 4353:
+            damaged[offset + 5:offset + 7] = b"\x1f\xff"
+    clip.write_bytes(damaged)
+    lost = demux("lost", disc, [SECOND], "--check-pmt", code=2)
+    clip.write_bytes(original)
+    failed = lost["ranges"][0]["tracks"][0]["parts"][-1]
+    require(failed["failedPlayItem"] == 2 and [o["playItem"] for o in failed["occurrences"]] == [2, 3],
+            "retry ranges must include the missing PlayItem")
+    print("10  Track error isolation, transport conflicts and missing input")
 
     sub = text_fixture(disc)
     text = demux("text", sub, [VIDEO, FIRST, TEXT])
@@ -173,7 +208,9 @@ def check(root, exe):
     require(json.loads(invoke("--json", sub))["subPaths"][0]["items"][1]["start"] == 810000, "SubPath times")
     tracks = text["ranges"][0]["tracks"][2]["parts"]
     require([p["start"] for p in tracks] == [90000, 810000], "SubPlayItem clock")
+    require(tracks[0]["styleHash"] != tracks[1]["styleHash"], "distinct TextST styles")
     for i, p in enumerate(tracks):
+        require((p["cueStart"], p["cueEnd"]) == (90000, 450000), "local TextST cue bounds")
         data = Path(p["path"]).read_bytes()
         require(b"S_HDMV/TEXTST" in data and b"\x81\x00\x0d" + bytes([87 + i]) in data, "style segment")
         require(b"hello" in data and b"world" in data, "missing TextST blocks")
@@ -223,7 +260,9 @@ def check(root, exe):
                     "-ac", "2", "-c:a", "pcm_s24le", "tone.wav"], cwd=root, check=True)
     pcm = author("pcm", 'A_LPCM, "tone.wav"', "--split-duration=4s")
     wave = demux("w64", pcm, [("A_LPCM", "stn=audio:1, w64")])
-    output = wave["ranges"][0]["tracks"][0]["parts"][0]["path"]
+    part = wave["ranges"][0]["tracks"][0]["parts"][0]
+    require((part["channels"], part["bitsPerSample"], part["samples"]) == (2, 24, 768000), "PCM metadata")
+    output = part["path"]
 
     def decoded(audio):
         return subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-i", audio, "-f", "s24le", "-"])

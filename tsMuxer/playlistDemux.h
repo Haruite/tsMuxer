@@ -40,6 +40,7 @@ struct Request
     string source, report, ffmpeg;
     vector<Interval> ranges;
     vector<Selection> tracks;
+    bool standalone = false, checkPmt = false;
     bool inside = false;
     bool chapters = true;
     int angle = 1;
@@ -60,7 +61,8 @@ struct Span
     int64_t videoStart = -1, videoEnd = -1;
     int64_t firstPts = -1, lastPts = -1;
     int64_t packets = 0;
-    bool firstInClip = false, lastInClip = false;
+    bool firstInClip = false, lastInClip = false, estimatedEnd = false;
+    int64_t clipStart = -1;
     bool continuesPrevious = false, continuedByNext = false;
     int64_t offset() const { return start - in; }
 };
@@ -92,7 +94,9 @@ struct FileResult
     int64_t first = -1, last = -1, frames = 0, samples = 0, bytes = 0;
     int64_t dropped = 0, resyncs = 0, recovered = 0, repaired = 0, padded = 0, unfilled = 0;
     vector<Damage> damage;
-    int sampleRate = 0;
+    int sampleRate = 0, channels = 0, bits = 0;
+    string profile, styleHash;
+    int64_t cueStart = -1, cueEnd = -1;
     bool success = false, empty = false;
 };
 

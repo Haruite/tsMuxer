@@ -37,7 +37,7 @@ def check(root, exe):
     def extract(name, source, codec, native=True, options="", params=""):
         dest = root / name
         dest.mkdir()
-        track = "stn=audio:1" if native else "track=4352"
+        track = "stn=audio:1" if native and source.suffix == ".mpls" else "track=4352"
         flag = "--demux-result=result.json" if native else "--playlist-clips=played"
         run(f"--demux --no-chapters {flag} {options}", f'{codec}, "{source}", {track}{params}', dest)
         if not native:
@@ -85,6 +85,9 @@ def check(root, exe):
         path.write_bytes(broken)
         result = extract(f"{label}-pad", playlist, codec)[0][0]
         data = payload(result)
+        raw = extract(f"{label}-standalone", path, codec, options="--check-pmt")[0][0]
+        require(payload(raw) == data and raw["paddedUnits"] == 3 and raw["samples"] == good["samples"],
+                f"{label} standalone repair report")
         require(result["paddedUnits"] == 3 and not result["unfilledUnits"] and result["status"] == "success",
                 f"{label} padding")
         require(len(data) == len(ref) and data[:lo] == ref[:lo] and data[hi:] == ref[hi:], f"{label} splice")

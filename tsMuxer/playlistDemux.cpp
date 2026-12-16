@@ -14,7 +14,9 @@
 #include <fs/systemlog.h>
 #include <fs/textfile.h>
 
+#include "clipTransport.h"
 #include "encryptedInput.h"
+#include "tsDemuxer.h"
 #include "metaDemuxer.h"
 #include "muxerManager.h"
 #include "pesPacket.h"
@@ -217,10 +219,11 @@ Selection select(const vector<string>& fields, Request& req)
     sel.codec = trimStr(fields[0]);
     const string path = unquoteStr(trimStr(fields[1]));
     const auto ext = strToLowerCase(extractFileExt(path));
-    if (ext != "mpls" && ext != "mpl")
-        THROW(ERR_USAGE, "Playlist demux requires an MPLS source, got " << path)
+    req.standalone = ext == "m2ts" || ext == "mts";
+    if (!req.standalone && ext != "mpls" && ext != "mpl")
+        THROW(ERR_USAGE, "Expected an MPLS or M2TS source, got " << path)
     if (!req.source.empty() && path != req.source)
-        THROW(ERR_USAGE, "All tracks of a playlist demux must name the same playlist.")
+        THROW(ERR_USAGE, "All tracks of a structured demux must name the same source.")
     req.source = path;
     for (size_t i = 2; i < fields.size(); ++i)
     {
@@ -255,6 +258,8 @@ Selection select(const vector<string>& fields, Request& req)
     }
     if ((sel.pid != 0) == (sel.number != 0))
         THROW(ERR_USAGE, "Select exactly one of track=PID and stn=category:number on each line.")
+    if (req.standalone && (!sel.pid || sel.params.count("angle")))
+        THROW(ERR_USAGE, "Standalone M2TS demux requires track=PID and has no STN or angles.")
     return sel;
 }
 }  // namespace
@@ -284,7 +289,7 @@ bool parseRequest(const string& meta, Request& req)
                 if (key.empty() || key == "MUXOPT")
                     continue;
                 if (key == "--playlist-start" || key == "--playlist-end" || key == "--playlist-range" ||
-                    key == "--playlist-ranges" || key == "--demux-result")
+                    key == "--playlist-ranges" || key == "--demux-result" || key == "--check-pmt")
                     selected = true;
                 opts.emplace_back(key, value);
             }
@@ -314,6 +319,8 @@ bool parseRequest(const string& meta, Request& req)
             req.report = value;
         else if (key == "--ffmpeg")
             req.ffmpeg = value;
+        else if (key == "--check-pmt")
+            req.checkPmt = true;
         else if (key == "--no-chapters")
             req.chapters = false;
         else if (key == "--cut-pictures" && (value == "cover" || value == "inside"))
@@ -323,8 +330,6 @@ bool parseRequest(const string& meta, Request& req)
     }
     if (!req.ranges.empty() && (start >= 0 || end >= 0))
         THROW(ERR_USAGE, "Do not mix --playlist-start/--playlist-end with --playlist-ranges.")
-    if (req.ranges.empty())
-        req.ranges.push_back({start < 0 ? 0 : start, end});
     if (req.report.empty())
         req.report = "result.json";
     std::set<string> labels;
@@ -334,6 +339,10 @@ bool parseRequest(const string& meta, Request& req)
         if (!labels.insert(sel.label()).second)
             THROW(ERR_USAGE, "Duplicate selection " << sel.label())
     }
+    if (req.standalone && (!req.ranges.empty() || start != UNSET || end != UNSET || req.inside))
+        THROW(ERR_USAGE, "Playlist ranges require an MPLS source.")
+    if (req.ranges.empty())
+        req.ranges.push_back({start < 0 ? 0 : start, end});
     if (req.tracks.empty())
         THROW(ERR_USAGE, "No playlist tracks selected.")
     return true;
@@ -470,6 +479,73 @@ struct Index
     CLPIParser info;
     bool exists = false;
     string file;
+    std::map<int, Type> streams;
+    bool inspected = false;
+    int64_t firstPes = -1;
+
+    // Probe the program once per physical file, even across ranges and repeated visits.
+    // Standalone clips without CLPI also need a presentation origin independent of the chosen PID.
+    void inspect(bool needClock = false)
+    {
+        if (inspected || !exists)
+            return;
+        File source;
+        if (!source.open(file.c_str(), File::ofRead))
+            return;
+        TS_program_association_section pat;
+        std::map<int, bdmv::Psi> tables;
+        vector<bdmv::Packet> block(256);
+        for (int i = 0; i < 128; ++i)
+        {
+            if (stopSignal())
+                THROW(ERR_COMMON, "Disc extraction stopped")
+            const int bytes = source.read(block.data(), static_cast<uint32_t>(block.size() * 192));
+            for (int j = 0; j < bytes / 192; ++j)
+            {
+                const auto& packet = block[j];
+                const int pid = ((packet[5] & 31) << 8) | packet[6];
+                if (!pid || pat.pmtPids.count(pid))
+                {
+                    auto& table = tables[pid];
+                    const bdmv::Header h(packet);
+                    if ((!h.start && !table.need) || !table.feed(h))
+                        continue;
+                    auto& data = table.data;
+                    data.insert(data.begin(), 0);  // reassembled section with zero pointer_field
+                    if (!pid)
+                        pat.deserialize(data.data(), static_cast<int>(data.size()));
+                    else
+                    {
+                        TS_program_map_section pmt;
+                        if (!pmt.deserialize(data.data(), static_cast<int>(data.size())) ||
+                            !pat.programsOfPid[pid].count(pmt.program_number))
+                            continue;
+                        for (const auto& [id, entry] : pmt.pidList)
+                            streams[id] = entry.m_streamType;
+                        inspected = true;
+                        if (!needClock)
+                            return;
+                    }
+                }
+                else if (needClock && (packet[5] & 64) && streams.count(pid))
+                {
+                    const bdmv::Header h(packet);
+                    if (h.length < 14 || !(h.payload[7] & 128))
+                        continue;
+                    const bdmv::Pes pes(h);
+                    const bool video = isVideoStreamType(streams.at(pid));
+                    if (firstPes < 0 || video)
+                        firstPes = pes.pts;
+                    if (video)
+                        return;
+                }
+            }
+            if (bytes < static_cast<int>(block.size() * 192))
+                break;
+        }
+        inspected = true;
+    }
+
     explicit Index(const string& path) : file(path)
     {
         exists = fileExists(file);
@@ -596,6 +672,26 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
 {
     vector<Span> spans;
     std::set<std::pair<int, size_t>> subItems;
+    if (req.standalone)
+    {
+        const auto& clip = indexes.at(req.source);
+        auto& span = spans.emplace_back();
+        span.file = req.source;
+        span.pid = sel.pid;
+        if (const auto it = clip.info.m_streamInfo.find(sel.pid); it != clip.info.m_streamInfo.end())
+            attributes(span, it->second);
+        else if (const auto found = clip.streams.find(sel.pid); found != clip.streams.end())
+            span.type = found->second;
+        else
+            THROW(ERR_SOURCE, "Unknown PID " << sel.pid << " in " << req.source)
+        span.estimatedEnd = clip.last <= clip.first;
+        span.in = span.estimatedEnd ? clip.firstPes : clip.first;
+        span.end = range.end;
+        span.out = span.in + range.end;
+        span.firstInClip = span.lastInClip = true;
+        span.videoStart = span.in;
+        span.videoEnd = span.out;
+    }
     for (size_t i = 0; i < entries.size(); ++i)
     {
         const auto* stream = selected(parser, entries[i], sel);
@@ -692,7 +788,23 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
         else
             try
             {
-                index.bounds(span, req.inside);
+                span.clipStart = req.standalone ? span.in : index.first;
+                if (req.checkPmt)
+                {
+                    index.inspect();
+                    const auto it = index.streams.find(span.pid);
+                    if (it != index.streams.end() && it->second != span.type)
+                    {
+                        track.error = span.file + " PID " + to_string(span.pid) + " has " + codecName(it->second) +
+                                      " in PMT, expected " + codecName(span.type);
+                        track.parts.clear();
+                        return;
+                    }
+                    if (!index.streams.empty() && it == index.streams.end())
+                        part.fail(span, "PID " + to_string(span.pid) + " absent from PMT of " + span.file);
+                }
+                if (!req.standalone)
+                    index.bounds(span, req.inside);
             }
             catch (const VodCoreException& e)
             {
@@ -1002,12 +1114,18 @@ void addPart(Value& v, const FileResult& p, const vector<Span>& spans, const str
 {
     const auto& first = spans.front();
     const auto start = p.start >= 0 ? p.start : first.start;
-    const auto end = p.end >= 0 ? p.end : spans.back().end;
+    // A missing PlayItem can follow a file closed early by a timestamp
+    // discontinuity. Include the whole failed remainder for selective retries.
+    const auto end = p.success && p.end >= 0 ? p.end : spans.back().end;
     v.number("start", start).number("end", end).text("codec", p.codec)
         .text("sourceCodec", codecName(first.type)).number("frames", p.frames)
         .number("samples", p.samples).number("sampleRate", p.sampleRate).number("bytes", p.bytes)
         .number("droppedBytes", p.dropped).number("resyncs", p.resyncs).number("recoveredUnits", p.recovered)
         .number("repairedUnits", p.repaired).number("paddedUnits", p.padded).number("unfilledUnits", p.unfilled);
+    if (isAudioStreamType(first.type))
+        v.number("channels", p.channels).number("bitsPerSample", p.bits).text("profile", p.profile);
+    if (!p.styleHash.empty())
+        v.text("styleHash", p.styleHash).number("cueStart", p.cueStart).number("cueEnd", p.cueEnd);
     for (const auto& problem : p.damage)
         v.list("damage").addObject().number("playItem", problem.item).number("pid", problem.pid)
             .number("byte", problem.byte).number("size", problem.size).text("reason", problem.reason);
@@ -1038,7 +1156,8 @@ void addPart(Value& v, const FileResult& p, const vector<Span>& spans, const str
         if (s.firstPts >= 0 && s.start == a && s.end == b)
             o.number("firstSourcePts", s.firstPts).number("lastSourcePts", s.lastPts);
         if (isVideoStreamType(s.type))
-            o.number("videoStart", s.videoStart + s.offset()).number("videoEnd", s.videoEnd + s.offset());
+            o.number("videoStart", s.videoStart + s.offset()).number("videoEnd", s.videoEnd + s.offset())
+                .number("frameRateIndex", s.rate).number("clipStart", s.clipStart);
         if (s.subPath >= 0)
             o.number("subPath", s.subPath).number("subPlayItem", s.subItem).number("characterCode", s.charset);
     }
@@ -1052,6 +1171,10 @@ void Piece::fail(const Span& span, const string& reason)
     error = reason;
     failedItem = span.item;
     failedPid = span.pid;
+    // Empty occurrences may precede the next timestamped file. Keep them
+    // in the failed range even when an earlier file has already closed.
+    if (!span.packets && start > span.start)
+        start = span.start;
     LTRACE(LT_WARN, 2, "Playlist demux, PlayItem " << span.item << ", PID " << span.pid << " of " << span.file
                                                     << ": " << reason);
 }
@@ -1059,13 +1182,31 @@ void Piece::fail(const Span& span, const string& reason)
 int run(Request& req, MuxerManager& owner, const string& work, const string& destination, string& json)
 {
     MPLSParser parser;
-    if (!parser.parse(req.source.c_str()))
-        THROW(ERR_SOURCE, "Cannot read playlist " << req.source)
-    parser.selectAngle(req.angle);
-    const auto entries = tables(parser);
-    const auto pos = positions(parser);
-    const auto duration = pos.back();
     Indexes indexes;
+    Tables entries;
+    bool estimate = false;
+    vector<int64_t> pos;
+    if (req.standalone)
+    {
+        auto& clip = indexes.try_emplace(req.source, req.source).first->second;
+        if (!clip.exists)
+            THROW(ERR_SOURCE, "Cannot open " << req.source)
+        estimate = clip.last <= clip.first;
+        clip.inspect(estimate);
+        const auto length = estimate ? getTSDuration(req.source.c_str()) : clip.last - clip.first;
+        if (length <= 0 || (estimate && clip.firstPes < 0))
+            THROW(ERR_SOURCE, "Cannot establish the M2TS clock of " << req.source)
+        pos = {0, length};
+    }
+    else
+    {
+        if (!parser.parse(req.source.c_str()))
+            THROW(ERR_SOURCE, "Cannot read playlist " << req.source)
+        parser.selectAngle(req.angle);
+        entries = tables(parser);
+        pos = positions(parser);
+    }
+    const auto duration = pos.back();
     std::map<std::pair<size_t, string>, Input> inputs;
     vector<vector<Track>> results(req.ranges.size());
     for (size_t i = 0; i < req.ranges.size(); ++i)
@@ -1126,7 +1267,8 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
 
     Value doc;
     doc.number("format", 1).text("source", req.source).number("timeBase", CLOCK)
-        .number("duration", duration).number("readBytes", reader.read);
+        .number("duration", duration).number("readBytes", reader.read)
+        .flag("durationEstimated", estimate);
     int64_t windows = 0;
     bool failed = false, partial = false, any = false;
     doc.list("reads");

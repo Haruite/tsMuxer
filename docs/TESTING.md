@@ -15,7 +15,9 @@ must decode as silence, and a matching alternate must restore the original bytes
 For the playlist interface run `python scripts/check_playlist_demux.py path/to/tsmuxer`.
 It also needs FFprobe. The checks cover range selection and shared reads, PID switches,
 shared and missing slots, source and track failures, native TextST blocks, a PlayItem
-boundary inside a GOP, and 24-bit LPCM round-tripping through Wave64.
+boundary inside a GOP, and 24-bit LPCM round-tripping through Wave64. The same test
+compares standalone M2TS results with and without CLPI, checks a PMT conflict, and
+verifies that retry ranges include missing PlayItems after a timestamp gap.
 
 Run `python scripts/check_audio_repair.py path/to/tsmuxer` with the same tools and
 the FFmpeg E-AC-3 encoder. The script checks AC-3, E-AC-3, DTS, 24-bit LPCM and

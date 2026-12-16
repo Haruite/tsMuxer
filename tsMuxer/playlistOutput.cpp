@@ -12,6 +12,8 @@
 
 #include "ac3Codec.h"
 #include "audioRepair.h"
+#include "clipHash.h"
+#include "dtsStreamReader.h"
 #include "lpcmStreamReader.h"
 #include "matroskaMuxer.h"
 #include "mkvCopyStreamReader.h"
@@ -145,7 +147,7 @@ struct Output::State
         {
             vector<discAudio::Clip> clips;
             for (const auto& s : p.spans)
-                clips.push_back({s.file, s.in, s.out, s.start, s.pid});
+                clips.push_back({s.file, s.in, s.estimatedEnd ? 0 : s.out, s.start, s.pid});
             sound = std::make_unique<discAudio::Repair>(type, std::move(clips), ffmpeg, coreOnly);
         }
         if (fix && p.codec == "A_MLP" && !sel.params.count("no-truehd-repair"))
@@ -155,6 +157,8 @@ struct Output::State
             for (const auto& span : p.spans)
             {
                 files.push_back(span.file);
+                if (span.estimatedEnd)
+                    continue;  // A raw file's PCR span cannot establish a missing tail.
                 auto& item = items.emplace_back();
                 item.fileName = extractFileName(span.file);
                 item.IN_time = static_cast<uint32_t>(span.in / 2);
@@ -173,6 +177,21 @@ struct Output::State
     {
         if (buffer.empty())
             return;
+        // Inspect the first buffered HD audio block before it leaves memory. The
+        // core channel count alone cannot describe an extension or object audio.
+        if (part.bytes == static_cast<int64_t>(buffer.size()) && (type == Type::AUDIO_DTS_HD_MA ||
+                                                                 type == Type::AUDIO_DTS_HD))
+        {
+            auto probe = buffer;
+            DTSStreamReader dts;
+            const auto desc = dts.checkStream(probe.data(), static_cast<int>(probe.size()),
+                                              AbstractStreamReader::ContainerType::ctM2TS, static_cast<int>(type), 0);
+            if (desc.codecInfo.codecID)
+            {
+                part.channels = dts.getChannels();
+                part.profile = desc.streamDescr;
+            }
+        }
         if (file.write(buffer.data(), static_cast<uint32_t>(buffer.size())) != static_cast<int>(buffer.size()))
             THROW(ERR_OUTPUT, "Cannot write " << path)
         buffer.clear();
@@ -265,6 +284,14 @@ struct Output::State
         packet.codecID = copy->getCodecInfo().codecID;
         if (!mks->muxPacket(packet))
             THROW(ERR_OUTPUT, "Cannot write TextST to " << path)
+        if (!part.frames)
+        {
+            bdmv::Sha256 hash;
+            hash.add(style.data(), style.size());
+            part.styleHash = hash.digest();
+            part.cueStart = packet.pts / SCALE;
+        }
+        part.cueEnd = (std::max)(part.cueEnd, (packet.pts + packet.duration) / SCALE);
         mark(from + span.offset());
     }
 
@@ -293,7 +320,9 @@ struct Output::State
         if (!pcm->isDemuxToW64() && part.bytes + n > UINT32_MAX)
             THROW(ERR_OUTPUT, "LPCM exceeds RIFF size limit. Add w64 to the track line.")
         write(scratch.data() + offset, n);
-        mark(time, n / (bytes * pcm->getChannels()), pcm->getFreq());
+        part.channels = pcm->getChannels();
+        part.bits = bytes * 8;
+        mark(time, n / (bytes * part.channels), pcm->getFreq());
     }
 
     void lossless(const uint8_t* data, size_t size, int64_t time)
@@ -310,6 +339,9 @@ struct Output::State
                 auto* unit = const_cast<uint8_t*>(data + off);
                 if (!mlp.decodeFrame(unit, unit + n))
                     THROW(ERR_SOURCE, "Invalid TrueHD major sync")
+                part.channels = mlp.m_channels;
+                if (mlp.m_substreams == 4 || part.profile.empty())
+                    part.profile = mlp.m_substreams == 4 ? "TrueHD Atmos" : "TrueHD";
             }
             if (mlp.m_samplerate)
             {
@@ -561,6 +593,8 @@ struct Output::State
         else
         {
             write(unit.data.data(), unit.data.size());
+            if (type == Type::AUDIO_AC3 || type == Type::AUDIO_DTS || choice.params.count("down-to-ac3"))
+                part.channels = unit.frame.channels;
             mark(time, unit.frame.samples, unit.frame.rate);
         }
     };
@@ -714,7 +748,7 @@ struct Output::State
             return;
         }
         if (audioEnd != INT64_MIN && (type != Type::AUDIO_TRUE_HD || sound) && part.spans.back().lastInClip &&
-            audioEnd < part.end - 2880)
+            !part.spans.back().estimatedEnd && audioEnd < part.end - 2880)
         {
             part.gaps.push_back({audioEnd, part.end});
             part.end = audioEnd;

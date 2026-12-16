@@ -2002,11 +2002,14 @@ All parameters in this group start with two dashes:
 --playlist-ranges=<start:end,...>
                       Demux several intervals in one pass. Each has its own files.
 --demux-result=<file.json>
-                      Write the playlist extraction report (default result.json).
+                      Write the MPLS or standalone M2TS extraction report (default result.json).
+                      For one M2TS use track=PID, without playlist ranges.
                       In playlist demux use stn=audio:1, stn=video:1, stn=pg:1,
                       etc. to follow an STN slot, or track=PID for a physical PID.
                       Add no-audio-repair to an audio line to disable recovery
                       and padding for that track during disc extraction.
+--check-pmt           Verify selected Blu-ray PIDs and stream types against PAT/PMT
+                      during structured demux. A stream type conflict is fatal.
 --playlist-clips=<how> How the clips of a Blu-ray playlist are muxed. played,
                       the default, takes from each clip only the part its play
                       item plays: from the key picture at or before the point
@@ -6061,7 +6064,7 @@ static int runProgram(int argc, char** argv)
         const std::string arg = argv[i];
         if (arg != "--batch" && !strStartWith(arg, "--batch="))
             continue;
-        LTRACE(LT_INFO, 2, "tsMuxeR version " TSMUXER_VERSION << ". github.com/teaching-droid/tsMuxer");
+        LTRACE(LT_INFO, 2, "tsMuxeR version " TSMUXER_VERSION << ". github.com/Haruite/tsMuxer");
         std::string listFile = arg == "--batch" ? "" : unquoteStr(arg.substr(8));
         bool stopOnError = false;
         std::string wrong;
@@ -6125,7 +6128,7 @@ static int runProgram(int argc, char** argv)
         return ExitCode::Output;
     if (sampleRun)
     {
-        LTRACE(LT_INFO, 2, "tsMuxeR version " TSMUXER_VERSION << ". github.com/teaching-droid/tsMuxer");
+        LTRACE(LT_INFO, 2, "tsMuxeR version " TSMUXER_VERSION << ". github.com/Haruite/tsMuxer");
         return runMakeSample(argc, argv, sampleReport, ownReport);
     }
     int exitCode = runTsMuxer(argc, argv);
@@ -6144,7 +6147,7 @@ static int runProgram(int argc, char** argv)
 
 static int runTsMuxer(int argc, char** argv)
 {
-    LISTLINE("tsMuxeR version " TSMUXER_VERSION << ". github.com/teaching-droid/tsMuxer");
+    LISTLINE("tsMuxeR version " TSMUXER_VERSION << ". github.com/Haruite/tsMuxer");
     // A signal the program was started with ignored, as a job in the background of a script is for Ctrl+C, stays so
 #ifdef _WIN32
     for (const int sig : {SIGINT, SIGTERM})

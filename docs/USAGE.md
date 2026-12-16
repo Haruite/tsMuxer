@@ -580,9 +580,33 @@ S_HDMV/PGS, "BDMV/PLAYLIST/00800.mpls", stn=pg:1
 
 This example extracts the first and second minutes to separate sets of files.
 Select the codecs and slots shown by `tsMuxeR --json BDMV/PLAYLIST/00800.mpls`.
-All lines must name the same MPLS. Use a folder as the destination. The presence
+All lines must name the same source. Use a folder as the destination. The presence
 of `stn=`, a playlist range option or `--demux-result` selects this extraction
 mode. Existing PID-only jobs without these options use the regular demuxer.
+
+#### Standalone M2TS and transport checks
+
+Use `--demux-result` with physical PIDs to extract a whole M2TS using the same
+reader and report as for an MPLS. For example, these lines extract the video
+and the lossless part of a TrueHD track.
+
+```text
+MUXOPT --demux --demux-result=result.json --check-pmt
+V_MPEGH/ISO/HEVC, "BDMV/STREAM/00000.m2ts", track=4113
+A_MLP, "BDMV/STREAM/00000.m2ts", track=4352
+```
+
+The report contains a single range. STN selectors, playlist cuts and angles
+require an MPLS. Standalone extraction uses the clip clock in CLPI when available.
+Without it the first presentation timestamp and PCR span supply an estimate,
+marked by `durationEstimated`. This estimate never triggers end padding.
+A job without structured demux options continues to use the regular reader.
+
+On either input, `--check-pmt` checks selected PIDs against the program map
+when present. A conflicting stream type produces a track error. A missing PID
+produces a part failure. Successful files remain available. The failed part's
+`occurrences` include the missing PlayItem even when a timestamp gap closed
+the previous output file first.
 
 #### Intervals and input reads
 
@@ -652,6 +676,13 @@ Use the reported paths to locate outputs.
 | `delay`, `delayMs` | First presentation relative to the range's output origin in ticks and rounded milliseconds |
 | `fileOffset` | Where to place the file's time zero relative to the output origin. SUP and MKS already carry local timestamps |
 | `damage`, `error`, `sourceErrors` | Dropped packet locations when available, track failure details and input-level errors |
+
+Audio parts report `channels`, `bitsPerSample` for PCM and `profile` when available.
+Zero or an empty string means unknown. Use `samples / sampleRate` for the delivered
+duration. DTS-HD can use its core clock for both values. For video, each occurrence
+includes `frameRateIndex` and the CLPI `clipStart` in ticks (negative if unknown).
+TextST files include the local first cue start and last cue end in ticks as
+`cueStart` and `cueEnd` and a SHA-256 `styleHash` of the dialog style segment.
 
 A declared gap or an interval without cues can give `partial` or `empty`
 with exit code 0. Inspect `gaps`, `resyncs` and `unfilledUnits` before
