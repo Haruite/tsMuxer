@@ -1,5 +1,6 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "metaDemuxer.h"
 
 #include <fs/directory.h>
@@ -2526,6 +2527,10 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     }
     // the reader's codec: the one asked for, or PGS for an ASS or SSA track drawn with libass
     string codec = codecName;
+    // A disc pair is listed as A_AC3. For lossless-only demux use the same AU reader as an
+    // explicit A_MLP line. An ordinary AC-3 or E-AC-3 track must still use its own reader.
+    const bool dropCore = m_demuxOutput && codec == "A_AC3" && addParams.count("drop-ac3-core") &&
+                          !addParams.count("down-to-ac3");
     int32_t pid = 0;
     auto tmpitr = addParams.find("track");
     if (tmpitr != addParams.end())
@@ -2615,6 +2620,13 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         {
             MPLSParser& mplsInfo = mplsInfoList[k];
             unquotedStreamName = unquoteStr(mplsNames[k]);
+            if (!isSubStream)
+            {
+                const int mainPid = SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid;
+                const StreamType type = mplsInfo.validateSelectedStream(mainPid, unquotedStreamName);
+                if (dropCore && type == StreamType::AUDIO_TRUE_HD)
+                    codec = "A_MLP";
+            }
             for (size_t i = 0; i < mplsInfo.m_playItems.size(); ++i)
             {
                 string playItemName;
@@ -2939,12 +2951,15 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         return id == CODEC_V_MPEG2 || id == CODEC_V_MPEG4_H264 || id == CODEC_V_MPEG4_H265 ||
                id == CODEC_V_MPEG4_H266 || id == CODEC_V_VC1;
     };
-    if (pid > 0 && !SubTrackFilter::isSubTrack(pid) && fileList.size() == 1)
+    // A physical TS source has no STN table. Use the PMT of its first file for the same decision.
+    const bool probeCore = dropCore && codec == "A_AC3" && mplsInfoList.empty();
+    if (pid > 0 && !SubTrackFilter::isSubTrack(pid) && (fileList.size() == 1 || probeCore))
     {
         const std::string ext = strToUpperCase(extractFileExt(unquoteStr(trimStr(fileList[0]))));
         const int named = videoCodecId(codec);
         int pmtCodec = 0;
-        if (named != 0 && (ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T"))
+        if ((named != 0 || probeCore) &&
+            (ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T"))
         {
             TSDemuxer pmt(m_readManager, "");
             pmt.openFile(unquoteStr(trimStr(fileList[0])));
@@ -2953,6 +2968,12 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             if (const auto t = tracks.find(pid); t != tracks.end())
                 switch (static_cast<StreamType>(t->second.m_trackType))
                 {
+                case StreamType::AUDIO_TRUE_HD:
+                    if (probeCore)
+                        codec = "A_MLP";
+                    else
+                        pmtCodec = -1;
+                    break;
                 case StreamType::VIDEO_MPEG2:
                     pmtCodec = CODEC_V_MPEG2;
                     break;
@@ -3587,7 +3608,27 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         !SubTrackFilter::isSubTrack(pid))
         if (const auto it = m_containerReader.m_demuxers.find(fileList[0]);
             it != m_containerReader.m_demuxers.end() && it->second.m_demuxer)
+        {
             streamInfo.m_srcTrackUid = it->second.m_demuxer->getTrackUid(pid);
+            // These two readers leave overlap correction to the TS demuxer. Give it
+            // the playlist clock for whole clips. A cut follows ClipPart instead.
+            if (auto* ts = dynamic_cast<TSDemuxer*>(it->second.m_demuxer))
+            {
+                const bool played = m_playlistClipsPlayed && !mplsInfoList.empty();
+                const bool clip = mplsInfoList.empty() && fileList.size() == 1 && strEndWith(tmpname, ".m2ts");
+                const bool repair = m_demuxOutput && codec == "A_MLP" && (played || clip) &&
+                                    !addParams.count("no-truehd-repair");
+                const bool join = played && !anyPart && fileList.size() > 1 && (codec == "A_MLP" || codec == "A_DTS");
+                if (join || repair)
+                {
+                    const auto items = mergePlayItems(mplsInfoList);
+                    if (join)
+                        ts->setPlaylistSound(pid, items);
+                    if (repair)
+                        ts->setTrueHDRepair(pid, fileList, items, m_convertFfmpeg);
+                }
+            }
+        }
     // A video or audio track of a Matroska output keeps the BlockAdditions of its frames: asked for before anything of
     // the file is read, so that none is missed and none is kept for a track nobody muxes
     // Of a join, the header of each file is asked in turn until one declares them: a join of a VP9 file without alpha
@@ -4439,7 +4480,7 @@ static bool isKnownTrackParam(const std::string& name)
         "delPulldown", "stretch", "3d-plane", "hdr10-override", "save-srt",
         // audio
         "down-to-ac3", "down-to-dts", "merge-ac3-track", "merge-ac3-file", "drop-ac3-core", "split-ac3-core", "w64",
-        "convert", "stereo",
+        "convert", "stereo", "no-truehd-repair",
         // picture in picture
         "pipCorner", "pipHOffset", "pipVOffset", "pipScale", "pipLumma",
         // text subtitles
@@ -8065,6 +8106,8 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
     if (tsDemuxer)
     {
         tsDemuxer->setReportDamage();
+        if (codecInfo && codecInfo->codecID == CODEC_A_MLP)
+            tsDemuxer->setLosslessTrueHD(pid);
         auto itr = m_owner.m_mplsStreamMap.find(streamName);
         if (itr != m_owner.m_mplsStreamMap.end())
             tsDemuxer->setMPLSInfo(itr->second.m_playItems);

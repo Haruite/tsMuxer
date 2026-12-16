@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef TS_PACKET_H_
 #define TS_PACKET_H_
 
@@ -737,6 +738,7 @@ struct MPLSParser
     void parse(uint8_t* buffer, int len);
     int compose(uint8_t* buffer, int bufferSize, DiskType dt);
 
+    [[nodiscard]] StreamType validateSelectedStream(int pid, const std::string& playlist) const;
     [[nodiscard]] MPLSStreamInfo getStreamByPID(int pid) const;
     [[nodiscard]] std::vector<MPLSStreamInfo> getPgStreams() const;
     // The entries of the chosen STN table whose stream is not in the play item's own clip, but in a clip a sub path
@@ -801,13 +803,6 @@ struct MPLSParser
 
     std::vector<std::string> m_mvcFiles;
 
-    // Clips left out because their streams contradict the rest of the playlist, so a caller can
-    // say which ones and why. Empty for every playlist whose clips agree, which is nearly all.
-    std::vector<std::string> m_skippedClips;
-    // Leave the warnings about them out: the list of a disc's titles reads every playlist, and a warning belongs to the
-    // playlist that is listed or muxed, not to each one the list looks at
-    bool m_quietSkips = false;
-
     // The play item whose STN table describes the playlist, an index into m_playItems
     [[nodiscard]] size_t chosenStnItem() const { return m_chosenStnItem; }
 
@@ -844,12 +839,8 @@ struct MPLSParser
     [[nodiscard]] int pgTextIndexToFullIndex(int value) const;
     void parseSubPathEntryExtension(uint8_t* data, uint32_t dataLen);
     void chooseRepresentativeStnTable();
-    void dropContradictingPlayItems();
 
     std::vector<MPLSStnTable> m_stnTables;
-    std::vector<size_t> m_playItemsToSkip;
-    // Why each of m_playItemsToSkip is left out, said in its warning; empty for a codec that differs
-    std::vector<std::string> m_skipReasons;
     size_t m_chosenStnItem = 0;  // the play item whose STN table m_streamInfo is (chooseRepresentativeStnTable)
     void parseSubPaths(const uint8_t* data, int len, int count);
     void parseStnTableSSItem(BitStreamReader& reader);

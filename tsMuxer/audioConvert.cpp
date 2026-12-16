@@ -1,5 +1,6 @@
 // Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "audioConvert.h"
 
 #include <algorithm>
@@ -379,6 +380,94 @@ std::string checkTrack(const std::string& ffmpeg, const Source& source)
     return {};
 }
 }  // namespace
+
+static std::vector<uint8_t> trueHDHelper(const std::string& ffmpeg, const std::vector<uint8_t>& data, const int rate,
+                                         const int channels)
+{
+    if (ffmpeg.empty())
+        return {};
+    const bool encode = data.empty();
+    std::string why;
+    const auto raw = tempFile("thd", why);
+    const auto pcm = tempFile("pcm", why);
+    if (raw.empty() || pcm.empty())
+        return {};
+    struct Cleanup
+    {
+        std::filesystem::path raw, pcm;
+        ~Cleanup()
+        {
+            std::error_code ignored;
+            std::filesystem::remove(raw, ignored);
+            std::filesystem::remove(pcm, ignored);
+        }
+    } cleanup{raw, pcm};
+    std::vector<std::string> args = {"-nostdin", "-v", "error", "-xerror", "-n"};
+    if (encode)
+    {
+        const std::string layout = channels == 1 ? "mono" : channels == 2 ? "stereo" : "5.1(side)";
+        args.insert(args.end(), {"-f", "lavfi", "-i", "anullsrc=r=" + std::to_string(rate) + ":cl=" + layout,
+                                 "-frames:a", "32", "-c:a", "truehd", "-strict", "-2", "-f", "truehd", textOf(raw)});
+    }
+    else
+    {
+        std::ofstream out(raw, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+        if (!out)
+            return {};
+        if (channels == 2 || channels == 6)
+            args.insert(args.end(), {"-downmix", channels == 2 ? "stereo" : "5.1(side)"});
+        args.insert(args.end(), {"-f", "truehd", "-i", textOf(raw), "-f", "s32le", textOf(pcm)});
+    }
+    int code = -1;
+    const int ran = batch::runHelper(ffmpeg, args, 15, code, true);
+    if (ran == 3 || stopSignal())
+        stopped();
+    if (ran != 0 || code != 0)
+        return {};
+    std::ifstream in(encode ? raw : pcm, std::ios::binary | std::ios::ate);
+    if (in.tellg() <= 0 || in.tellg() > 1024 * 1024)
+        return {};
+    std::vector<uint8_t> bytes(static_cast<size_t>(in.tellg()));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), bytes.size()))
+        return {};
+    return bytes;
+}
+
+std::vector<uint8_t> decodeTrueHD(const std::string& ffmpeg, const std::vector<uint8_t>& data, const int presentation)
+{
+    if (data.empty())
+        return {};
+    return trueHDHelper(ffmpeg, data, 0, presentation);
+}
+
+bool quietTrueHD(const std::string& ffmpeg, std::vector<uint8_t>& data, const int rate, const int channels,
+                 const int frames)
+{
+    if (channels < 1 || channels > 8 || rate <= 0 || frames <= 0 || frames > 128)
+        return false;
+    if (data.empty())
+    {
+        if (channels != 1 && channels != 2 && channels != 6)
+            return false;
+        data = trueHDHelper(ffmpeg, {}, rate, channels);
+        return !data.empty();
+    }
+    // Peak below -90 dBFS on every channel. A small compressed frame alone says nothing about its volume.
+    const int samples = frames * (rate / 1200) * channels;
+    const auto decoded = decodeTrueHD(ffmpeg, data, 0);
+    if (decoded.size() != static_cast<size_t>(samples) * 4)
+        return false;
+    for (int i = 0; i < samples * 4; i += 4)
+    {
+        const int top = decoded[i + 2] | (decoded[i + 3] << 8);
+        if (top != 0 && top != 65535)
+            return false;
+    }
+    return true;
+}
 
 std::string parse(const std::string& text, Spec& spec)
 {

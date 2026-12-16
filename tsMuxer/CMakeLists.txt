@@ -1,5 +1,6 @@
 # Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 # Apache License 2.0, see LICENSE and NOTICE.
+# Modified in this fork for Blu-ray track extraction.
 cmake_minimum_required (VERSION 3.10)
 project (tsmuxer LANGUAGES CXX)
 
@@ -65,6 +66,7 @@ add_executable (tsmuxer
   metaDemuxer.cpp
   mlpCodec.cpp
   mlpStreamReader.cpp
+  trueHDRepair.cpp
   trueHDAC3MergeReader.cpp
   movDemuxer.cpp
   mp3Codec.cpp

@@ -1,5 +1,6 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "mlpStreamReader.h"
 
 #include <cmath>
@@ -228,6 +229,10 @@ int MLPStreamReader::readPacket(AVPacket& avPacket)
             if (m_preSyncUnits > 0 && m_samples > 0)
             {
                 m_totalTHDSamples = static_cast<int64_t>(m_preSyncUnits) * m_samples;
+                // A raw track has no timestamps. Keep the delay to the first decodable
+                // unit in its file name when a playlist begins inside a TrueHD group.
+                if (m_samplerate && getSrcContainerType() == ContainerType::ctM2TS)
+                    m_startGapNs = m_totalTHDSamples * 1000000000LL / m_samplerate;
                 if (m_samplerate)
                     LTRACE(LT_INFO, 2,
                            getCodecInfo().displayName

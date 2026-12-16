@@ -1,5 +1,6 @@
 // Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "discTitles.h"
 
 #include "jsonListing.h"
@@ -133,7 +134,6 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
     p.title.playlist = path;
     p.title.name = name;
     MPLSParser parser;
-    parser.m_quietSkips = true;
     if (!parser.parse(path.c_str()))
     {
         p.title.note = "it cannot be read";

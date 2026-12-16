@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 
 #ifndef _WIN32
 #endif
@@ -1528,15 +1529,13 @@ void MPLSParser::parse(uint8_t* buffer, const int len)
         AppInfoPlayList(reader);
         parsePlayList(buffer + playList_start_address, len - playList_start_address);
         parsePlayListMark(buffer + playListMark_start_address, len - playListMark_start_address);
-        // Before the extension data, which patches m_streamInfo in place for 3D playlists and so
-        // needs the final one, and after the marks, which the drop below has to renumber.
+        // The 3D extensions update the representative table in place.
         chooseRepresentativeStnTable();
 
         if (extensionData_start_address)
         {
             parseExtensionData(buffer + extensionData_start_address, buffer + len);
         }
-        dropContradictingPlayItems();
     }
     catch (BitStreamException&)
     {
@@ -1954,113 +1953,49 @@ void MPLSParser::chooseRepresentativeStnTable()
     number_of_secondary_video_stream_entries = chosen.counts[5];
     number_of_PiP_PG_textST_stream_entries_plus = chosen.counts[6];
     number_of_DolbyVision_video_stream_entries = chosen.counts[7];
-
-    // A clip that declares a DIFFERENT codec on a PID the chosen set also uses cannot be muxed
-    // into the same track: its payload would reach the wrong reader. A clip that merely carries
-    // fewer streams is left alone, because that costs nothing but a gap. Nor can a clip whose
-    // video on such a PID has another picture format or frame rate: an output has one rate, and
-    // the clip's pictures would be timed by the rate of the rest. A value of 0 (not given) is
-    // taken to agree with any.
-    std::map<int, const MPLSStreamInfo*> chosenStream;
-    for (const MPLSStreamInfo& stream : m_streamInfo) chosenStream[stream.streamPID] = &stream;
-    const auto videoText = [](const MPLSStreamInfo& s)
-    {
-        static const char* const formats[] = {"", "480i", "576i", "480p", "1080i", "720p", "1080p", "576p", "2160p"};
-        static const char* const rates[] = {"", "23.976", "24", "25", "29.97", "", "50", "59.94"};
-        std::string text = s.video_format < 9 ? formats[s.video_format] : "";
-        const std::string rate = s.frame_rate_index < 8 ? rates[s.frame_rate_index] : "";
-        if (!rate.empty())
-            text += (text.empty() ? "" : " at ") + rate + " fps";
-        return text.empty() ? std::string("another format") : text;
-    };
-
-    for (size_t i = 0; i < m_stnTables.size(); ++i)
-    {
-        if (i == best)
-            continue;
-        for (const MPLSStreamInfo& stream : m_stnTables[i].streams)
-        {
-            const auto itr = chosenStream.find(stream.streamPID);
-            if (itr == chosenStream.end())
-                continue;
-            const MPLSStreamInfo& chosenOne = *itr->second;
-            if (chosenOne.stream_coding_type != stream.stream_coding_type)
-            {
-                m_playItemsToSkip.push_back(i);
-                m_skipReasons.emplace_back();
-                break;
-            }
-            const auto differ = [](const uint8_t a, const uint8_t b) { return a != 0 && b != 0 && a != b; };
-            if (isVideoStreamType(stream.stream_coding_type) &&
-                (differ(chosenOne.video_format, stream.video_format) ||
-                 differ(chosenOne.frame_rate_index, stream.frame_rate_index)))
-            {
-                m_playItemsToSkip.push_back(i);
-                m_skipReasons.push_back("its video is " + videoText(stream) + " and that of the rest of the playlist " +
-                                        videoText(chosenOne) +
-                                        ", and a single output cannot change that part way through");
-                break;
-            }
-        }
-    }
 }
 
-// Applied after the extension data, because that is where a 3D playlist's MVC clip names arrive
-// and they are indexed the same way. Dropping a play item here keeps every consumer consistent
-// without any of them knowing: the file list, the chapter marks, the clip timing and the MVC
-// halves all come from m_playItems.
-void MPLSParser::dropContradictingPlayItems()
+// The representative table describes the listing. A different stream on an unselected PID must
+// never shorten the playlist, change its marks or invalidate a sub path's play item references.
+StreamType MPLSParser::validateSelectedStream(const int pid, const std::string& playlist) const
 {
-    if (m_playItemsToSkip.empty())
-        return;
-
-    std::vector<std::string> reasons;
-    for (size_t k = m_playItemsToSkip.size(); k-- > 0;)
+    const MPLSStreamInfo* first = nullptr;
+    uint8_t format = 0, rate = 0;
+    for (size_t i = 0; i < m_stnTables.size(); ++i)
     {
-        const size_t index = m_playItemsToSkip[k];
-        if (index >= m_playItems.size())
-            continue;
-        m_skippedClips.push_back(m_playItems[index].fileName);
-        reasons.push_back(k < m_skipReasons.size() ? m_skipReasons[k] : std::string());
-        m_playItems.erase(m_playItems.begin() + index);
-        // The chosen play item is never dropped; it keeps naming the same play item
-        if (index < m_chosenStnItem)
-            --m_chosenStnItem;
-        // m_mvcFiles holds each dependent clip at the play item its sub play item names
-        // (sync_PlayItem_id), so the dropped play item's entry goes with it whenever there is one.
-        // This used to be done only when the list was exactly as long as the play items, a test
-        // from when it was a flat list. A sub play item naming a play item that does not exist, or
-        // a last play item that none names, made the lengths differ; the erase was then skipped,
-        // and every play item after the dropped one got the dependent clip of the one before it
-        // (T2-F1).
-        if (index < m_mvcFiles.size())
-            m_mvcFiles.erase(m_mvcFiles.begin() + index);
-
-        // A mark belongs to a play item by index, so the marks of the dropped clip go with it and
-        // everything after it moves down one. Left alone, the chapters of a playlist whose intro
-        // was dropped would all be one clip late.
-        for (size_t m = m_marks.size(); m-- > 0;)
+        // chooseRepresentativeStnTable swapped the selected table into m_streamInfo.
+        const auto& streams = i == m_chosenStnItem ? m_streamInfo : m_stnTables[i].streams;
+        for (const auto& stream : streams)
         {
-            if (static_cast<size_t>(m_marks[m].m_playItemID) == index)
-                m_marks.erase(m_marks.begin() + m);
-            else if (static_cast<size_t>(m_marks[m].m_playItemID) > index)
-                m_marks[m].m_playItemID--;
+            if (stream.streamPID != pid || !isInMainClip(stream))
+                continue;
+            if (!first)
+                first = &stream;
+            if (first->stream_coding_type != stream.stream_coding_type)
+                THROW(ERR_SOURCE, "Playlist " << playlist << ", PlayItem " << i + 1 << " (clip "
+                                             << m_playItems[i].fileName << "), PID " << pid
+                                             << " changes stream type from 0x" << std::hex
+                                             << static_cast<int>(first->stream_coding_type) << " to 0x"
+                                             << static_cast<int>(stream.stream_coding_type) << ".")
+            // A WAV header, like a video track, has only one format and rate.
+            const bool pcm = stream.stream_coding_type == StreamType::AUDIO_LPCM;
+            if (!pcm && !isVideoStreamType(stream.stream_coding_type))
+                continue;
+            const uint8_t nextFormat = pcm ? stream.audio_presentation_type : stream.video_format;
+            const uint8_t nextRate = pcm ? stream.sampling_frequency_index : stream.frame_rate_index;
+            // Zero means unspecified. Remember each first known value independently.
+            if (!format)
+                format = nextFormat;
+            if (!rate)
+                rate = nextRate;
+            if ((nextFormat && nextFormat != format) || (nextRate && nextRate != rate))
+                THROW(ERR_SOURCE, "Playlist " << playlist << ", PlayItem " << i + 1 << " (clip "
+                                             << m_playItems[i].fileName << "), PID " << pid
+                                             << (pcm ? " changes LPCM channel format or sample rate."
+                                                     : " changes video format or frame rate."))
         }
     }
-    std::reverse(m_skippedClips.begin(), m_skippedClips.end());
-    std::reverse(reasons.begin(), reasons.end());
-
-    for (size_t k = 0; k < m_skippedClips.size() && !m_quietSkips; ++k)
-    {
-        if (!reasons[k].empty())
-            LTRACE(LT_WARN, 2,
-                   "Warning: clip " << m_skippedClips[k] << " is left out of this playlist: " << reasons[k] << ".");
-        else
-            LTRACE(LT_WARN, 2,
-                   "Warning: clip " << m_skippedClips[k]
-                                    << " is left out of this playlist. Its streams are not the ones the rest of the "
-                                       "playlist uses, and a single output cannot change codec part way through.");
-    }
+    return first ? first->stream_coding_type : StreamType{};
 }
 
 MPLSStreamInfo& MPLSParser::getMainStream()
@@ -3587,7 +3522,7 @@ void MPLSStreamInfo::parseStreamAttributes(BitStreamReader& reader)
     else if (isAudioStreamType(stream_coding_type))
     {
         audio_presentation_type = reader.getBits<uint8_t>(4);
-        reader.skipBits(4);  // sampling_frequency_index
+        sampling_frequency_index = reader.getBits<uint8_t>(4);
         CLPIStreamInfo::readString(language_code, reader, 3);
     }
     else if (stream_coding_type == StreamType::SUB_PGS || stream_coding_type == StreamType::SUB_IGS)

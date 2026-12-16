@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef DTS_STREAM_READER_
 #define DTS_STREAM_READER_
 
@@ -66,6 +67,9 @@ class DTSStreamReader final : public SimplePacketizerReader
     uint8_t getChannels() override { return hd_pi_channels ? hd_pi_channels : pi_channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     void fillDiscoveryData(StreamDiscoveryData& data) override;
+    // TSDemuxer already resolves DTS overlaps at PES boundaries for both whole clips
+    // and played ranges. Rounding each PlayItem duration again drops valid frames.
+    bool needMPLSCorrection() const override { return false; }
     bool isPriorityData(AVPacket* packet) override;
     bool isIFrame(AVPacket* packet) override { return isPriorityData(packet); }
     void setTestMode(const bool value) override { m_testMode = value; }

@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef MLP_STREAM_READER_H_
 #define MLP_STREAM_READER_H_
 
@@ -22,6 +23,9 @@ class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
     int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override;
     uint8_t* findFrame(uint8_t* buff, uint8_t* end) override;
     double getFrameDuration() override { return static_cast<double>(MLPCodec::getFrameDuration()); }
+    // TSDemuxer already checks the join by PTS. Rounding the duration again can
+    // drop a dependent access unit from the following clip.
+    bool needMPLSCorrection() const override { return false; }
     const CodecInfo& getCodecInfo() override { return mlpCodecInfo; }
     const std::string getStreamInfo() override;
 

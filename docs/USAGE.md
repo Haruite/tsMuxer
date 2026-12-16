@@ -127,6 +127,11 @@ V_MPEG4/ISO/AVC, "film.iso", title=main, track=4113
 A_AC3, "film.iso", title=main, track=4352
 ```
 
+<!-- Modified in this fork for Blu-ray track extraction. -->
+A Blu-ray playlist keeps every PlayItem and its chapter marks when another track changes format.
+tsMuxeR checks each selected PID across the playlist. If its codec, video format, frame rate, LPCM
+channel format or LPCM sample rate changes, the job stops and identifies the clip and PID.
+
 A DVD-Video folder (the folder holding VIDEO_TS, or VIDEO_TS itself) or image is listed the same way. On a meta line, `title=main` or `title=<number>` reads the title's cells in play order from its VOB files. Where the timestamps start again, the parts are joined as a "+" join is. A title with several angles is read in its first angle, or in the angle `angle=<n>` gives. Audio tracks take the disc's language unless the line gives `lang=`, and a Matroska output gets the title's chapters. A disc output takes chapters only from `--custom-chapters`: `tsMuxeR --show-title=main dvd.iso` lists the title's tracks, its audio languages and its chapters as a `--custom-chapters=` value to copy into MUXOPT. On a Blu-ray it lists the tracks of the title's playlist. Track numbers on a DVD: video 224; audio 128 and up for AC-3, 136 for DTS, 160 for LPCM and 192 for MPEG; subtitles 32 and up. `dvd-title=<number>` names a DVD title by the disc's own number (the "DVD title" column of the listing) instead of its place in the listing: it stays the same in a saved meta file, and it also names the titles the listing leaves out. DVD subtitles are read as `S_HDMV/PGS`: their pictures are drawn as PGS with the colours of the disc's IFO file and placed on the time line of the video, also across the parts of a title; they take the disc's language as the audio does. A VOB file given on its own takes the colours from the IFO file of its title set next to it, and without one they are drawn in grey, with a warning. A title whose video is still encrypted is refused.
 ```
 MUXOPT --vbr
@@ -183,7 +188,7 @@ Nothing but the document is written, to the standard output or to the error outp
 | `durationSeconds`, `videoStartSeconds`, `videoEndSeconds`, `writingApplication`, `discTitle` | tracks | As the lines of the same names in the text listing. Of a playlist, `durationSeconds` is what it plays in all, the sum of its clips |
 | `chapters` | tracks | The chapter marks of the file or the playlist, in seconds from its start |
 | `clips` | tracks, of a playlist | The clips the playlist plays, in order: `file`, `durationSeconds`, `inSeconds` and `outSeconds` (the part of the clip that is played, on the clock of the clip), `startSeconds` (where it begins in the playlist), `chapters` (the marks inside it, in seconds of the playlist), `missingFile` (the file that is not there) |
-| `skippedClips`, `baseView` | tracks, of a playlist | The clips left out of the playlist as the text listing names them; `left` or `right` for a 3D playlist |
+| `baseView` | tracks, of a playlist | `left` or `right` for a 3D playlist |
 | `title`, `titleSource` | tracks, with `--show-title` | The title asked for, and the playlist or the first file it was listed from. Of a DVD also `dvdTitle` (the number for `dvd-title=`), `metaSource` (the source for a meta line), `discLanguages` (`track`, `language`) and `titleChapters` |
 | `disc`, `video` | titles | `Blu-ray` or `DVD`; of a DVD also its video as the text listing names it, such as "MPEG-2 720x576 25 fps 16:9" |
 | `titles` | titles | The titles, the main film first: `number` (for `title=`), `durationSeconds`, `chapterCount`, `main` (true or false), `angles`, `picture` (`SDR`, `HDR10`, ...), `note`, `angleParts` (`startSeconds`, `endSeconds`: where the angles differ) |
@@ -455,6 +460,7 @@ stereo            | Adds a stereo track of the same sound, converted as `convert
 down-to-dts       | Available only for DTS-HD tracks. Filter out HD part. 
 down-to-ac3       | For TRUE-HD and E-AC3 (DD+) tracks. Keep the AC-3 core, drop the HD part. 
 drop-ac3-core     | **Matroska output or demux, TrueHD only.** A Blu-ray TrueHD stream carries an AC-3 core beside its lossless part. Matroska writes the core as a track of its own; with drop-ac3-core it is left out and the lossless stream is kept alone. A demux then writes `.thd` instead of `.ac3+thd`. A TS or a Blu-ray keeps the core, so it is ignored there with a warning.
+no-truehd-repair  | **Lossless TrueHD demux only.** Keep extraction without recovery or gap filling. See the TrueHD extraction notes below.
 split-ac3-core    | **Demux only, disc TrueHD with its core only** (an A_AC3 line, without drop-ac3-core or down-to-ac3). Writes the two halves as `.thd` and `.ac3` files of their own beside the `.ac3+thd` file that holds the pair, in one pass. Anywhere else it is ignored with a warning.
 secondary         | Mux as secondary audio.  Available for DD+ and DTS-Express. 
 default           | Mark this track as the default one. `none`, `no`, `0`, `false` or `off` say that it is not.
@@ -462,6 +468,34 @@ w64               | **Demux only, LPCM only.** Write the track as Wave64 (`.w64`
 stretch           | Stretch audio by a given factor. Can be a decimal value or a fraction (e.g. 25/24), from 0.5 up to 2. Useful for fixing A/V sync issues caused by frame rate discrepancies. Audio tracks only: on a video or subtitle track it is ignored with a warning.
 merge-ac3-track   | **MKV only, A_MLP only.** Matroska track number of a classic AC-3 stream to interleave with this TrueHD track for Blu-ray-style muxing. Requires `track=<TrueHD track number>`. Do not add the AC-3 track as a separate meta line.
 merge-ac3-file    | **A_MLP only.** Path to an external classic AC-3 (`.ac3`) file to interleave with a standalone TrueHD (`.thd`) stream for Blu-ray-style muxing.
+
+### Extracting lossless TrueHD from a Blu-ray playlist
+
+Use `A_MLP` or add `drop-ac3-core` to the listed `A_AC3` line for a TrueHD track.
+With `--playlist-clips=played`, the demuxer cuts the lossless stream at its own timestamps.
+If the first part begins between major syncs, decoding starts at the next major sync.
+The `DELAY` in the raw track's file name includes the skipped time. With a separate `--cut-start`,
+use the timing reported for the cut when extracting video and audio together.
+
+A raw `.thd` has no timestamps to carry gaps. When demuxing the lossless track from
+a played playlist or a single M2TS, tsMuxeR counts access units against the original
+presentation times. For a single clip, the end of the clip is known only with its CLPI.
+The following steps run automatically for Blu-ray TrueHD with one timed unit per PES.
+
+- A damaged length field can be restored when the payload size, substream boundaries
+  and parity agree.
+- At a short clip ending, another clip on the same disc can supply the original audio.
+  Its clip times, PID, consecutive access units and timestamps must match at the join.
+- Otherwise tsMuxeR tries to fill the gap up to the next major sync with a verified
+  quiet sequence from the disc, or with encoded silence for supported channel layouts.
+  It uses the local FFmpeg executable (`--ffmpeg=<file>`) for this step. An existing
+  quiet sequence must have a decoded peak below -90 dBFS. The source is left untouched.
+- The log counts repaired, recovered, padded and unfilled units separately. Padding
+  preserves the timing but cannot restore missing dialogue. Gaps longer than ten
+  seconds or without compatible padding are reported and left unfilled.
+
+Add `no-truehd-repair` to the track line for an extraction without these steps.
+Combined AC-3/TrueHD output and extraction of the AC-3 companion are unchanged.
 
 ### TrueHD + AC-3 Compatibility Core Merge
 

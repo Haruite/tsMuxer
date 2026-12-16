@@ -1,11 +1,13 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef TS_DEMUXER_H
 #define TS_DEMUXER_H
 
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "ioContextDemuxer.h"
 #include "latm.h"
 #include "pesPacket.h"
+#include "trueHDRepair.h"
 #include "tsPacket.h"
 
 // typedef StreamReaderMap std::map<int, AbstractStreamReader*>;
@@ -137,6 +140,13 @@ class TSDemuxer final : public AbstractDemuxer
     // holds too few pictures. A join or a playlist that is muxed gives them through setFileIterator.
     void setLaterFiles(const std::vector<std::string>& files) { m_laterFiles = files; }
     void setMPLSInfo(const std::vector<MPLSPlayItem>& mplsInfo) { m_mplsInfo = mplsInfo; }
+    void setPlaylistSound(int pid, const std::vector<MPLSPlayItem>& items);
+    void setLosslessTrueHD(int pid) { m_losslessPes.try_emplace(pid); }
+    void setTrueHDRepair(int pid, const std::vector<std::string>& files, const std::vector<MPLSPlayItem>& items,
+                         const std::string& ffmpeg)
+    {
+        m_losslessPes[pid].repair = std::make_unique<TrueHDRepair>(pid, files, items, ffmpeg);
+    }
     std::vector<std::pair<int64_t, int64_t>> takeTimeGaps(int pid) override;
     [[nodiscard]] int64_t getFileDurationNano() const override;
     // The latest PES time read, on the PGS timeline the PES headers are rewritten to (see AbstractDemuxer)
@@ -193,6 +203,19 @@ class TSDemuxer final : public AbstractDemuxer
     void convertDvbSubtitlePes(int pid, DvbSubtitlePes& sub, DemuxedData& demuxedData, bool last, int64_t& discardSize);
     void readProgramTables(uint8_t* data, const uint8_t* lastFrameAddr, bool laterClip, bool firstBlock);
 
+    // A bounded TrueHD PES is handed on only when its entire payload is present.
+    struct LosslessPes
+    {
+        int left = 0;  // zero skips the core and orphan continuations, -1 is an unbounded PES
+        std::vector<uint8_t> pending;
+        bool warned = false;
+        std::unique_ptr<TrueHDRepair> repair;
+        int64_t pts = -1;
+        void reset(int pid);
+        void start(PESPacket& pes, const uint8_t* packetEnd);
+    };
+    std::map<int, LosslessPes> m_losslessPes;
+
     // A playlist of which only the part each play item plays is muxed: one ClipPart for each clip file, and what is
     // kept of each stream in the part being read (see keptInPart)
     struct PartCut
@@ -228,7 +251,7 @@ class TSDemuxer final : public AbstractDemuxer
     int64_t clearSubtitlesAtPartEnd(DemuxedData& demuxedData);
     bool keptInPart(const ClipPart& part, int pid, StreamType type, PESPacket* pes, int64_t payloadLen);
 
-    // A join of whole files ("+"), not a playlist: the sound of each later file starts against its own first picture
+    // At a join of whole files, use the playlist clock where available, otherwise the first picture
     // (see keepJoinSound). Times in 90 kHz ticks, on the timeline of the join (see endJoinFile).
     struct JoinSound
     {
@@ -247,6 +270,7 @@ class TSDemuxer final : public AbstractDemuxer
         // where the sound of the file being read is on the timeline of the join, less its own times; INT64_MIN: not
         // known
         int64_t onTimeline = INT64_MIN;
+        std::vector<int64_t> playlistOffsets;  // add to each clip's PTS to place it on the playlist clock
     };
     std::map<int, JoinSound> m_joinSound;
     uint8_t m_joinSoundPid[8192]{};  // the PID has a JoinSound

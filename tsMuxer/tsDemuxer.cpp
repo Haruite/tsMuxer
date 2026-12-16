@@ -1,7 +1,9 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "tsDemuxer.h"
 
+#include "mlpCodec.h"
 #include "opusStreamReader.h"
 #include "subTrackFilter.h"
 
@@ -1091,6 +1093,24 @@ int64_t TSDemuxer::fileVideoLengthNs(const BufferedReaderManager& readManager, c
     return ticks * 100000 / 9;
 }
 
+// Two seamless clips may have overlapping video decode times even when the sound
+// is continuous. Place each PES relative to the PlayItem IN time, in 90 kHz ticks.
+void TSDemuxer::setPlaylistSound(const int pid, const std::vector<MPLSPlayItem>& items)
+{
+    if (!isJoinOfFiles() || items.size() != m_joinFiles.size())
+        return;
+    std::vector<int64_t> offsets;
+    int64_t position = 0;
+    for (const auto& item : items)
+    {
+        if (item.OUT_time <= item.IN_time)
+            return;
+        offsets.push_back(position - 2LL * item.IN_time);
+        position += 2LL * (item.OUT_time - item.IN_time);
+    }
+    m_joinSound[pid].playlistOffsets = std::move(offsets);
+}
+
 // A file of a join ends: where the last PES of the sound of each track handed on so far is on the timeline of the join,
 // and for the first file where the track begins; and where the video of the next file begins.
 //
@@ -1106,9 +1126,11 @@ void TSDemuxer::endJoinFile()
         m_joinBase = m_joinFileDts.first - m_firstVideoPTS;
     for (auto& [pid, sound] : m_joinSound)
     {
-        if (sound.lastPts != -1 && known && m_joinBaseKnown)
+        const bool playlist = m_curFileNum < sound.playlistOffsets.size();
+        if (sound.lastPts != -1 && (playlist || (known && m_joinBaseKnown)))
         {
-            const int64_t onTimeline = m_joinBase - m_joinFileDts.first;
+            const int64_t onTimeline =
+                playlist ? sound.playlistOffsets[m_curFileNum] : m_joinBase - m_joinFileDts.first;
             if (sound.origin == -1)
                 sound.origin = sound.firstPts + onTimeline;
             sound.lastPes = sound.lastPts + onTimeline + sound.shift;
@@ -1161,9 +1183,11 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
     m_joinSkip.erase(pid);
     if (sound.firstPts == -1)
     {
-        if (m_curFileNum > 0 && sound.lastPes != -1 && m_joinVideoStart != -1 && m_joinBaseKnown)
+        const bool playlist = m_curFileNum < sound.playlistOffsets.size();
+        if (m_curFileNum > 0 && sound.lastPes != -1 && (playlist || (m_joinVideoStart != -1 && m_joinBaseKnown)))
         {
-            int64_t due = pts - m_joinVideoStart + m_joinBase;
+            const int64_t offset = playlist ? sound.playlistOffsets[m_curFileNum] : m_joinBase - m_joinVideoStart;
+            int64_t due = pts + offset;
             // A PES at the time of the last one of the file before carries the rest of the same frame (the
             // extension of a DTS-HD frame, the TrueHD unit after an AC-3 frame), as where a recording was split
             // into files: kept with it, and the time of the next one decides. Only where both files are on one
@@ -1172,7 +1196,14 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             // starts. That frame was kept as the rest of the one before, and every frame after it with it: the
             // sound of each later file came a frame later than its picture, and over 8 files 224 ms.
             if (due == sound.lastPes && sound.pesBytes >= 0 && m_joinOneClock)
-                return true;
+            {
+                // A second DTS core at the same time is an overlap, whereas the
+                // DTS-HD extension following its core belongs to the same frame.
+                const bool dts = type == StreamType::AUDIO_DTS || type == StreamType::AUDIO_DTS_HD ||
+                                 type == StreamType::AUDIO_DTS_HD_MA;
+                if (!playlist || !dts || !data || dataEnd - data < 4 || memcmp(data, "\x7F\xFE\x80\x01", 4) != 0)
+                    return true;
+            }
             // Where the sound before ends: the last PES of the file before may hold fewer frames than the others,
             // which for a sound of a constant bit rate its size tells, against the PES that gave the step. A PES
             // that a file split in the middle of a recording cut in two goes on at the start of this file, and that
@@ -1229,13 +1260,17 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             if (sound.step > 0 && gap > within)
             {
                 sound.shift = 0;
-                m_joinGaps[pid].emplace_back((sound.end - sound.origin) * 100000 / 9, gap * 100000 / 9);
-                LTRACE(LT_INFO, 2,
-                       "The sound of track " << pid << " in file " << m_curFileNum + 1 << " of the join starts "
-                                             << (gap + 45) / 90 << " ms after the sound before it ends: it starts "
-                                             << "after a gap, with its picture.");
+                // Raw TrueHD repair puts actual samples in the gap instead.
+                if (const auto it = m_losslessPes.find(pid); it == m_losslessPes.end() || !it->second.repair)
+                {
+                    m_joinGaps[pid].emplace_back((sound.end - sound.origin) * 100000 / 9, gap * 100000 / 9);
+                    LTRACE(LT_INFO, 2,
+                           "The sound of track " << pid << " in file " << m_curFileNum + 1 << " of the join starts "
+                                                 << (gap + 45) / 90 << " ms after the sound before it ends: it starts "
+                                                 << "after a gap, with its picture.");
+                }
             }
-            sound.onTimeline = m_joinBase - m_joinVideoStart + sound.shift;
+            sound.onTimeline = offset + sound.shift;
         }
         sound.firstPts = pts;
     }
@@ -1874,6 +1909,21 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             m_lastReadRez = readRez;
             return 0;
         }
+        bool padded = false;
+        for (auto& [pid, pes] : m_losslessPes)
+        {
+            pes.reset(pid);
+            if (pes.repair)
+            {
+                auto& out = demuxedData[pid];
+                const auto before = out.size();
+                pes.repair->finish(out);
+                pes.repair.reset();
+                padded |= out.size() != before;
+            }
+        }
+        if (padded)
+            return 0;
         for (auto& [pid, sub] : m_arib)
             if (!sub.pes.empty())
             {
@@ -2338,6 +2388,45 @@ void TSDemuxer::endSubtitleWait(DemuxedData& demuxedData, int64_t& discardSize, 
     handOnWaitingSubtitles(demuxedData, discardSize, part, vect, lastPid);
 }
 
+void TSDemuxer::LosslessPes::reset(const int pid)
+{
+    if (left > 0 && !pending.empty() && !warned)
+    {
+        LTRACE(LT_WARN, 2,
+               "Warning: track " << pid << " has an incomplete TrueHD unit (" << left
+                                 << " bytes missing). Incomplete packets are left out.");
+        warned = true;
+    }
+    pending.clear();
+    left = 0;
+}
+
+void TSDemuxer::LosslessPes::start(PESPacket& pes, const uint8_t* packetEnd)
+{
+    // Blu-ray interleaves the AC-3 companion (0x76) and TrueHD (0x72) on one PID.
+    // The HDMV extension precedes any stuffing. An unmarked PES is left to the MLP reader.
+    const auto* data = reinterpret_cast<const uint8_t*>(&pes) + pes.getHeaderLength();
+    int id = -1;
+    if (pes.m_streamID == 0xFD && (pes.flagsLo & 1))
+    {
+        const auto* ext = reinterpret_cast<const uint8_t*>(&pes) + PESPacket::HEADER_SIZE;
+        const auto* end = data;
+        while (end > ext && end[-1] == 0xFF) --end;
+        if (end - ext >= 3 && (end[-3] & 1) && end[-2] == 0x81)
+            id = end[-1];
+    }
+    if (id == 0x76)
+        return;
+    const int length = (pes.m_pesPacketLenHi << 8) | pes.m_pesPacketLenLo;
+    left = length ? (std::max)(0, length + 6 - pes.getHeaderLength()) : -1;
+    // A clip may end with a shortened PES whose length has been rewritten to
+    // match the fragment. The aligned TrueHD unit still declares its full size.
+    if (repair)
+        pts = id == 0x72 && (pes.flagsLo & 0x80) && pes.getHeaderLength() >= 14 ? pes.getPts() : -1;
+    if (!repair && id == 0x72 && (pes.flagsHi & 4) && left > 0 && packetEnd - data >= 2)
+        left = (std::max)(left, MLPCodec::getFrameSize(data));
+}
+
 // One TS packet of a PID from its payload on: the PES header and its times, and the payload into demuxedData
 void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxedData, int64_t& discardSize,
                                const ClipPart* part, MemoryBlock*& vect, int& lastPid)
@@ -2352,6 +2441,14 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     uint8_t* frameData = pkt + tsPacket->getHeaderSize();
     const bool pesStartCode = frameData + 4 <= pkt + TS_FRAME_SIZE && frameData[0] == 0 && frameData[1] == 0 &&
                               frameData[2] == 1 && tsPacket->payloadStart;
+    LosslessPes* lossless = nullptr;
+    if (!m_losslessPes.empty())
+        if (const auto it = m_losslessPes.find(pid); it != m_losslessPes.end())
+        {
+            lossless = &it->second;
+            if (tsPacket->payloadStart)
+                lossless->reset(pid);
+        }
     // A padding PES has no header and holds nothing: its 0xFF bytes were read as the flags of a PES with both times
     if (pesStartCode && frameData[3] == 0xBE)
         return;
@@ -2360,6 +2457,13 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     if (pesStartCode && (frameData + PESPacket::HEADER_SIZE > pkt + TS_FRAME_SIZE ||
                          frameData + PESPacket::HEADER_SIZE + frameData[8] > pkt + TS_FRAME_SIZE))
         return;
+    if (lossless)
+    {
+        if (pesStartCode)
+            lossless->start(*reinterpret_cast<PESPacket*>(frameData), pkt + TS_FRAME_SIZE);
+        if (lossless->left == 0)
+            return;
+    }
     if (isAribPid(pid))
     {
         if (!m_acceptedPidCache[pid])
@@ -2832,7 +2936,22 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     if (!m_acceptedPidCache[pid])
         return;
 
-    const int64_t payloadLen = TS_FRAME_SIZE - (frameData - pkt);
+    int64_t payloadLen = TS_FRAME_SIZE - (frameData - pkt);
+    if (lossless && lossless->left > 0 && payloadLen > 0)
+    {
+        // A truncated unit must not take the start of the next clip's major sync
+        // to complete itself. Only a PES spanning TS packets needs a buffer.
+        payloadLen = (std::min<int64_t>)(payloadLen, lossless->left);
+        lossless->left -= static_cast<int>(payloadLen);
+        if (lossless->left || !lossless->pending.empty())
+        {
+            lossless->pending.insert(lossless->pending.end(), frameData, frameData + payloadLen);
+            if (lossless->left)
+                return;
+            frameData = lossless->pending.data();
+            payloadLen = static_cast<int64_t>(lossless->pending.size());
+        }
+    }
     if (payloadLen > 0 && isDvbSubtitlePid(pid))
     {
         DvbSubtitlePes& sub = m_dvbSubtitles[pid];
@@ -2915,10 +3034,12 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
         }
         else if (vect != nullptr && payloadLen > skip)
         {
-            vect->grow(static_cast<size_t>(payloadLen - skip));
-            uint8_t* dst = vect->data() + vect->size() - (payloadLen - skip);
-            memcpy(dst, frameData + skip, static_cast<size_t>(payloadLen - skip));
-            m_handedBytes[pid] += payloadLen - skip;
+            const auto before = vect->size();
+            if (lossless && lossless->repair)
+                lossless->repair->write(*vect, m_curFileNum, lossless->pts, frameData, static_cast<size_t>(payloadLen));
+            else
+                vect->append(frameData + skip, static_cast<size_t>(payloadLen - skip));
+            m_handedBytes[pid] += static_cast<int64_t>(vect->size() - before);
         }
         if (m_joinSoundPid[pid])
             m_joinSound[pid].pesBytes += payloadLen;
@@ -3310,9 +3431,9 @@ bool TSDemuxer::keptInPart(const ClipPart& part, const int pid, const StreamType
     }
     else
     {
-        // A TrueHD track carries each AC-3 core frame with the lossless frames of its time after it, and its reader
-        // takes them in that order: the track is cut where a core frame begins, and the lossless frames go with it
-        if (type == StreamType::AUDIO_TRUE_HD)
+        // Only the combined reader needs a complete group starting at the core frame.
+        // Lossless-only extraction follows the AU timestamps, including tracks without a core.
+        if (type == StreamType::AUDIO_TRUE_HD && !m_losslessPes.count(pid))
         {
             const uint8_t* data = reinterpret_cast<const uint8_t*>(pes) + pes->getHeaderLength();
             if (payloadLen - pes->getHeaderLength() < 2 || data[0] != 0x0B || data[1] != 0x77)

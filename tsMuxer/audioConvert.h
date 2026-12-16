@@ -1,9 +1,12 @@
 // Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #ifndef AUDIO_CONVERT_H_
 #define AUDIO_CONVERT_H_
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // ** SOUND A DISC DOES NOT CARRY, CONVERTED BY THE USER'S FFMPEG. ** A Blu-ray carries LPCM, AC-3 and DTS (and their
 // extensions); a player has to play only those. AAC, MP3, Opus, Vorbis, FLAC and the like from an MKV or MP4 file
@@ -17,6 +20,12 @@
 // delays and codec delays of every container it reads. A track of a file without video keeps its own start.
 namespace audioConvert
 {
+// Decode one independently decodable TrueHD group. A nonzero presentation
+// requests the stereo or 5.1 substream in place of the full mix.
+std::vector<uint8_t> decodeTrueHD(const std::string& ffmpeg, const std::vector<uint8_t>& data, int presentation);
+// Verify a quiet sequence, or generate digital silence for a supported layout on empty input.
+bool quietTrueHD(const std::string& ffmpeg, std::vector<uint8_t>& data, int rate, int channels, int frames);
+
 struct Spec
 {
     enum class Kind

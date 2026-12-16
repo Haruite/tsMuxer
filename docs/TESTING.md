@@ -1,7 +1,21 @@
 # tsMuxer : Testing
 
-There is no automatic test suite. A build can be checked by hand with the steps below, on any short file of your
-own: a minute or two of H.264 or HEVC video with AC-3 sound is enough.
+<!-- Modified in this fork for Blu-ray track extraction. -->
+## Blu-ray demux regression checks
+
+Run `python scripts/check_bluray_demux.py path/to/tsmuxer` from the repository root.
+The script needs Python 3.8 or later, the `x264` command and FFmpeg with the `ac3`, `truehd`
+and `dca` encoders on PATH. It creates temporary discs from generated media and compares
+the extracted bytes with the source tracks. It checks changes on selected and unselected
+PIDs, damaged AC-3 companions, TrueHD cuts with and without a companion, and seamless DTS joins.
+It also damages a TrueHD length field, removes 100 ms before a clip boundary, and checks the
+repaired audio against the original. A mismatched alternate must be rejected, the missing samples
+must decode as silence, and a matching alternate must restore the original bytes.
+
+## Manual checks
+
+The following checks use a short file of your own. A minute or two of H.264 or HEVC video
+with AC-3 sound is enough.
 
 ## The programs start
 

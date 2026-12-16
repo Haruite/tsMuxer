@@ -1,5 +1,6 @@
 // Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include "singleFileMuxer.h"
 
 #include <algorithm>
@@ -724,8 +725,11 @@ bool SingleFileMuxer::close()
             // a gap where its first PES are left out (TSDemuxer::demuxOnePacket), which a mux puts in its times; a raw
             // file has none, and the demuxed files muxed again put that sound early by the gap. Known only once the
             // track is read, so it is added to the name here, to the delay the name says already.
+            // An explicit --cut-start replaces the playlist start. MuxerManager
+            // reports the delay at that cut from the packets actually written.
             if (const auto* sound = dynamic_cast<const SimplePacketizerReader*>(streamInfo->m_codecReader);
-                sound && sound->startGapNs() > 0 && streamInfo->m_part <= 1)
+                sound && sound->startGapNs() > 0 && streamInfo->m_part <= 1 &&
+                (!m_owner || m_owner->getCutStart() <= 0))
             {
                 // only the name of the file changes, not its folder (whose name can hold a dot or a DELAY too)
                 const std::string& old = streamInfo->m_fileName;

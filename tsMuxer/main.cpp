@@ -1,5 +1,6 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork for Blu-ray track extraction.
 #include <fs/directory.h>
 #include <fs/discImage.h>
 #include <fs/systemlog.h>
@@ -6424,19 +6425,10 @@ static int runTsMuxer(int argc, char** argv)
                 std::string ssifExt = shortExt ? ".SIF" : ".ssif";
                 bool mode3D = mplsParser.isDependStreamExist;
                 bool switchToSsif = false;
-                for (const std::string& clip : mplsParser.m_skippedClips)
-                {
-                    LISTLINE("Skipped clip: " << clip << mediaExt);
-                    if (jsonListing::active)
-                        jsonListing::doc().list("skippedClips").addText(clip + mediaExt);
-                }
                 mplsParser.reportLeftOut(argv[1], true);
 
                 if (!mplsParser.m_playItems.empty())
                 {
-                    // The parser has already dropped any clip whose streams contradict the rest, so
-                    // this is the first clip that fits the playlist. It may still carry fewer
-                    // streams than the playlist declares, and those come from the later clips.
                     // ** A CLIP NAMED IN OTHER LETTERS IS FOUND. ** The clips were looked for under one spelling of
                     // their ending, .m2ts beside a .mpls. A disc copied with its names in capitals (00000.M2TS) has
                     // them under another, and where the file system tells the two apart the listing of its playlist
