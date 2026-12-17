@@ -87,6 +87,13 @@ struct Damage
     string reason;
 };
 
+struct AudioEvent
+{
+    string action;
+    size_t span;
+    int64_t start, duration, units;
+};
+
 struct FileResult
 {
     string name, codec, error;
@@ -96,6 +103,9 @@ struct FileResult
     int64_t first = -1, last = -1, frames = 0, samples = 0, bytes = 0;
     int64_t dropped = 0, resyncs = 0, recovered = 0, repaired = 0, padded = 0, unfilled = 0;
     vector<Damage> damage;
+    vector<AudioEvent> audioEvents;
+    bool eventsTruncated = false;
+    int64_t earlyEndTicks = 0;
     int sampleRate = 0, channels = 0, bits = 0;
     string profile, styleHash;
     int64_t cueStart = -1, cueEnd = -1;

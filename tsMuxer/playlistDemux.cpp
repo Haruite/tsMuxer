@@ -533,7 +533,7 @@ struct Index
     string file;
     std::map<int, Type> streams;
     bool inspected = false;
-    bool clockWarning = false;
+    std::set<size_t> alignedItems;
     bool rebuilt = false;
     int64_t firstPes = -1;
 
@@ -734,11 +734,10 @@ struct Index
         // Only the physical timestamps move. Keep the playlist, ranges and marks intact.
         span.in += first - in;
         span.out += first - in;
-        if (!clockWarning)
+        if (alignedItems.insert(span.item).second)
         {
             LTRACE(LT_WARN, 2, "Playlist demux: using the verified clip clock for " << file
                                 << " (PlayItem " << span.item << ", " << in << " -> " << first << " at 90 kHz)");
-            clockWarning = true;
         }
     }
 
@@ -808,6 +807,72 @@ struct Index
 };
 
 using Indexes = std::map<string, Index>;
+
+// Describe discrepancies in the metadata already read for this request. A
+// declaration alone must never select a stream or fail an unrelated output.
+void describeIssues(Value& doc, const Request& req, const MPLSParser& parser, const Tables& entries,
+                    const vector<int64_t>& pos, const Indexes& indexes)
+{
+    auto& issues = doc.list("issues");
+    std::map<Slot, std::pair<size_t, Entry>> declarations;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        if (std::none_of(req.ranges.begin(), req.ranges.end(),
+                         [&](const Interval& r) { return r.start < pos[i + 1] && pos[i] < r.end; }))
+            continue;
+        const auto& item = parser.m_playItems[i];
+        const auto found = indexes.find(pathOf(req.source, item.fileName));
+        if (found == indexes.end() || !found->second.exists)
+            continue;
+        const auto& index = found->second;
+        const auto issue = [&](const char* kind) -> Value&
+        {
+            return issues.addObject().text("kind", kind).number("playItem", i)
+                .text("source", index.file).number("start", pos[i]).number("end", pos[i + 1]);
+        };
+        if (index.rebuilt)
+            issue(index.keys.empty() ? "missingIndex" : "rebuiltIndex");
+        const int64_t in = 2LL * item.IN_time, out = 2LL * item.OUT_time;
+        const bool aligned = index.alignedItems.count(i) != 0;
+        // Authored subranges inside a clip are valid. Only report a corrected
+        // clock or bounds that exceed the physical interval by more than one tick.
+        if (aligned || (index.first >= 0 && index.last > index.first &&
+                        (in < index.first - 2 || out > index.last + 2)))
+            issue("clockMismatch").number("playlistIn", in).number("playlistOut", out)
+                .number("clipStart", index.first).number("clipEnd", index.last)
+                .number("appliedShift", aligned ? index.first - in : 0);
+        const bool checked = req.checkPmt && index.inspected;
+        if (checked && index.streams.empty())
+            issue("missingPmt");
+        for (const auto& [slot, stream] : entries[i])
+        {
+            const auto [base, first] = declarations.try_emplace(slot, i, stream);
+            if (!first)
+            {
+                const auto& [reference, original] = base->second;
+                if (const auto reason = conflict(*original, *stream); !reason.empty())
+                {
+                    auto& changed = issue("declarationConflict");
+                    changed.text("selector", slot.first + ":" + to_string(slot.second)).number("pid", stream->streamPID)
+                        .number("referencePlayItem", reference).text("reason", reason);
+                    describeStream(changed.object("reference"), *original);
+                    describeStream(changed.object("declaration"), *stream);
+                }
+            }
+            if (!checked || index.streams.empty() || !parser.isInMainClip(*stream))
+                continue;
+            const auto it = index.streams.find(stream->streamPID);
+            if (it != index.streams.end() && it->second == stream->stream_coding_type)
+                continue;
+            auto& mismatch = issue(it == index.streams.end() ? "pidNotInPmt" : "streamTypeConflict");
+            mismatch.text("selector", slot.first + ":" + to_string(slot.second)).number("pid", stream->streamPID)
+                .text("expected", codecName(stream->stream_coding_type)).number("expectedType", static_cast<int>(stream->stream_coding_type));
+            if (it != index.streams.end())
+                mismatch.text("actual", codecName(it->second)).number("actualType", static_cast<int>(it->second));
+        }
+    }
+}
+
 struct Track
 {
     vector<Piece> parts;
@@ -1422,6 +1487,17 @@ void addPart(Value& v, const FileResult& p, const vector<Span>& spans, const str
         .number("repairedUnits", p.repaired).number("paddedUnits", p.padded).number("unfilledUnits", p.unfilled);
     if (isAudioStreamType(first.type))
         v.number("channels", p.channels).number("bitsPerSample", p.bits).text("profile", p.profile);
+    if (p.earlyEndTicks)
+        v.number("earlyEndTicks", p.earlyEndTicks);
+    if (p.eventsTruncated)
+        v.flag("audioEventsTruncated", true);
+    for (const auto& event : p.audioEvents)
+    {
+        const auto& span = spans[event.span];
+        v.list("audioEvents").addObject().text("action", event.action).number("playItem", span.item)
+            .number("pid", span.pid).text("source", span.file).number("start", event.start)
+            .number("duration", event.duration).number("units", event.units);
+    }
     if (!p.styleHash.empty())
         v.text("styleHash", p.styleHash).number("cueStart", p.cueStart).number("cueEnd", p.cueEnd);
     for (const auto& problem : p.damage)
@@ -1590,6 +1666,7 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
         }
     }
     doc.number("readWindows", windows);
+    describeIssues(doc, req, parser, entries, pos, indexes);
     for (size_t i = 0; i < results.size(); ++i)
     {
         const auto& range = req.ranges[i];

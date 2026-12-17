@@ -79,6 +79,23 @@ def check(root, exe):
         require(header >= 0 and good["frames"] == len(starts) and not good["paddedUnits"], f"{label} frame count")
         lo, hi = header + 30 * length, header + 33 * length
 
+        # OUT_time alone does not establish missing frames after a clean ending.
+        early = bytearray(original)
+        remove_audio(early, starts[-50][0], len(early))
+        path.write_bytes(early)
+        ending = extract(f"{label}-early", playlist, codec)[0][0]
+        require(ending["frames"] == len(starts) - 50 and not ending["paddedUnits"] and not ending["unfilledUnits"]
+                and ending["end"] + ending["earlyEndTicks"] == good["end"], f"{label} early end")
+        if label != "pcm":
+            require(payload(ending) == ref[:-50 * length] == extract(f"{label}-end-pid", playlist, codec, False),
+                    f"{label} kept original ending")
+        fragment = bytearray(original)
+        remove_audio(fragment, starts[-50][0] + 192, len(fragment))
+        path.write_bytes(fragment)
+        ended = extract(f"{label}-fragment", playlist, codec)[0][0]
+        require(ended["paddedUnits"] == 1 and ended["frames"] == len(starts) - 49 and
+                ended["earlyEndTicks"] > 0, f"{label} only replace the observed fragment")
+
         # Lose three whole frames. Keep every original byte on both sides of the hole.
         broken = bytearray(original)
         remove_audio(broken, starts[30][0], starts[33][0])
@@ -90,6 +107,9 @@ def check(root, exe):
                 f"{label} standalone repair report")
         require(result["paddedUnits"] == 3 and not result["unfilledUnits"] and result["status"] == "success",
                 f"{label} padding")
+        event, = result["audioEvents"]
+        require(event["action"] == "padded" and event["units"] == 3 and event["start"] == 30 * samples * 90000 // 48000,
+                f"{label} internal gap location")
         require(len(data) == len(ref) and data[:lo] == ref[:lo] and data[hi:] == ref[hi:], f"{label} splice")
         require(len(decoded(result)) == len(starts) * samples * 2 * 4, f"{label} decoded length")
         require(data == extract(f"{label}-pid", playlist, codec, False), f"{label} PID extraction")
@@ -163,6 +183,12 @@ def check(root, exe):
             payload(core) == extract("companion-pid", playlist, "A_AC3", False, params=line), "AC-3 companion")
     require(payload(extract("lossless", playlist, "A_MLP")[0][0]) == (root / "a.thd").read_bytes(),
             "AC-3 repair changed lossless extraction")
+    remove_audio(data, packets[-500][0], len(data))
+    stream.write_bytes(data)
+    ending = extract("lossless-end", playlist, "A_MLP")[0][0]
+    require(ending["earlyEndTicks"] > 0 and not ending["paddedUnits"] and
+            payload(ending) == extract("lossless-end-legacy", stream, "A_MLP", False, params=", drop-ac3-core"),
+            "TrueHD clean early end")
     print("TrueHD  AC-3 companion repair and intact lossless stream")
 
 

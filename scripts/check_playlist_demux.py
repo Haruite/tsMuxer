@@ -236,8 +236,23 @@ def check(root, exe):
     bad = mismatch["ranges"][0]["tracks"][1]
     require(bad.get("error") and not bad["parts"] and payload(mismatch) == source[0], "fatal PMT conflict")
     detail = bad["conflict"]
+    require(any(issue["kind"] == "streamTypeConflict" and issue["pid"] == 4352 for issue in mismatch["issues"]),
+            "report conflicting STN declarations")
     require((detail["pid"], detail["playItem"], detail["table"], detail["actual"], detail["expected"]) ==
             (4352, 0, "PMT", "ac3", "dts"), "STN conflict location and codec names")
+
+    def change_slot(data, i, pos, end):
+        if i == 2:
+            conflict(data, i, pos, end)
+
+    altered = rewrite(disc, 8, change_slot)
+    changes = demux("STN conflict", altered, [VIDEO])
+    issue, = changes["issues"]
+    require((issue["kind"], issue["selector"], issue["referencePlayItem"], issue["playItem"],
+             issue["reference"]["codec"], issue["declaration"]["codec"]) ==
+            ("declarationConflict", "audio:1", 0, 2, "ac3", "dts"), "conflicting slot across PlayItems")
+    unaffected = demux("outside selection", altered, [VIDEO], "--check-pmt --playlist-end=720000")
+    require(not unaffected["issues"], "no issues from unrelated PlayItems")
 
     # A missing PID can close the previous file before the reader notices the missing PlayItem.
     clip = raw.with_name("00002.m2ts")
@@ -313,6 +328,9 @@ def check(root, exe):
     require(all(payload(fixed, 1, t) == payload(alone, 0, t) for t in range(2)), "rebased partial range")
     occurrence = fixed["ranges"][1]["tracks"][0]["parts"][0]["occurrences"][0]
     require(occurrence["in"] == occurrence["clipStart"] + 90000, "source clock in the report")
+    clock, = fixed["issues"]
+    require(clock["kind"] == "clockMismatch" and clock["appliedShift"] == 2700000 and clock["playlistIn"] == 0,
+            "one clock correction per PlayItem")
     # A shorter out-of-bounds edit is not evidence for a whole-clip clock change.
     invalid = rewrite(stale, 9, lambda data, i, pos, end: struct.pack_into(">I", data, pos + 18, 45000))
     require(demux("out of bounds", invalid, [VIDEO], code=2)["status"] == "failed", "unsafe cut rebased")

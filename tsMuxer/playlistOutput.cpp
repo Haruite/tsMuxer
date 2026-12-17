@@ -9,6 +9,7 @@
 
 #include <fs/directory.h>
 #include <fs/file.h>
+#include <fs/systemlog.h>
 
 #include "aac.h"
 #include "ac3Codec.h"
@@ -428,10 +429,45 @@ struct Output::State
         scratch = packet.bytes;
         repaired.clear();
         repair->write(repaired, i, packet.pts, scratch.data(), scratch.size());
+        lossless(repaired.data(), repaired.size(), recordTrueHD(i, time));
+    }
+
+    void audioEvent(const char* action, size_t span, int64_t time, int64_t step, int64_t count = 1)
+    {
+        auto& events = part.audioEvents;
+        if (!events.empty())
+        {
+            auto& last = events.back();
+            if (last.span == span && last.start + last.duration == time && last.action == action)
+            {
+                last.duration += step * count;
+                last.units += count;
+                return;
+            }
+        }
+        // Keep exact totals even on streams with a large number of isolated errors.
+        if (events.size() < 4096)
+            events.push_back({action, span, time, step * count, count});
+        else
+            part.eventsTruncated = true;
+    }
+
+    int64_t recordTrueHD(size_t i, int64_t time, bool closing = false)
+    {
         const auto added = repair->filled() + repair->recovered() - part.padded - part.recovered;
+        const auto start = closing ? time : time - added * 75;
+        if (added)
+        {
+            const size_t origin = !closing && i && start < part.spans[i].start ? i - 1 : i;
+            audioEvent(repair->filled() > part.padded ? "padded" : "recovered", origin, start, 75, added);
+        }
+        if (repair->fixed() > part.repaired)
+            audioEvent("repaired", i, time, 75);
+        part.repaired = repair->fixed();
         part.padded = repair->filled();
         part.recovered = repair->recovered();
-        lossless(repaired.data(), repaired.size(), time - 75 * added);
+        part.unfilled = repair->unfilled();
+        return start;
     }
 
     void emitPreroll(const Span& s)
@@ -668,11 +704,20 @@ struct Output::State
         noteMissing();
         audioGap(time, unit.frame.step() / 2);
         if (action == Action::REPAIR)
+        {
+            audioEvent("repaired", unit.clip, time, unit.frame.step());
             ++part.repaired;
+        }
         if (action == Action::RECOVER)
+        {
+            audioEvent("recovered", unit.clip, time, unit.frame.step());
             ++part.recovered;
+        }
         if (action == Action::PAD)
+        {
+            audioEvent("padded", unit.clip, time, unit.frame.step());
             ++part.padded;
+        }
         if (pcm)
             pcmFrame(unit.data, time);
         else
@@ -859,11 +904,9 @@ struct Output::State
         {
             repaired.clear();
             repair->finish(repaired);
-            lossless(repaired.data(), repaired.size(), lastTime + 75);
-            part.repaired = repair->fixed();
-            part.recovered = repair->recovered();
-            part.padded = repair->filled();
-            part.unfilled = repair->unfilled();
+            const auto start = audioEnd == INT64_MIN ? lastTime + 75 : audioEnd;
+            recordTrueHD(part.spans.size() - 1, start, true);
+            lossless(repaired.data(), repaired.size(), start);
         }
         if (type == Type::SUB_PGS)
             emitPreroll(part.spans.back());
@@ -895,9 +938,14 @@ struct Output::State
                 THROW(ERR_OUTPUT, "Cannot verify " << path)
             return;
         }
-        if (audioEnd != INT64_MIN && (type != Type::AUDIO_TRUE_HD || sound) && part.spans.back().lastInClip &&
-            !part.spans.back().estimatedEnd && audioEnd < part.end - 2880)
+        // Allow one 32 ms AC-3 frame of boundary rounding. A PCR estimate
+        // cannot establish the length of an absent tail.
+        if (audioEnd != INT64_MIN && !part.spans.back().estimatedEnd && audioEnd < part.end - 2880)
         {
+            part.earlyEndTicks = part.end - audioEnd;
+            const auto& last = part.spans.back();
+            LTRACE(LT_WARN, 2, "Audio PID " << last.pid << " ended " << part.earlyEndTicks / 90.0
+                                            << " ms early in " << last.file << ". No trailing silence added.");
             part.gaps.push_back({audioEnd, part.end});
             part.end = audioEnd;
         }

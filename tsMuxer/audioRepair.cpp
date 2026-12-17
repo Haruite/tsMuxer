@@ -412,7 +412,9 @@ void Repair::fill(int64_t target, const Unit* next, const Sink& sink)
     const bool discontinuity = count * step > MAX_GAP || delta > MAX_GAP ||
                                (next && next->clip > m_last.clip + 1);
     const auto missing = count - (discontinuity ? 0 : recover(static_cast<int>(count), next, sink));
-    if (!missing)
+    // OUT_time alone is not evidence of lost audio. At EOF recover matching
+    // original frames, but only synthesize sound for an observed fragment.
+    if (!missing || (!next && m_fragment.pts < 0))
         return;
     flushLast(sink, true);
     pad(m_last, m_last.pts + step, missing, target, discontinuity, sink);
@@ -601,10 +603,10 @@ void Repair::finish(const Sink& sink)
     if (!m_disabled && m_last.pts >= 0 && m_last.clip + 1 == m_clips.size())
     {
         const auto& clip = m_clips.back();
-        if (clip.end > 0)
-            fill(clip.position + clip.end - clip.start, nullptr, sink);
-        else if (m_fragment.pts == m_last.pts + m_last.frame.step())
+        if (m_fragment.pts >= 0 && m_fragment.clip == m_last.clip)
             fill(time(m_fragment) + m_last.frame.step(), nullptr, sink);
+        else if (clip.end > 0)
+            fill(clip.position + clip.end - clip.start, nullptr, sink);
     }
     flushLast(sink, m_fragment.pts >= 0);
     if ((recovered || padded || unfilled) && !m_clips.empty())

@@ -420,6 +420,7 @@ void TrueHDRepair::write(MemoryBlock& out, const size_t clip, const int64_t pts,
     }
     const auto& item = m_clips[clip];
     const int64_t at = item.position + pts - item.start;
+    m_inputEnd = at + STEP;
     const bool sync = isTrueHDMajorSync(data, size);
     if (m_first == INT64_MIN)
         m_first = at;
@@ -488,10 +489,16 @@ void TrueHDRepair::finish(MemoryBlock& out)
     if (!m_disabled && m_first != INT64_MIN && m_clip + 1 == m_clips.size() && m_clips.back().end > 0)
     {
         const auto& item = m_clips.back();
-        const auto missing = due(item.position + item.end - item.start);
-        if ((missing > 1 || (missing > 0 && m_waitForSync)) &&
-            !(missing <= MAX_GAP && recover(out, static_cast<int>(missing))))
-            fill(out, missing);
+        // A clean early ending has no following sync to establish a gap.
+        // Only a damaged final group justifies silence through its last AU.
+        const auto end = item.position + item.end - item.start;
+        const auto missing = due(m_waitForSync ? (std::min)(end, m_inputEnd) : end);
+        if (missing > 1 || (missing > 0 && m_waitForSync))
+        {
+            const bool restored = missing <= MAX_GAP && recover(out, static_cast<int>(missing));
+            if (!restored && m_waitForSync)
+                fill(out, missing);
+        }
     }
     if (m_fixed || m_recovered || m_filled || m_unfilled)
         LTRACE(LT_INFO, 2, "TrueHD PID " << m_pid << " (access units): " << m_fixed << " repaired, "

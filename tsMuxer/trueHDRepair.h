@@ -48,6 +48,7 @@ class TrueHDRepair
     MLPCodec m_codec;
     size_t m_clip = 0;
     int64_t m_first = INT64_MIN;
+    int64_t m_inputEnd = INT64_MIN;
     int64_t m_count = 0;
     Unit m_prev, m_last;
     Bytes m_seed, m_group;

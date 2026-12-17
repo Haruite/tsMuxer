@@ -2011,6 +2011,8 @@ All parameters in this group start with two dashes:
                       etc. to follow an STN slot, or track=PID for a physical PID.
                       Add no-audio-repair to an audio line to disable recovery
                       and padding for that track during disc extraction.
+                      The report lists disc issues, audioEvents and earlyEndTicks.
+                      A clean early audio ending is left unpadded.
 --check-pmt           Verify selected Blu-ray PIDs and stream types against PAT/PMT
                       during structured demux. A stream type conflict is fatal.
                       A PID omitted by the PMT is tried on the original stream.

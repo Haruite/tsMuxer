@@ -689,6 +689,23 @@ Use the reported paths to locate outputs.
 | `delay`, `delayMs` | First presentation relative to the range's output origin in ticks and rounded milliseconds |
 | `fileOffset` | Where to place the file's time zero relative to the output origin. SUP and MKS already carry local timestamps |
 | `damage`, `error`, `sourceErrors` | Dropped packet locations when available, track failure details and input-level errors |
+| `issues[]` | Input metadata discrepancies for PlayItems in the requested ranges |
+| `parts[].audioEvents[]` | Repaired, recovered or silence-padded units grouped by action, source, PlayItem, PID and contiguous time span |
+| `parts[].earlyEndTicks` | Time from the actual audio end to the requested end of the part, when the difference exceeds 32 ms and the end is known |
+
+`clockMismatch` records the playlist IN and OUT times, clip bounds and
+`appliedShift` in 90 kHz ticks. A zero shift means the demuxer kept the
+playlist clock. `declarationConflict` compares a logical slot with its first
+declaration in the requested PlayItems. A PID change alone is allowed.
+With `--check-pmt`, the report compares the main-clip STN
+entries against each inspected PMT, including unselected declarations.
+`streamTypeConflict` records the expected and actual types. `pidNotInPmt`
+marks a missing declaration even when the PID was recovered from the media.
+Other issue kinds include `missingPmt`, `missingIndex` and `rebuiltIndex`.
+
+Each audio event gives the zero-based `playItem`, playlist `start`, `duration`
+in ticks and the number of `units`. When a part exceeds 4096 events,
+`audioEventsTruncated` is true and the per-part counters still cover all events.
 
 Audio parts report `channels`, `bitsPerSample` for PCM and `profile` when available.
 Zero or an empty string means unknown. Use `samples / sampleRate` for the delivered
@@ -719,8 +736,10 @@ A_AC3, "BDMV/PLAYLIST/00800.mpls", stn=audio:3
 The demuxer counts complete frames on the 90 kHz playlist clock. A normal
 initial delay is preserved. A gap is rounded against the cumulative output
 duration. Whole-frame extraction can still leave a small offset at a join.
-An initial or final fragment can establish missing time. A standalone M2TS
-needs a matching CLPI to establish the remaining duration after the last PES.
+An initial or final fragment can establish missing time. A damaged final
+frame may be repaired. If audio ends early, the demuxer keeps its actual
+length and never adds silence solely to reach the playlist or video end.
+An estimated standalone M2TS duration cannot establish an early ending.
 
 - For AC-3 and E-AC-3, an intact PES can supply a damaged sync or length
   field when the preceding frame format and the original CRC agree.
@@ -768,7 +787,7 @@ The following steps run automatically for Blu-ray TrueHD with one timed unit per
   and parity agree.
 - At a short clip ending, another clip on the same disc can supply the original audio.
   Its clip times, PID, consecutive access units and timestamps must match at the join.
-- Otherwise tsMuxeR tries to fill the gap up to the next major sync with a verified
+- For an internal gap, tsMuxeR tries to fill the time up to the next major sync with a verified
   quiet sequence from the disc, or with encoded silence for supported channel layouts.
   It uses the local FFmpeg executable (`--ffmpeg=<file>`) for this step. An existing
   quiet sequence must have a decoded peak below -90 dBFS. The source is left untouched.
