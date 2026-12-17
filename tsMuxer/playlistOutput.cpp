@@ -10,6 +10,7 @@
 #include <fs/directory.h>
 #include <fs/file.h>
 
+#include "aac.h"
 #include "ac3Codec.h"
 #include "audioRepair.h"
 #include "clipHash.h"
@@ -17,6 +18,7 @@
 #include "lpcmStreamReader.h"
 #include "matroskaMuxer.h"
 #include "mkvCopyStreamReader.h"
+#include "mp3Codec.h"
 #include "muxerManager.h"
 #include "textstParser.h"
 #include "trueHDRepair.h"
@@ -44,8 +46,12 @@ Format format(const Type type, const Selection& s)
     case Type::VIDEO_H264: return {"V_MPEG4/ISO/AVC", "264"};
     case Type::VIDEO_MVC: return {"V_MPEG4/ISO/MVC", "mvc"};
     case Type::VIDEO_H265: return {"V_MPEGH/ISO/HEVC", "hevc"};
+    case Type::VIDEO_MPEG1:
     case Type::VIDEO_MPEG2: return {"V_MPEG-2", "mpv"};
     case Type::VIDEO_VC1: return {"V_MS/VFW/WVC1", "vc1"};
+    case Type::AUDIO_AAC: return {"A_AAC", "aac"};
+    case Type::AUDIO_MPEG1:
+    case Type::AUDIO_MPEG2: return {"A_MP3", "mp3"};
     case Type::AUDIO_LPCM: return {"A_LPCM", s.params.count("w64") ? "w64" : "wav"};
     case Type::AUDIO_AC3: return {"A_AC3", "ac3"};
     case Type::AUDIO_EAC3:
@@ -84,6 +90,52 @@ bool begins(const vector<uint8_t>& bytes, const char* sig, size_t size)
 {
     return bytes.size() >= size && memcmp(bytes.data(), sig, size) == 0;
 }
+
+// ADTS and MPEG audio may pack multiple frames into a PES or split one across PES.
+struct FramedAudio : MP3Codec
+{
+    AACCodec aac;
+    vector<uint8_t> pending;
+    int64_t next = -1;
+
+    template <class Emit>
+    void push(bool adts, const Packet& packet, Emit emit)
+    {
+        const size_t carry = pending.size();
+        pending.insert(pending.end(), packet.bytes.begin(), packet.bytes.end());
+        size_t pos = 0;
+        int64_t anchor = packet.pts, samples = 0;
+        while (pending.size() - pos >= (adts ? AAC_HEADER_LEN : 4))
+        {
+            auto* x = pending.data() + pos;
+            const int n = adts ? AACCodec::getFrameSize(x) : mp3DecodeFrame(x, pending.data() + pending.size());
+            if (n < (adts ? AAC_HEADER_LEN : 4))
+                THROW(ERR_SOURCE, "Invalid audio frame header at byte " << packet.byte)
+            if (static_cast<size_t>(n) > pending.size() - pos)
+                break;
+            if (adts && (!aac.decodeFrame(x, x + n) || aac.m_layer))
+                THROW(ERR_SOURCE, "Invalid ADTS frame at byte " << packet.byte)
+            const int rate = adts ? aac.m_sample_rate : m_sample_rate;
+            const int count = adts ? aac.m_samples : m_samples;
+            if (pos >= carry && anchor >= 0)
+            {
+                next = anchor;
+                anchor = -1;
+                samples = 0;
+            }
+            if (next < 0 || !rate || !count)
+                THROW(ERR_SOURCE, "Missing audio clock at byte " << packet.byte)
+            emit(x, n, next, count, rate, adts ? aac.m_channels : m_nb_channels);
+            const auto ticks = [rate](int64_t value) { return (value * 90000 + rate / 2) / rate; };
+            next += ticks(samples + count) - ticks(samples);
+            samples += count;
+            pos += n;
+        }
+        if (pos >= carry && anchor >= 0)
+            next = anchor;
+        pending.erase(pending.begin(), pending.begin() + pos);
+    }
+};
 }  // namespace
 
 struct Output::State
@@ -102,9 +154,16 @@ struct Output::State
     int64_t previousCore = INT64_MIN;
     bool keepCore = false;
     bool videoEnd = false;
+    // Decode order can put a future reference before the final selected B pictures.
+    // Checkpoint only the suffix beyond the cut. A later in-range PTS commits it.
+    struct VideoTail
+    {
+        int64_t bytes = -1, frames = 0, last = 0, packets = 0, end = 0;
+    } tail;
     bool started = false;
     vector<bool> seen;
     std::unique_ptr<LPCMStreamReader> pcm;
+    std::unique_ptr<FramedAudio> framed;
     std::unique_ptr<TrueHDRepair> repair;
     std::unique_ptr<discAudio::Repair> sound;
     int64_t reportedMissing = 0;
@@ -115,6 +174,8 @@ struct Output::State
     std::unique_ptr<MatroskaMuxer> mks;
     vector<uint8_t> pgBefore;
     bool pgComplete = false;
+    int64_t pgPresentation = -1;
+    bool pgVisible = false;
 
     State(Piece& p, const Selection& sel, const string& dir, const string& ffmpeg, MuxerManager& manager)
         : part(p), choice(sel), owner(manager), type(p.spans.front().type), seen(p.spans.size())
@@ -134,6 +195,8 @@ struct Output::State
         path = dir + p.name;
         if (type == Type::SUB_TGS)
             return;
+        if (type == Type::AUDIO_AAC || type == Type::AUDIO_MPEG1 || type == Type::AUDIO_MPEG2)
+            framed = std::make_unique<FramedAudio>();
         if (type == Type::AUDIO_LPCM)
         {
             pcm = std::make_unique<LPCMStreamReader>();
@@ -371,24 +434,46 @@ struct Output::State
         lossless(repaired.data(), repaired.size(), time - 75 * added);
     }
 
-    void graphics(const Span& s, const Packet& p, int64_t t)
+    void emitPreroll(const Span& s)
     {
-        const auto& x = p.bytes;
-        const bool before = p.pts < s.in;
-        if (p.pts >= s.out)
-            return;
-        if (before && !x.empty() && x[0] == 0x16)
-        {
-            pgComplete = false;
-            pgBefore.clear();
-        }
-        if (!before && pgComplete)
+        if (pgComplete && pgVisible)
         {
             write(pgBefore.data(), pgBefore.size());
             mark(s.start);
-            pgBefore.clear();
-            pgComplete = false;
         }
+        pgBefore.clear();
+        pgVisible = pgComplete = false;
+    }
+
+    void graphics(const Span& s, const Packet& p, int64_t t)
+    {
+        const auto& x = p.bytes;
+        // Object and palette segments can carry an earlier PTS than the PCS
+        // that presents them. Keep the whole display set on one side of the cut.
+        if (type == Type::SUB_PGS && x[0] == 0x16)
+        {
+            if (x.size() < 14)
+                THROW(ERR_SOURCE, "Short PGS presentation segment")
+            pgPresentation = p.pts;
+            if (pgPresentation < s.in)
+            {
+                pgVisible = x[13] != 0;
+                pgComplete = false;
+                if (!pgVisible || (x[10] & 0xc0))
+                    pgBefore.clear();
+            }
+            else if (pgPresentation == s.in)
+            {
+                pgComplete = false;
+                pgBefore.clear();
+            }
+            else
+                emitPreroll(s);
+        }
+        const auto pts = type == Type::SUB_PGS ? pgPresentation : p.pts;
+        const bool before = pts < s.in;
+        if (pts < 0 || pts >= s.out || (before && s.continuesPrevious))
+            return;
         for (size_t i = 0; i < x.size();)
         {
             if (x.size() - i < 3)
@@ -408,7 +493,7 @@ struct Output::State
             {
                 const int64_t origin = part.spans.front().start;
                 uint8_t header[] = {'P', 'G', 0, 0, 0, 0, 0, 0, 0, 0};
-                put32(header + 2, t + shift - origin);
+                put32(header + 2, (std::max)(s.start, t) + shift - origin);
                 if (p.dts >= 0)
                     put32(header + 6, p.dts + s.offset() + shift - origin);
                 if (before)
@@ -418,7 +503,7 @@ struct Output::State
                     pgBefore.insert(pgBefore.end(), header, header + 10);
                     pgBefore.insert(pgBefore.end(), x.begin() + i, x.begin() + i + n);
                     if (x[i] == 0x80)
-                        pgComplete = pgBefore.size() >= 24 && pgBefore[10] == 0x16 && pgBefore[23] != 0;
+                        pgComplete = true;
                 }
                 else
                 {
@@ -614,17 +699,29 @@ struct Output::State
             }
             if ((i == previous && videoEnd) || (!s.firstInClip && p.pts < s.videoStart))
                 return;
+            if (s.trimEnd && !s.lastInClip)
+            {
+                if (p.pts < s.out)
+                    tail.bytes = -1;
+                // If a future anchor became necessary, finish the earlier B
+                // pictures it covers. Dropping just those leaves a visible jump.
+                else if (tail.bytes < 0 && p.pts > s.lastPts)
+                    tail = {part.bytes, part.frames, part.last, s.packets, p.pts};
+                else if (tail.bytes >= 0 && p.pts > tail.last - s.offset() - shift)
+                    tail.end = (std::min)(tail.end, p.pts);
+            }
         }
         const bool graphicsTrack = type == Type::SUB_PGS || type == Type::SUB_IGS;
-        if (p.pts >= 0 && !video && !graphicsTrack && type != Type::SUB_TGS &&
+        if (p.pts >= 0 && !video && !graphicsTrack && !framed && type != Type::SUB_TGS &&
             ((!s.firstInClip && p.pts < s.in) || (!s.lastInClip && p.pts >= s.out)))
             return;
         if (i != previous)
         {
+            if (previous != SIZE_MAX && type == Type::SUB_PGS)
+                emitPreroll(part.spans[previous]);
             previous = i;
             videoEnd = false;
-            pgBefore.clear();
-            pgComplete = false;
+            pgPresentation = -1;
         }
         const bool core = p.substream == 0x76 || (p.substream < 0 && begins(p.bytes, "\x0b\x77", 2));
         if (type == Type::AUDIO_TRUE_HD &&
@@ -641,6 +738,14 @@ struct Output::State
         }
         if (p.bytes.empty())
             return;
+        if (s.pmtMissing && !seen[i])
+        {
+            if (type == Type::AUDIO_AC3 &&
+                (!begins(p.bytes, "\x0b\x77", 2) || p.bytes.size() < 6 || (p.bytes[5] >> 3) > 10))
+                THROW(ERR_SOURCE, "Expected an AC-3 frame on PID " << s.pid << " absent from PMT")
+            if (video && !begins(p.bytes, "\0\0\1", 3) && !begins(p.bytes, "\0\0\0\1", 4))
+                THROW(ERR_SOURCE, "Expected a video start code on PID " << s.pid << " absent from PMT")
+        }
         seen[i] = true;
         ++s.packets;
         if (p.pts >= 0)
@@ -651,6 +756,20 @@ struct Output::State
         }
         if (type == Type::SUB_TGS)
             text(s, p);
+        else if (framed)
+            framed->push(type == Type::AUDIO_AAC, p,
+                         [&](const uint8_t* x, int n, int64_t pts, int count, int rate, int channels)
+                         {
+                             if ((!s.firstInClip && pts < s.in) || (!s.lastInClip && pts >= s.out))
+                                 return;
+                             const auto time = pts + s.offset();
+                             audioGap(time, count * 45000LL / rate);
+                             if (part.sampleRate && part.sampleRate != rate)
+                                 THROW(ERR_SOURCE, "Audio sample rate changed on PID " << s.pid)
+                             part.channels = channels;
+                             write(x, n);
+                             mark(time, count, rate);
+                         });
         else if (p.pts < 0)
         {
             if (video && started && !videoEnd)
@@ -699,6 +818,38 @@ struct Output::State
 
     void close()
     {
+        if (framed && !framed->pending.empty())
+            THROW(ERR_SOURCE, "Incomplete audio frame at the end of " << choice.label())
+        if (tail.bytes >= 0)
+        {
+            // Only a suffix is discarded. Never punch holes in the decoding order.
+            const auto discard = static_cast<size_t>(part.bytes - tail.bytes);
+            if (discard <= buffer.size())
+                buffer.resize(buffer.size() - discard);
+            else
+            {
+                buffer.clear();
+                if (!file.truncate(tail.bytes))
+                    THROW(ERR_OUTPUT, "Cannot trim the video tail of " << path)
+            }
+            part.bytes = tail.bytes;
+            part.frames = tail.frames;
+            part.last = tail.last;
+            auto& s = part.spans.back();
+            s.packets = tail.packets;
+            s.lastPts = part.last - s.offset() - shift;
+            if (tail.end > s.lastPts)
+                s.videoEnd = tail.end;
+        }
+        for (size_t i = 0; i < seen.size(); ++i)
+        {
+            const auto& s = part.spans[i];
+            if (s.pmtMissing && !seen[i])
+            {
+                part.fail(s, "PID " + std::to_string(s.pid) + " absent from PMT and no usable PES in " + s.file);
+                THROW(ERR_SOURCE, part.error)
+            }
+        }
         if (sound)
         {
             sound->finish(emitAudio);
@@ -714,11 +865,8 @@ struct Output::State
             part.padded = repair->filled();
             part.unfilled = repair->unfilled();
         }
-        if (pgComplete)
-        {
-            write(pgBefore.data(), pgBefore.size());
-            mark(part.spans.back().start);
-        }
+        if (type == Type::SUB_PGS)
+            emitPreroll(part.spans.back());
         if (!part.frames && (type == Type::SUB_PGS || type == Type::SUB_TGS || type == Type::SUB_IGS))
         {
             if (type != Type::SUB_TGS)

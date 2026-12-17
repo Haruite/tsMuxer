@@ -32,6 +32,7 @@ bool isVideoStreamType(const StreamType stream_coding_type)
 {
     switch (stream_coding_type)
     {
+    case StreamType::VIDEO_MPEG1:
     case StreamType::VIDEO_MPEG2:
     case StreamType::VIDEO_H264:
     case StreamType::VIDEO_VC1:

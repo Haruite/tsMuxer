@@ -41,7 +41,7 @@ struct Request
     vector<Interval> ranges;
     vector<Selection> tracks;
     bool standalone = false, checkPmt = false;
-    bool inside = false;
+    enum class Cut { TRIM, COVER, INSIDE } cut = Cut::TRIM;
     bool chapters = true;
     int angle = 1;
 };
@@ -62,6 +62,8 @@ struct Span
     int64_t firstPts = -1, lastPts = -1;
     int64_t packets = 0;
     bool firstInClip = false, lastInClip = false, estimatedEnd = false;
+    bool pmtMissing = false;
+    bool trimEnd = false;
     int64_t clipStart = -1;
     bool continuesPrevious = false, continuedByNext = false;
     int64_t offset() const { return start - in; }

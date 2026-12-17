@@ -598,13 +598,19 @@ A_MLP, "BDMV/STREAM/00000.m2ts", track=4352
 
 The report contains a single range. STN selectors, playlist cuts and angles
 require an MPLS. Standalone extraction uses the clip clock in CLPI when available.
-Without it the first presentation timestamp and PCR span supply an estimate,
+The standalone reader accepts 192-byte M2TS and 188-byte TS packets. It can also
+extract MPEG-1 video, MPEG audio and ADTS AAC. Audio counts are per frame even
+when one PES carries several frames.
+Without CLPI the first presentation timestamp and PCR span supply an estimate,
 marked by `durationEstimated`. This estimate never triggers end padding.
 A job without structured demux options continues to use the regular reader.
 
-On either input, `--check-pmt` checks selected PIDs against the program map
-when present. A conflicting stream type produces a track error. A missing PID
-produces a part failure. Successful files remain available. The failed part's
+On either input, `--check-pmt` compares the selected streams with the program map.
+A conflicting stream type produces a track error. The track's `conflict` object
+identifies the clip, zero-based PlayItem, PID, metadata table and both stream types.
+If the PMT omits a declared PID, the reader checks the CLPI type when available
+and tries the original PID. Its occurrence has `pmtMissing` set. No usable PES
+for that PID means a part failure. Successful files remain available. The failed part's
 `occurrences` include the missing PlayItem even when a timestamp gap closed
 the previous output file first.
 
@@ -622,11 +628,18 @@ the previous output file first.
   the read with pre-roll and space for late packets. Adjacent and overlapping
   byte ranges in a clip visit share a scan across all selected PIDs and outputs.
   A playlist that plays a clip again can require another visit.
-- Video covers the interval from the preceding random access point to the
-  following one. `--cut-pictures=inside` selects complete GOPs inside it.
-  A video cut without usable entry points is reported as a track failure.
-  Audio uses its own frame timestamps. An interval beginning inside a GOP can
-  therefore have video pre-roll. Check the actual times in the report.
+- When the clip lacks usable CLPI entry points, structured demux can rebuild
+  a sparse index from video access units and their timestamps. This can require
+  a scan of the affected clip. Ranges share the result. An ambiguous cut fails.
+- Structured demux defaults to `--cut-pictures=trim`. Video begins at the
+  preceding random access point. The end retains any reference pictures needed
+  to decode the selection and completes their presentation sequence.
+  `--cut-pictures=cover` extends to the next random access point and
+  `--cut-pictures=inside` selects complete GOPs inside the interval.
+  Audio uses its own frame timestamps. Adjacent outputs can share pictures at
+  a cut inside a GOP. Check the actual times in the report.
+- For PGS, the reader looks back for the display state at the cut. An active
+  subtitle starts at the new local origin. A clear cancels the earlier image.
 - The mode accepts native Blu-ray streams. Use the regular mux path for
   encoding, rendering or stream transformations outside this selection mode.
 

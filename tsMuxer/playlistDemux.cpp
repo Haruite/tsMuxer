@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 #include <fs/directory.h>
@@ -60,11 +62,15 @@ string codecName(const Type type)
 {
     switch (type)
     {
+    case Type::VIDEO_MPEG1: return "mpeg1video";
     case Type::VIDEO_MPEG2: return "mpeg2video";
     case Type::VIDEO_H264: return "h264";
     case Type::VIDEO_MVC: return "mvc";
     case Type::VIDEO_H265: return "hevc";
     case Type::VIDEO_VC1: return "vc1";
+    case Type::AUDIO_MPEG1: return "mpeg1audio";
+    case Type::AUDIO_MPEG2: return "mpeg2audio";
+    case Type::AUDIO_AAC: return "aac";
     case Type::AUDIO_AC3: return "ac3";
     case Type::AUDIO_EAC3:
     case Type::AUDIO_EAC3_SECONDARY: return "eac3";
@@ -323,8 +329,9 @@ bool parseRequest(const string& meta, Request& req)
             req.checkPmt = true;
         else if (key == "--no-chapters")
             req.chapters = false;
-        else if (key == "--cut-pictures" && (value == "cover" || value == "inside"))
-            req.inside = value == "inside";
+        else if (key == "--cut-pictures" && (value == "cover" || value == "inside" || value == "trim"))
+            req.cut = value == "inside" ? Request::Cut::INSIDE :
+                      value == "cover" ? Request::Cut::COVER : Request::Cut::TRIM;
         else if (key != "--demux" && !(key == "--playlist-clips" && value == "played"))
             THROW(ERR_USAGE, "Unsupported playlist demux option " << key)
     }
@@ -339,7 +346,7 @@ bool parseRequest(const string& meta, Request& req)
         if (!labels.insert(sel.label()).second)
             THROW(ERR_USAGE, "Duplicate selection " << sel.label())
     }
-    if (req.standalone && (!req.ranges.empty() || start != UNSET || end != UNSET || req.inside))
+    if (req.standalone && (!req.ranges.empty() || start != UNSET || end != UNSET || req.cut == Request::Cut::INSIDE))
         THROW(ERR_USAGE, "Playlist ranges require an MPLS source.")
     if (req.ranges.empty())
         req.ranges.push_back({start < 0 ? 0 : start, end});
@@ -470,8 +477,53 @@ struct KeyTime
     int64_t key = -1, shown = -1, before = -1;
 };
 
+// Look through AUD, parameter sets and SEI up to the first coded picture.
+// The prefix and the picture header can straddle transport packets.
+struct AccessPoint
+{
+    uint32_t prefix = ~0u;
+    int mpegHeader = 0;
+    bool done = false;
+
+    bool feed(Type type, const uint8_t* data, size_t size)
+    {
+        for (size_t i = 0; i < size; ++i)
+        {
+            prefix = (prefix << 8) | data[i];
+            if (mpegHeader && --mpegHeader == 0)
+            {
+                done = true;
+                return (data[i] & 0x38) == 8;  // I picture
+            }
+            if (prefix >> 8 != 1)
+                continue;
+            const int code = data[i];
+            if (type == Type::VIDEO_H264 && (code & 31) >= 1 && (code & 31) <= 5)
+            {
+                done = true;
+                return (code & 31) == 5;
+            }
+            if (type == Type::VIDEO_H265 && ((code >> 1) & 63) < 32)
+            {
+                done = true;
+                const int nal = (code >> 1) & 63;
+                return nal >= 16 && nal <= 21;  // BLA, IDR or CRA
+            }
+            if ((type == Type::VIDEO_MPEG2 || type == Type::VIDEO_MPEG1) && !code)
+                mpegHeader = 2;
+            if (type == Type::VIDEO_VC1 && (code == 0x0d || code == 0x0e || code == 0x0f))
+            {
+                done = true;
+                return code != 0x0d;
+            }
+        }
+        return false;
+    }
+};
+
 struct Index
 {
+    int stride = 192;
     int videoPid = -1;
     int64_t first = -1, last = -1;
     vector<ClipEntryPoint> keys;
@@ -481,11 +533,13 @@ struct Index
     string file;
     std::map<int, Type> streams;
     bool inspected = false;
+    bool clockWarning = false;
+    bool rebuilt = false;
     int64_t firstPes = -1;
 
     // Probe the program once per physical file, even across ranges and repeated visits.
     // Standalone clips without CLPI also need a presentation origin independent of the chosen PID.
-    void inspect(bool needClock = false)
+    void inspect(bool needClock = false, bool standalone = false)
     {
         if (inspected || !exists)
             return;
@@ -494,16 +548,22 @@ struct Index
             return;
         TS_program_association_section pat;
         std::map<int, bdmv::Psi> tables;
-        vector<bdmv::Packet> block(256);
+        if (standalone)
+            stride = transportPacketSize(source, 192);
+        vector<uint8_t> block(256 * stride);
         for (int i = 0; i < 128; ++i)
         {
             if (stopSignal())
                 THROW(ERR_COMMON, "Disc extraction stopped")
-            const int bytes = source.read(block.data(), static_cast<uint32_t>(block.size() * 192));
-            for (int j = 0; j < bytes / 192; ++j)
+            const int bytes = source.read(block.data(), static_cast<uint32_t>(block.size()));
+            for (int j = 0; j + stride <= bytes; j += stride)
             {
-                const auto& packet = block[j];
-                const int pid = ((packet[5] & 31) << 8) | packet[6];
+                const auto* ts = block.data() + j + stride - 188;
+                const int pid = ((ts[1] & 31) << 8) | ts[2];
+                if (pid && !pat.pmtPids.count(pid) && !(needClock && (ts[1] & 64) && streams.count(pid)))
+                    continue;
+                bdmv::Packet packet{};
+                memcpy(packet.data() + 4, ts, 188);
                 if (!pid || pat.pmtPids.count(pid))
                 {
                     auto& table = tables[pid];
@@ -527,7 +587,7 @@ struct Index
                             return;
                     }
                 }
-                else if (needClock && (packet[5] & 64) && streams.count(pid))
+                else
                 {
                     const bdmv::Header h(packet);
                     if (h.length < 14 || !(h.payload[7] & 128))
@@ -540,7 +600,7 @@ struct Index
                         return;
                 }
             }
-            if (bytes < static_cast<int>(block.size() * 192))
+            if (bytes < static_cast<int>(block.size()))
                 break;
         }
         inspected = true;
@@ -562,6 +622,95 @@ struct Index
             keys.clear();
     }
 
+    // A damaged or missing CPI must not turn a short selection into a whole-file copy.
+    // Build one sparse map per physical clip, shared by all tracks and ranges.
+    void rebuild(const MPLSStreamInfo& video)
+    {
+        videoPid = video.streamPID;
+        File source;
+        if (!source.open(file.c_str(), File::ofRead))
+            THROW(ERR_SOURCE, "Cannot index " << file)
+        vector<bdmv::Packet> block(4096);
+        vector<ClipEntryPoint> points;
+        AccessPoint picture;
+        uint32_t spn = 0, start = 0;
+        int64_t pts = -1, earliest = INT64_MAX, latest = -1, penultimate = -1, lastKey = -1;
+        for (;;)
+        {
+            if (stopSignal())
+                THROW(ERR_COMMON, "Disc extraction stopped")
+            const int n = source.read(block.data(), static_cast<uint32_t>(block.size() * 192));
+            if (n < 0 || n % 192)
+                THROW(ERR_SOURCE, "Incomplete M2TS packet while indexing " << file)
+            if (!n)
+                break;
+            for (int j = 0; j < n / 192; ++j, ++spn)
+            {
+                const auto& p = block[j];
+                if (((p[5] & 31) << 8 | p[6]) != videoPid || !(p[7] & 16))
+                    continue;
+                const bdmv::Header h(p);
+                int skip = 0;
+                if (h.start)
+                {
+                    const bdmv::Pes pes(h);
+                    skip = pes.header;
+                    pts = pes.pts;
+                    start = spn;
+                    picture = {};
+                    if (pts < 0)
+                        continue;
+                    earliest = (std::min)(earliest, pts);
+                    if (pts > latest)
+                    {
+                        penultimate = latest;
+                        latest = pts;
+                    }
+                    else if (pts < latest && pts > penultimate)
+                        penultimate = pts;
+                }
+                if (pts < 0 || picture.done || !picture.feed(video.stream_coding_type, h.payload + skip, h.length - skip))
+                    continue;
+                if (pts <= lastKey)
+                    THROW(ERR_SOURCE, "Ambiguous video clock while rebuilding the entry points of " << file)
+                points.push_back({pts & ~int64_t{511}, start});
+                lastKey = pts;
+            }
+        }
+        if (points.empty())
+            THROW(ERR_SOURCE, "No verifiable video access points in " << file)
+        keys.swap(points);
+        if (first < 0)
+            first = earliest;
+        if (last <= first && penultimate >= 0)
+            last = latest + (latest - penultimate);
+        LTRACE(LT_WARN, 2, "Playlist demux: rebuilt " << keys.size() << " video entry points from " << file);
+    }
+
+    // Resolve the physical clock before planning any PID. Audio-first and
+    // audio-only requests need the same clip end for an overlapping last frame.
+    void ensureClock(const Span& span, const Table& table)
+    {
+        if (!keys.empty() || rebuilt ||
+            (first >= 0 && last > first && span.in <= first + 2 && span.out >= last - 2))
+            return;
+        const auto base = table.find({"video", 1});
+        if (base == table.end())
+            return;
+        rebuilt = true;
+        try
+        {
+            rebuild(*base->second);
+        }
+        catch (const VodCoreException& e)
+        {
+            if (stopSignal() || isVideoStreamType(span.type))
+                throw;
+            // Non-video PIDs can still use their own PES timestamps.
+            LTRACE(LT_WARN, 2, "Playlist demux: " << e.m_errStr);
+        }
+    }
+
     const KeyTime& at(size_t i)
     {
         if (auto it = times.find(i); it != times.end())
@@ -570,6 +719,27 @@ struct Index
         if (!METADemuxer::keyPictureTimes(file, videoPid, keys[i], t.key, t.shown, t.before))
             THROW(ERR_SOURCE, "Cannot verify CLPI entry at SPN " << keys[i].spn << " of " << file)
         return times.emplace(i, t).first->second;
+    }
+
+    void alignClock(Span& span, const MPLSPlayItem& item)
+    {
+        // A reauthored clip may have a new clock while an alternate playlist
+        // still names the original one. Match the whole PlayItem, not the cut.
+        const int64_t in = 2LL * item.IN_time;
+        const int64_t duration = 2LL * (item.OUT_time - item.IN_time);
+        if (first < 0 || last <= first || std::abs(first - in) <= 2 ||
+            std::abs((last - first) - duration) > 2 || keys.empty() || at(0).key != first)
+            return;
+
+        // Only the physical timestamps move. Keep the playlist, ranges and marks intact.
+        span.in += first - in;
+        span.out += first - in;
+        if (!clockWarning)
+        {
+            LTRACE(LT_WARN, 2, "Playlist demux: using the verified clip clock for " << file
+                                << " (PlayItem " << span.item << ", " << in << " -> " << first << " at 90 kHz)");
+            clockWarning = true;
+        }
     }
 
     // EP_map discards nine PTS bits. Resolve only ambiguous edges against PES.
@@ -594,6 +764,9 @@ struct Index
         if (!exists || span.type == Type::SUB_TGS)
             return;
         const bool video = isVideoStreamType(span.type);
+        if (rebuilt && video && (keys.empty() || span.in + 2 < first || (last > first && span.in >= last) ||
+                                 (span.in + 2 < at(0).key && first != at(0).shown)))
+            THROW(ERR_SOURCE, "Cannot verify a video access interval in " << file)
         if (keys.empty())
         {
             if (video && (!span.firstInClip || !span.lastInClip))
@@ -601,9 +774,13 @@ struct Index
             return;
         }
         const size_t a = span.firstInClip ? 0 : boundary(span.in, inside && video && !span.continuesPrevious);
-        const size_t b = span.lastInClip ? keys.size() : boundary(span.out, !inside || !video || span.continuedByNext);
+        size_t b = span.lastInClip ? keys.size() : boundary(span.out, !inside || !video || span.continuedByNext);
         if (video)
         {
+            // A CRA may be decoded before leading pictures presented before the requested end.
+            // Include their reference in the scan and let the writer retain only the needed prefix.
+            if (span.trimEnd && b < keys.size() && at(b).shown < span.out)
+                ++b;
             if (a >= b || a >= keys.size())
                 THROW(ERR_SOURCE, "No complete video access interval in this range of " << file)
             if (!span.firstInClip && !span.continuesPrevious)
@@ -635,6 +812,7 @@ struct Track
 {
     vector<Piece> parts;
     vector<Interval> gaps;
+    Value conflict;
     string error;
 };
 
@@ -788,26 +966,49 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
         else
             try
             {
-                span.clipStart = req.standalone ? span.in : index.first;
                 if (req.checkPmt)
                 {
                     index.inspect();
                     const auto it = index.streams.find(span.pid);
-                    if (it != index.streams.end() && it->second != span.type)
+                    // An omitted PID can still have valid PES. Conflicting types must never
+                    // become a retryable gap, even if partial extraction was requested.
+                    span.pmtMissing = !index.streams.empty() && it == index.streams.end();
+                    const auto clpi = index.info.m_streamInfo.find(span.pid);
+                    const auto actual = it != index.streams.end() ? it->second :
+                                        clpi != index.info.m_streamInfo.end() ? clpi->second.stream_coding_type :
+                                                                               span.type;
+                    if (actual != span.type)
                     {
-                        track.error = span.file + " PID " + to_string(span.pid) + " has " + codecName(it->second) +
-                                      " in PMT, expected " + codecName(span.type);
+                        const string table = it != index.streams.end() ? "PMT" : "CLPI";
+                        std::ostringstream message;
+                        message << "PlayItem " << span.item << " of " << req.source << ", " << sel.label()
+                                << ", " << span.file << " PID 0x" << std::hex << span.pid
+                                << " is " << codecName(actual) << " in " << table << ", expected " << codecName(span.type);
+                        track.error = message.str();
+                        track.conflict.text("source", span.file).number("playItem", span.item).number("pid", span.pid)
+                            .text("table", table).text("expected", codecName(span.type)).text("actual", codecName(actual))
+                            .number("expectedType", static_cast<int>(span.type)).number("actualType", static_cast<int>(actual));
+                        LTRACE(LT_WARN, 2, track.error);
                         track.parts.clear();
                         return;
                     }
-                    if (!index.streams.empty() && it == index.streams.end())
-                        part.fail(span, "PID " + to_string(span.pid) + " absent from PMT of " + span.file);
                 }
                 if (!req.standalone)
-                    index.bounds(span, req.inside);
+                {
+                    if (span.subPath < 0)
+                    {
+                        index.ensureClock(span, entries[span.item]);
+                        index.alignClock(span, parser.m_playItems[span.item]);
+                    }
+                    span.trimEnd = req.cut == Request::Cut::TRIM && span.end == range.end;
+                    index.bounds(span, req.cut == Request::Cut::INSIDE);
+                }
+                span.clipStart = req.standalone ? span.in : index.first;
             }
             catch (const VodCoreException& e)
             {
+                if (stopSignal())
+                    throw;
                 part.fail(span, e.m_errStr);
             }
         last = span.end;
@@ -837,6 +1038,7 @@ struct Window
 struct Input
 {
     string file;
+    int stride = 192;
     int64_t size = 0;
     vector<Route> routes;
     vector<Window> windows;
@@ -844,7 +1046,7 @@ struct Input
     void prepare()
     {
         File source;
-        if (!fileExists(file) || !source.open(file.c_str(), File::ofRead) || !source.size(&size) || size < 192)
+        if (!fileExists(file) || !source.open(file.c_str(), File::ofRead) || !source.size(&size) || size < stride)
         {
             error = "Cannot read source " + file;
             return;
@@ -949,7 +1151,23 @@ struct Dispatcher
     string dir;
     std::map<Piece*, std::unique_ptr<Output>> active;
     int64_t read = 0, total = 0;
-    int progress = -1;
+    int lastTenths = -1;
+    std::chrono::steady_clock::time_point lastReport{};
+
+    void reportProgress()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (total <= 0 || (lastTenths >= 0 && now - lastReport < std::chrono::milliseconds(250)))
+            return;
+
+        // Reserve 100.0% for the successful commit of the tracks and report.
+        const int tenths = (std::min)(999, static_cast<int>(1000.0 * read / total));
+        if (tenths <= lastTenths)
+            return;
+        lastTenths = tenths;
+        lastReport = now;
+        LTRACE(LT_INFO, 2, tenths / 10 << '.' << tenths % 10 << "% complete");
+    }
 
     void discard(Piece& piece)
     {
@@ -1001,10 +1219,113 @@ struct Dispatcher
         a.active = false;
     }
 
+    void feed(Assembler& a, const uint8_t* p, int64_t byte)
+    {
+        const int skip = p[3] & 32 ? 5 + p[4] : 4;
+        const bool start = p[1] & 64;
+        if (start)
+            send(a);
+        if (skip >= 188 || (p[1] & 128) || (p[3] & 192))
+        {
+            a.active = true;
+            a.pes.byte = byte;
+            a.pes.error = "Invalid or scrambled TS packet";
+            return;
+        }
+        const int count = p[3] & 15;
+        if (start)
+            a.begin(p + skip, 188 - skip, byte);
+        else if (a.active)
+        {
+            if (a.counter >= 0 && count != (a.counter + 1) % 16)
+                a.pes.error = "Continuity counter discontinuity in PES";
+            a.append(p + skip, 188 - skip);
+        }
+        a.counter = count;
+        if (a.active && a.pes.expected >= 0 && a.pes.bytes.size() == static_cast<size_t>(a.pes.expected))
+            send(a);
+    }
+
+    // A PGS display set can remain active for minutes without another packet.
+    // Search backwards once for all selected PIDs. Replay only the subtitle
+    // packets into the usual PES assemblers, including any PES crossing the seek.
+    void preroll(File& source, const Window& w, std::map<int, Assembler>& selected)
+    {
+        std::array<bool, 8192> wanted{};
+        int count = 0;
+        for (const auto& r : w.routes)
+        {
+            auto& s = r.piece->spans[r.index];
+            if (s.type != Type::SUB_PGS || s.continuesPrevious || !r.piece->error.empty())
+                continue;
+            s.readFirst = w.first;
+            if (!s.firstInClip && !wanted[s.pid])
+            {
+                wanted[s.pid] = true;
+                ++count;
+            }
+        }
+        if (!count || !w.first)
+            return;
+        struct Saved
+        {
+            int64_t byte;
+            bdmv::Packet packet;
+        };
+        vector<Saved> history;
+        vector<bdmv::Packet> block(8192);
+        for (int64_t end = w.first; count && end > 0;)
+        {
+            if (stopSignal())
+                THROW(ERR_COMMON, "Playlist extraction stopped")
+            const int bytes = static_cast<int>((std::min<int64_t>)(end, block.size() * 192));
+            end -= bytes;
+            if (source.seek(end) < 0 || source.read(block.data(), bytes) != bytes)
+                THROW(ERR_SOURCE, "Cannot read PGS state at byte " << end)
+            for (int j = bytes / 192 - 1; count && j >= 0; --j)
+            {
+                const auto& p = block[j];
+                const int pid = (p[5] & 31) << 8 | p[6];
+                if (!wanted[pid] || !(p[7] & 16))
+                    continue;
+                const auto at = end + j * 192LL;
+                if (history.size() >= 64 * 1024 * 1024 / sizeof(Saved))
+                    THROW(ERR_SOURCE, "PGS history exceeds 64 MiB")
+                history.push_back({at, p});
+                if (!(p[5] & 64))
+                    continue;
+                const int off = p[7] & 32 ? 9 + p[8] : 8;
+                if (off + 9 > 192)
+                    continue;
+                const int pcs = off + 9 + p[off + 8];
+                if (pcs + 14 > 192 || p[pcs] != 0x16)
+                    continue;
+                // Epoch start or acquisition point supplies its own objects.
+                // An empty composition explicitly clears the preceding image.
+                if ((p[pcs + 10] & 0xc0) || !p[pcs + 13])
+                {
+                    wanted[pid] = false;
+                    --count;
+                }
+            }
+        }
+        for (auto it = history.rbegin(); it != history.rend(); ++it)
+        {
+            const auto* p = it->packet.data() + 4;
+            auto& a = selected.at((p[1] & 31) << 8 | p[2]);
+            if (!a.active && a.counter < 0)
+                for (const auto* r : a.routes)
+                {
+                    auto& s = r->piece->spans[r->index];
+                    if (!s.continuesPrevious)
+                        s.readFirst = it->byte;
+                }
+            feed(a, p, it->byte);
+        }
+    }
+
     void scan(File& source, const Input& input, const Window& w)
     {
-        if (source.seek(w.first) < 0)
-            THROW(ERR_SOURCE, "Cannot seek to " << w.first << " in " << input.file)
         std::array<Assembler*, 8192> byPid{};
         std::map<int, Assembler> selected;
         for (const auto& r : w.routes)
@@ -1018,55 +1339,31 @@ struct Dispatcher
             byPid[pid] = &selected[pid];
             byPid[pid]->routes.push_back(&r);
         }
-        vector<uint8_t> data(8192 * 192);
+        preroll(source, w, selected);
+        if (source.seek(w.first) < 0)
+            THROW(ERR_SOURCE, "Cannot seek to " << w.first << " in " << input.file)
+        const int stride = input.stride;
+        vector<uint8_t> data(8192 * stride);
         for (int64_t at = w.first; at < w.end;)
         {
             if (stopSignal())
                 THROW(ERR_COMMON, "Playlist extraction stopped")
             const auto bytes = static_cast<int>((std::min<int64_t>)(w.end - at, data.size()));
-            if (source.read(data.data(), bytes) != bytes || bytes % 192)
+            if (source.read(data.data(), bytes) != bytes || bytes % stride)
                 THROW(ERR_SOURCE, "Short M2TS read in " << input.file << " at byte " << at)
-            for (int pos = 0; pos < bytes; pos += 192)
+            for (int pos = 0; pos < bytes; pos += stride)
             {
-                const auto* p = data.data() + pos + 4;
+                const auto* p = data.data() + pos + stride - 188;
                 if (*p != 0x47)
                     THROW(ERR_SOURCE, "Lost M2TS sync in " << input.file << " at byte " << at + pos)
                 auto* assembler = byPid[(p[1] & 31) << 8 | p[2]];
                 if (!assembler || !(p[3] & 16))
                     continue;
-                Assembler& a = *assembler;
-                const int skip = p[3] & 32 ? 5 + p[4] : 4;
-                const bool start = p[1] & 64;
-                if (start)
-                    send(a);
-                if (skip >= 188 || (p[1] & 128) || (p[3] & 192))
-                {
-                    a.active = true;
-                    a.pes.byte = at + pos;
-                    a.pes.error = "Invalid or scrambled TS packet";
-                    continue;
-                }
-                const int count = p[3] & 15;
-                if (start)
-                    a.begin(p + skip, 188 - skip, at + pos);
-                else if (a.active)
-                {
-                    if (a.counter >= 0 && count != (a.counter + 1) % 16)
-                        a.pes.error = "Continuity counter discontinuity in PES";
-                    a.append(p + skip, 188 - skip);
-                }
-                a.counter = count;
-                if (a.active && a.pes.expected >= 0 && a.pes.bytes.size() == static_cast<size_t>(a.pes.expected))
-                    send(a);
+                feed(*assembler, p, at + pos);
             }
             at += bytes;
             read += bytes;
-            const int percent = static_cast<int>(99.0 * read / (std::max<int64_t>)(1, total));
-            if (percent > progress)
-            {
-                progress = percent;
-                LTRACE(LT_INFO, 2, progress << "% complete");
-            }
+            reportProgress();
         }
         for (auto& [pid, a] : selected)
             if (w.end == input.size || a.pes.expected >= 0)
@@ -1079,7 +1376,8 @@ struct Dispatcher
         {
             if (input.error.empty() && !input.windows.empty())
             {
-                checkEncryptedInput(input.file, true);
+                if (input.stride == 192)
+                    checkEncryptedInput(input.file, true);
                 File source;
                 if (!source.open(input.file.c_str(), File::ofRead))
                     THROW(ERR_SOURCE, "Cannot open " << input.file)
@@ -1155,6 +1453,8 @@ void addPart(Value& v, const FileResult& p, const vector<Span>& spans, const str
             .number("pesCount", s.packets).text("language", s.language);
         if (s.firstPts >= 0 && s.start == a && s.end == b)
             o.number("firstSourcePts", s.firstPts).number("lastSourcePts", s.lastPts);
+        if (s.pmtMissing)
+            o.flag("pmtMissing", true);
         if (isVideoStreamType(s.type))
             o.number("videoStart", s.videoStart + s.offset()).number("videoEnd", s.videoEnd + s.offset())
                 .number("frameRateIndex", s.rate).number("clipStart", s.clipStart);
@@ -1192,7 +1492,7 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
         if (!clip.exists)
             THROW(ERR_SOURCE, "Cannot open " << req.source)
         estimate = clip.last <= clip.first;
-        clip.inspect(estimate);
+        clip.inspect(estimate, true);
         const auto length = estimate ? getTSDuration(req.source.c_str()) : clip.last - clip.first;
         if (length <= 0 || (estimate && clip.firstPes < 0))
             THROW(ERR_SOURCE, "Cannot establish the M2TS clock of " << req.source)
@@ -1228,6 +1528,8 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
             }
             catch (const VodCoreException& e)
             {
+                if (stopSignal())
+                    throw;
                 result.error = e.m_errStr;
                 result.parts.clear();
             }
@@ -1250,6 +1552,7 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
                         --visit;
                     auto& input = inputs[{visit, span.file}];
                     input.file = span.file;
+                    input.stride = indexes.at(span.file).stride;
                     input.routes.push_back({&part, &choice, k});
                 }
             }
@@ -1324,6 +1627,8 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
                 row.text("category", choice.category).number("number", choice.number);
             if (!result.error.empty())
                 row.text("error", result.error);
+            if (result.conflict.has("pid"))
+                row.object("conflict") = result.conflict;
             auto gapList = result.gaps;
             for (const auto& p : result.parts)
                 gapList.insert(gapList.end(), p.gaps.begin(), p.gaps.end());

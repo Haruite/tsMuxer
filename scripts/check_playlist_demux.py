@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -27,6 +28,15 @@ def require(ok, reason):
 def payload(result, r=0, t=0, p=0):
     row = result["ranges"][r]["tracks"][t]["parts"][p]
     return Path(row["path"]).read_bytes()
+
+
+def crc32_mpeg(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
+    return crc.to_bytes(4, "big")
 
 
 def rewrite(playlist, number, change):
@@ -96,8 +106,16 @@ def check(root, exe):
         meta = root / "job.meta"
         meta.write_text(f"MUXOPT --demux --demux-result=out.json {options}\n" +
                         "".join(f'{codec}, "{playlist}", {params}\n' for codec, params in tracks), encoding="utf-8")
-        invoke(meta, dest, code=code)
-        return json.loads((dest / "out.json").read_text(encoding="utf-8"))
+        output = invoke(meta, dest, code=code)
+        report = json.loads((dest / "out.json").read_text(encoding="utf-8"))
+        lines = [line for line in output.splitlines() if line.endswith(b"% complete")]
+        require(all(re.fullmatch(rb"\d{1,3}\.\d% complete", line) for line in lines), (label, lines))
+        values = [float(line.split(b"%")[0]) for line in lines]
+        require(values == sorted(set(values)) and all(v <= 100 for v in values), (label, values))
+        require((100 in values) == (code == 0), (label, "completion status", values))
+        if report.get("readBytes"):
+            require(values and values[0] < 100, (label, "missing read progress"))
+        return report
 
     def swap(data, i, pos, end):
         if i in (1, 3):
@@ -170,7 +188,38 @@ def check(root, exe):
     loose = demux("detached", detached, physical, "--check-pmt")
     require(loose["durationEstimated"] and payload(loose) == payload(single) and
             payload(loose, t=1) == payload(single, t=1), "no synthetic tail from PCR")
+    packets = detached.read_bytes()
+    detached.write_bytes(b"".join(packets[pos+4:pos+192] for pos in range(0, len(packets), 192)))
+    plain = demux("188 byte packets", detached, physical, "--check-pmt")
+    require(plain["duration"] == loose["duration"] and plain["readBytes"] == detached.stat().st_size and
+            all(payload(plain, t=i) == payload(loose, t=i) for i in range(2)), "188-byte TS in an M2TS file")
     print("    Standalone M2TS reports with and without CLPI")
+
+    # Generic TS muxing keeps ISO stream types. Add the four-byte M2TS prefix ourselves.
+    for encoder, codec, rate in (("aac", "A_AAC", 48000), ("mp2", "A_MP3", 48000), ("mp2", "A_MP3", 24000),
+                                 ("mpeg1video", "V_MPEG-2", 0)):
+        label = f"{encoder}-{rate}"
+        args = ["-i", "core.ac3", "-ar", str(rate), "-c:a", encoder] if rate else ["-i", "v.264", "-c:v", encoder]
+        packets = bytearray(subprocess.check_output(["ffmpeg", "-v", "error", *args, "-t", "2", "-muxrate",
+                                                     "8000000", "-f", "mpegts", "-"], cwd=root))
+        if not rate or rate == 24000:
+            for pos in range(0, len(packets), 188):
+                if struct.unpack_from(">H", packets, pos + 1)[0] & 8191 == 4096:
+                    start = pos + 5 + packets[pos + 4]
+                    end = start + 3 + (struct.unpack_from(">H", packets, start + 1)[0] & 4095)
+                    packets[start + 12 + (struct.unpack_from(">H", packets, start + 10)[0] & 4095)] = 4 if rate else 1
+                    packets[end-4:end] = crc32_mpeg(packets[start:end-4])
+        path = root / (label + ".m2ts")
+        path.write_bytes(b"".join(struct.pack(">I", p) + packets[p:p+188] for p in range(0, len(packets), 188)))
+        result = demux(label, path, [(codec, "track=256")], "--check-pmt")
+        part = result["ranges"][0]["tracks"][0]["parts"][0]
+        reference = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-map", "0:0", "-c", "copy",
+                                             "-f", "data", "-"])
+        require(payload(result) == reference, label)
+        if rate:
+            pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"])
+            require((part["channels"], part["sampleRate"], part["samples"]) == (2, rate, len(pcm)//4), label)
+    print("    MPEG-1 video, MPEG audio and ADTS sample counts")
 
     failure = demux("failure", disc, [VIDEO, TRUEHD, SECOND], code=2)
     require(failure["status"] == "partial" and payload(failure) == source[0] and
@@ -186,11 +235,25 @@ def check(root, exe):
                      "--check-pmt", code=2)
     bad = mismatch["ranges"][0]["tracks"][1]
     require(bad.get("error") and not bad["parts"] and payload(mismatch) == source[0], "fatal PMT conflict")
+    detail = bad["conflict"]
+    require((detail["pid"], detail["playItem"], detail["table"], detail["actual"], detail["expected"]) ==
+            (4352, 0, "PMT", "ac3", "dts"), "STN conflict location and codec names")
 
     # A missing PID can close the previous file before the reader notices the missing PlayItem.
     clip = raw.with_name("00002.m2ts")
     original = clip.read_bytes()
     damaged = bytearray(original)
+    # Change only the PMT. All PES for the original STN slot remain present.
+    for offset in range(0, len(damaged), 192):
+        if struct.unpack_from(">H", damaged, offset + 5)[0] & 8191 == 256:
+            start = offset + 9 + damaged[offset + 8]
+            end = start + 3 + (struct.unpack_from(">H", damaged, start + 1)[0] & 4095)
+            damaged[damaged.index(b"\x81\xf1\x01", start, end) + 2] = 8
+            damaged[end-4:end] = crc32_mpeg(damaged[start:end-4])
+    clip.write_bytes(damaged)
+    omitted = demux("unlisted", disc, [VIDEO, SECOND], "--check-pmt")
+    recovered = omitted["ranges"][0]["tracks"][1]["parts"][0]["occurrences"]
+    require(payload(omitted, t=1) == source[2] and recovered[2]["pmtMissing"], "recover a PID omitted by PMT")
     for offset in range(0, len(damaged), 192):
         if struct.unpack_from(">H", damaged, offset + 5)[0] & 8191 == 4353:
             damaged[offset + 5:offset + 7] = b"\x1f\xff"
@@ -234,6 +297,44 @@ def check(root, exe):
     require(payload(multi, 4) == payload(alone) and payload(multi, 4, 1) == payload(alone, 0, 1),
             "overlapping range differs from independent output")
     require(multi["ranges"][4]["tracks"][1]["parts"][0]["samples"] == 192000, "sample count")
+    # An alternate playlist still names the clock from before the clip was remuxed.
+    def old_clock(data, i, pos, end):
+        start, stop = struct.unpack_from(">II", data, pos + 14)
+        struct.pack_into(">II", data, pos + 14, 0, stop - start)
+        marks = struct.unpack_from(">I", data, 12)[0]
+        for j in range(struct.unpack_from(">H", data, marks + 4)[0]):
+            at = marks + 10 + j * 14
+            struct.pack_into(">I", data, at, struct.unpack_from(">I", data, at)[0] - start)
+
+    stale = rewrite(single, 8, old_clock)
+    fixed = demux("rebased", stale, [VIDEO, TRUEHD], "--playlist-ranges=0:1440000,90000:450000")
+    require(fixed["ranges"][0]["chapters"] == [0] and payload(fixed) == source[0] and
+            payload(fixed, t=1) == (root / "a.thd").read_bytes(), "whole clip on the old clock")
+    require(all(payload(fixed, 1, t) == payload(alone, 0, t) for t in range(2)), "rebased partial range")
+    occurrence = fixed["ranges"][1]["tracks"][0]["parts"][0]["occurrences"][0]
+    require(occurrence["in"] == occurrence["clipStart"] + 90000, "source clock in the report")
+    # A shorter out-of-bounds edit is not evidence for a whole-clip clock change.
+    invalid = rewrite(stale, 9, lambda data, i, pos, end: struct.pack_into(">I", data, pos + 18, 45000))
+    require(demux("out of bounds", invalid, [VIDEO], code=2)["status"] == "failed", "unsafe cut rebased")
+    print("    Alternate playlist clock, subrange offsets and invalid cut rejection")
+
+    def drop_index(playlist, stem):
+        for folder in ("CLIPINF", "BACKUP/CLIPINF"):
+            (playlist.parents[1] / folder / f"{stem}.clpi").unlink()
+
+    unindexed = author("unindexed", 'A_AC3, "core.ac3"')
+    reference = demux("indexed range", unindexed, [VIDEO, FIRST], "--playlist-range=180000:720000")
+    drop_index(unindexed, "00000")
+    recovered = demux("rebuilt", unindexed, [VIDEO, FIRST], "--check-pmt --playlist-ranges=0:1440000,180000:720000")
+    require(recovered["readWindows"] == 1 and [payload(recovered, t=t) for t in range(2)] == source[:2],
+            "whole clip without CLPI")
+    require(all(payload(recovered, 1, t) == payload(reference, 0, t) for t in range(2)), "cut without CLPI")
+    for label, choices in (("audio first", [FIRST, VIDEO]), ("audio only", [FIRST])):
+        require(payload(demux(label, unindexed, choices)) == source[1], "audio tail depends on video selection")
+    drop_index(disc, "00001")
+    rebuilt = demux("missing middle index", disc, [VIDEO, FIRST], "--check-pmt")
+    require([payload(rebuilt, t=t) for t in range(2)] == source[:2], "middle clip without CLPI")
+
     # Split one clip inside a GOP. The internal boundary must not repeat the GOP.
     data = bytearray(single.read_bytes())
     ps = struct.unpack_from(">I", data, 8)[0]
@@ -254,7 +355,35 @@ def check(root, exe):
     joined = demux("continuous", continuous, [VIDEO, TRUEHD])
     require(joined["readWindows"] == 1 and payload(joined) == source[0], "GOP duplicated at a PlayItem boundary")
     require(payload(joined, t=1) == (root / "a.thd").read_bytes(), "audio changed at internal boundary")
+    trimmed = demux("trim end", single, [VIDEO], "--playlist-ranges=0:405000,405000:1440000")
+    covered = demux("cover end", single, [VIDEO], "--playlist-range=0:405000 --cut-pictures=cover")
+    require([r["tracks"][0]["frames"] for r in trimmed["ranges"]] == [108, 288] and
+            covered["ranges"][0]["tracks"][0]["frames"] == 120 and payload(covered).startswith(payload(trimmed)),
+            "trimmed end and explicit complete GOP coverage")
     print("12  Shared input windows for adjacent and overlapping episodes")
+
+    def display(second, visible):
+        stamp = b"PG" + struct.pack(">II", second * 90000, second * 90000 - 900)
+        pcs = bytes.fromhex("050002d0200000800000") + bytes([visible]) + bytes(8 if visible else 0)
+        segments = [(0x16, pcs)]
+        if visible:
+            segments += [(0x17, bytes.fromhex("01000000000000020001")),
+                         (0x14, bytes.fromhex("000001eb8080ff")),
+                         (0x15, bytes.fromhex("000000c00000080002000101010000"))]
+        return b"".join(stamp + struct.pack(">BH", kind, len(data)) + data
+                        for kind, data in [*segments, (0x80, b"")])
+
+    (root / "long.sup").write_bytes(display(1, True) + display(9, False))
+    pg = author("long display", 'S_HDMV/PGS, "long.sup", lang=eng')
+    pg_tracks = [("S_HDMV/PGS", "stn=pg:1, no-forced-track")]
+    sub = demux("active", pg, pg_tracks, "--playlist-ranges=540000:720000,900000:945000")
+    active = payload(sub)
+    require(active[:6] == b"PG" + bytes(4) and active[23] == 1 and
+            bytes.fromhex("15000f000000c0") in active and sub["ranges"][1]["status"] == "empty",
+            "active and cleared PGS at the boundary")
+    multi = demux("active shared", pg, pg_tracks, "--playlist-ranges=0:540000,540000:720000")
+    require(payload(multi, 1) == active, "PGS state depends on shared reads")
+    print("    Long PGS display across a cut and explicit clear")
 
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=351:sample_rate=48000:duration=16",
                     "-ac", "2", "-c:a", "pcm_s24le", "tone.wav"], cwd=root, check=True)
@@ -269,6 +398,26 @@ def check(root, exe):
 
     require(decoded(output) == decoded(root / "tone.wav"), "LPCM byte order")
     print("    24-bit Blu-ray LPCM to Wave64")
+
+    # A future reference can be decoded ahead of several selected B pictures.
+    y4m = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                                   "testsrc2=size=320x180:rate=24:duration=3", "-f", "yuv4mpegpipe", "-"])
+    subprocess.run(["x264", "--no-progress", "--log-level", "error", "--demuxer", "y4m", "--preset", "veryfast",
+                    "--bframes", "3", "--b-adapt", "0", "--keyint", "24", "--min-keyint", "24", "--open-gop",
+                    "--scenecut", "0", "--aud", "-o", "v.264", "-"], input=y4m, cwd=root, check=True)
+    reordered = author("reordered", "")
+    cuts = [2, 47, 48, 50]
+    result = demux("b pictures", reordered, [VIDEO], "--playlist-ranges=" + ",".join(f"0:{k*3750}" for k in cuts))
+
+    def pictures(path):
+        data = subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-i", path, "-f", "framemd5", "-"])
+        return [line.rsplit(b",", 1)[1] for line in data.splitlines() if not line.startswith(b"#")]
+
+    original = pictures(root / "v.264")
+    for frame, row in zip(cuts, result["ranges"]):
+        kept = pictures(row["tracks"][0]["parts"][0]["path"])
+        require(frame <= len(kept) <= frame + 4 and kept == original[:len(kept)], "open GOP lost or skipped pictures")
+    print("    Open GOP presentation order at B-picture cuts")
 
 
 if __name__ == "__main__":

@@ -2001,6 +2001,9 @@ All parameters in this group start with two dashes:
                       Demux an interval of one MPLS in 90 kHz ticks, end excluded.
 --playlist-ranges=<start:end,...>
                       Demux several intervals in one pass. Each has its own files.
+                      Structured demux defaults to --cut-pictures=trim. It keeps
+                      the preceding key picture and necessary end references.
+                      Use cover for full GOP coverage or inside for whole GOPs within the cut.
 --demux-result=<file.json>
                       Write the MPLS or standalone M2TS extraction report (default result.json).
                       For one M2TS use track=PID, without playlist ranges.
@@ -2010,6 +2013,7 @@ All parameters in this group start with two dashes:
                       and padding for that track during disc extraction.
 --check-pmt           Verify selected Blu-ray PIDs and stream types against PAT/PMT
                       during structured demux. A stream type conflict is fatal.
+                      A PID omitted by the PMT is tried on the original stream.
 --playlist-clips=<how> How the clips of a Blu-ray playlist are muxed. played,
                       the default, takes from each clip only the part its play
                       item plays: from the key picture at or before the point
@@ -7326,7 +7330,8 @@ static int runTsMuxer(int argc, char** argv)
                     THROW(ERR_OUTPUT, "Cannot write playlist demux report " << request.report)
                 keepOld.commit();
                 keepReport.commit();
-                reportJobComplete();
+                if (status == 0)
+                    reportJobComplete();
                 LTRACE(LT_INFO, 2, "Playlist demux " << (status ? "finished with errors." : "complete."));
                 return status;
             }

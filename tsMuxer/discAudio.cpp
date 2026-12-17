@@ -11,6 +11,7 @@
 
 #include "metaDemuxer.h"
 #include "pesPacket.h"
+#include "tsDemuxer.h"
 #include "vod_common.h"
 
 namespace discAudio
@@ -84,9 +85,12 @@ bool readPes(const std::string& name, const int pid, const bool opening, const T
     int id = -1, counter = -1;
     File file;
     int64_t size = 0;
-    if (!file.open(name.c_str(), File::ofRead) || !file.size(&size) || size <= 0 || size % 192)
+    if (!file.open(name.c_str(), File::ofRead) || !file.size(&size) || size <= 0)
         return false;
-    const auto len = static_cast<uint32_t>((std::min<int64_t>)(size, 192 * (opening ? 16384 : 131072)));
+    const int stride = transportPacketSize(file, 192);
+    if (size % stride)
+        return false;
+    const auto len = static_cast<uint32_t>((std::min<int64_t>)(size, stride * (opening ? 16384 : 131072)));
     int64_t start = opening ? 0 : size - len;
     if (nearPts >= 0 && size > len)
     {
@@ -100,7 +104,7 @@ bool readPes(const std::string& name, const int pid, const bool opening, const T
             const auto it = std::lower_bound(keys.begin(), keys.end(), nearPts,
                                              [](const auto& k, int64_t pts) { return k.pts < pts; });
             const auto& key = it == keys.begin() ? keys.front() : *std::prev(it);
-            start = std::clamp<int64_t>(192LL * key.spn - 192 * 32768, 0, size - len);
+            start = std::clamp<int64_t>(stride * (static_cast<int64_t>(key.spn) - 32768), 0, size - len);
         }
     }
     std::vector<uint8_t> data(len);
@@ -109,9 +113,9 @@ bool readPes(const std::string& name, const int pid, const bool opening, const T
     int left = 0;
     int64_t pts = -1;
     std::vector<uint8_t> unit;
-    for (uint32_t i = 0; i < len; i += 192)
+    for (uint32_t i = 0; i < len; i += stride)
     {
-        uint8_t* pkt = data.data() + i + 4;
+        uint8_t* pkt = data.data() + i + stride - 188;
         if (pkt[0] != 0x47)
             return false;
         if (((pkt[1] & 31) << 8 | pkt[2]) != pid || !(pkt[3] & 16))

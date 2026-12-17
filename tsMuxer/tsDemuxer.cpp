@@ -3949,17 +3949,36 @@ int64_t getLastPCR(const File& file, const int bufferSize, const int frameSize, 
     return lastPcrVal;
 }
 
+// Standalone captures may use a .m2ts name without arrival timestamps. Change
+// the grid only when several sync bytes agree. Leave damage to the TS reader.
+int transportPacketSize(File& source, const int expected)
+{
+    uint8_t probe[8 * 192];
+    const int n = source.read(probe, sizeof(probe));
+    if (source.seek(0) < 0)
+        THROW(ERR_SOURCE, "Cannot rewind transport stream")
+    const auto matches = [&](int step)
+    {
+        if (n < 3 * step)
+            return false;
+        for (int i = step - 188; i < n; i += step)
+            if (probe[i] != 0x47)
+                return false;
+        return true;
+    };
+    const int other = expected == 192 ? 188 : 192;
+    return !matches(expected) && matches(other) ? other : expected;
+}
+
 int64_t getTSDuration(const char* fileName)
 {
     try
     {
-        int frameSize = 188;
-        if (isM2TSExt(fileName))
-            frameSize = 192;
         int64_t fileSize;
         File file(fileName, File::ofRead);
         if (!file.size(&fileSize))
             return -1;
+        const int frameSize = transportPacketSize(file, isM2TSExt(fileName) ? 192 : 188);
         int bufferSize = 1024 * 256;
         bufferSize -= bufferSize % frameSize;
         const auto tmpBuffer = new uint8_t[bufferSize];
