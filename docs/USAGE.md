@@ -555,6 +555,16 @@ the precision of the EP map. The profile defaults to the CLPI version
 and recording rate. `--clip-profile=bd`, `uhd` and `uhd-high` select
 the muxer's 48, 109 and 127.9 Mbit/s transport ceilings.
 
+A clip can end before the last repeated PMT is complete. The checker
+accepts this with a warning only when the fixed header is present and
+all available bytes match the start of the earlier CRC-checked PMT.
+The JSON field `incompletePmtRepeat` gives `receivedBytes` and
+`sectionBytes`. Checking continues through the entry points and tracks.
+An incomplete PAT, a different PMT prefix or an interrupted section
+before the end still fails. A clip copy can preserve the partial repeat.
+When the stream map changes, the writer requires enough space to finish
+the replacement PMT and verifies the output before publishing it.
+
 The deep check also reports SHA-256 of elementary data and PES headers,
 checks the TrueHD companion and measures late payload and peak bytes
 waiting for their decoding time. A standalone check computes fingerprints.

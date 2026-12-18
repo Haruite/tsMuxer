@@ -135,7 +135,58 @@ def check(root, exe):
     require(rows[4608]["firstPts"] == source["startPts"] + 90000, "SUP origin")
     require(result["entryPoints"] == source["entryPoints"], "lost EP_map entries")
     job(all_tracks, "\n".join(f"{sub}, output-pid={4608+i}" for i in range(24)), "large-pmt")
-    require(len(inspect(root / "large-pmt/00000.m2ts")["tracks"]) == 27, "multi-packet PMT")
+    large = root / "large-pmt/00000.m2ts"
+    full = inspect(large)
+    require(len(full["tracks"]) == 27, "multi-packet PMT")
+
+    # A clip can end between packets of a repeated map. Retain the source
+    # clock and packet count while replacing the last continuation with null.
+    cut = root / "00041.m2ts"
+    cut.with_suffix(".clpi").write_bytes(large.with_suffix(".clpi").read_bytes())
+    data = bytearray(large.read_bytes())
+    maps = list(packets(data, full["pmtPid"]))
+    start, last = maps[-2:]
+    require(data[start + 5] & 64 and not data[last + 5] & 64, "two-packet map")
+    null = bytes.fromhex("471fff10") + b"\xff" * 184
+    data[last + 4:last + 192] = null
+    cut.write_bytes(data)
+    partial = inspect(cut)
+    require(partial["status"] == "warning" and partial["warnings"] == ["Incomplete final PMT repeat"]
+            and partial["incompletePmtRepeat"]["receivedBytes"] == 183 and partial["tracks"] == full["tracks"],
+            "incomplete PMT repeat must still verify every track")
+    cut_opts = opts + f' --source-clip="{cut}"'
+    job(cut_opts, "", "unchanged")
+    require((root / "unchanged/00041.m2ts").read_bytes() == data, "identity with partial PMT repeat")
+    job(cut_opts, sub, "rewritten")
+    written = root / "rewritten/00041.m2ts"
+    report = json.loads(written.with_suffix(".json").read_text(encoding="utf-8"))
+    require(report["warnings"] == partial["warnings"] and all(t["verified"] for t in report["tracks"]),
+            "preserved source PMT warning")
+    checked = inspect(written)
+    require(checked["status"] == "success" and len(checked["tracks"]) == 28, "complete regenerated PMT")
+
+    changed = bytearray(data)
+    changed[start + 14] ^= 2  # version_number
+    cut.write_bytes(changed)
+    inspect(cut, error="Incomplete or changed PMT")
+    job(cut_opts, sub, "changed", "Incomplete or changed PMT")
+    broken = bytearray(data)
+    broken[maps[1] + 4:maps[1] + 192] = null
+    cut.write_bytes(broken)
+    inspect(cut, error="truncated section")
+    broken = bytearray(data)
+    broken[list(packets(data, 0))[-1] + 11] = 0xe0  # PAT spans the end of the clip
+    cut.write_bytes(broken)
+    inspect(cut, error="Incomplete PAT at end of clip")
+    # Move the final start to the very last slot. The input is still a
+    # matching repeat, but there is no room for a new complete map.
+    require(pid_at(data, len(data) - 192) == 8191, "final padding slot")
+    data[-188:] = data[start + 4:start + 192]
+    data[start + 4:start + 192] = null
+    cut.write_bytes(data)
+    require(inspect(cut)["status"] == "warning", "final PMT start")
+    job(cut_opts, sub, "no-space", "Insufficient capacity for the final output PMT")
+    require(not (root / "no-space/00041.m2ts").exists(), "unverified output was published")
     print("16  Arrival schedule, complete source packets, SUP, AC-3, DTS and SHA-256")
 
     summary = inspect(added, deep=False)

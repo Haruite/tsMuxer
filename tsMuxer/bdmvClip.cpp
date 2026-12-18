@@ -559,8 +559,12 @@ void rewrite(const Job& job, Info& info, const Probe& probe, Plan& plan, const s
     for (auto& [pid, menu] : menus)
         if (!menu->close())
             THROW(ERR_OUTPUT, "Cannot close IG PES output")
-    if (!plan.tables.empty() || original.need)
-        THROW(ERR_SOURCE, "Incomplete PMT at clip boundary")
+    if (!plan.tables.empty())
+        THROW(ERR_SOURCE, "Insufficient capacity for the final output PMT")
+    // A replacement table must be complete. An unchanged PMT is checked
+    // once during read-back, including any partial final repeat.
+    if (!plan.pmt.empty())
+        original.checkPmtEnd(probe.pmt, report);
     for (const auto& a : plan.additions)
     {
         if (!a->empty())

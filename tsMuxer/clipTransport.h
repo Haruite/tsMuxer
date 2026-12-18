@@ -34,6 +34,7 @@ struct Psi
     Bytes data;
     size_t need = 0;
     bool feed(const Header& h);
+    void checkPmtEnd(const Bytes& complete, Value& report) const;
 };
 struct Probe
 {

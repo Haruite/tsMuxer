@@ -125,6 +125,19 @@ bool Psi::feed(const Header& h)
     return true;
 }
 
+void Psi::checkPmtEnd(const Bytes& complete, Value& report) const
+{
+    if (!need)
+        return;
+    // At a clip cut the last repetition can lack its continuation packets.
+    // Require the fixed PMT header and an exact prefix of the CRC-checked map.
+    if (data.size() < 12 || data.size() + need != complete.size() ||
+        !std::equal(data.begin(), data.end(), complete.begin()))
+        THROW(ERR_SOURCE, "Incomplete or changed PMT at end of clip")
+    report.object("incompletePmtRepeat").number("receivedBytes", data.size()).number("sectionBytes", complete.size());
+    report.list("warnings").addText("Incomplete final PMT repeat");
+}
+
 Probe::Probe(const string& path, const Info& info)
 {
     Input source(path, info.count);
@@ -369,8 +382,9 @@ void verify(const string& path, const Info& info, const string& profile, bool de
         if (deep)
             stat.account(h, clock, info.streams.at(h.pid).front());
     }
-    if (pat.need || pmt.need)
-        THROW(ERR_SOURCE, "Incomplete program table at end of clip")
+    if (pat.need)
+        THROW(ERR_SOURCE, "Incomplete PAT at end of clip")
+    pmt.checkPmtEnd(probe.pmt, report);
     for (const auto& [pid, index] : info.indexes)
         if (next[pid] != index.points.size())
             THROW(ERR_SOURCE, "EP_map entry points to the wrong packet on PID " << pid)
