@@ -554,6 +554,10 @@ entry must lead to a PES on the correct PID with the recorded PTS at
 the precision of the EP map. The profile defaults to the CLPI version
 and recording rate. `--clip-profile=bd`, `uhd` and `uhd-high` select
 the muxer's 48, 109 and 127.9 Mbit/s transport ceilings.
+For file playback, `--clip-profile=software` permits up to 256 Mbit/s
+on either disc type. Use the same profile for writing and checking.
+This mode keeps the original stream clocks, packet order, decode
+deadlines and payload checks. The output can exceed player limits.
 
 A clip can end before the last repeated PMT is complete. The checker
 accepts this with a warning only when the fixed header is present and

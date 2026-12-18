@@ -193,6 +193,13 @@ def check(root, exe):
     require("sha256" not in summary["tracks"][0], "basic verification")
     inspect(added, "--clip-buffers=100,100,100", error="buffer limit")
     inspect(added, "--clip-profile=uhd-high", error="profile")
+    job(all_tracks + " --clip-profile=software", sub, "software")
+    soft = root / "software/00000.m2ts"
+    relaxed = inspect(soft, "--clip-profile=software")
+    require(relaxed["rateLimit"] == 256000000 and relaxed["startPts"] == source["startPts"] and
+            relaxed["endPts"] == source["endPts"], "software playback keeps clip clocks")
+    inspect(soft, error="rate")
+    job(all_tracks + " --clip-profile=software", sub + ", timeshift=-2000ms", "late", "Insufficient bandwidth")
     job(all_tracks, sub + ", timeshift=-2000ms", "clone", "Insufficient bandwidth")
     job(all_tracks + " --clip-buffers=100,100,100", sub, "clone", "buffer limit")
     require(clone.read_bytes() == original and clone.with_suffix(".clpi").read_bytes() == info, "output rollback")

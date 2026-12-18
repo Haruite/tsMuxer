@@ -1983,9 +1983,10 @@ All parameters in this group start with two dashes:
                       (pt-BR) is written as its ISO 639-2 code in this form.
                       Unlike the options below it is a command line argument, not
                       a MUXOPT entry, so that it also applies when listing a file.
---check-bdmv-clip[=deep] [--clip-profile=bd|uhd|uhd-high] <clip.m2ts>
+--check-bdmv-clip[=deep] [--clip-profile=bd|uhd|uhd-high|software] <clip.m2ts>
                       Standalone command. Read a clip and CLPI and print JSON.
                       Deep mode adds ES hashes, timing, queues and TrueHD checks.
+                      software permits 256 Mbit/s for file playback only.
 --bdmv-clip           MUXOPT. Write one numbered M2TS, CLPI and JSON report
                       to a folder. Use track=PID lines from a single clip or
                       --source-clip=<file.m2ts> for all source streams.

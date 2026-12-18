@@ -187,6 +187,8 @@ Info::Info(const string& name)
 
 int Info::rateLimit(const string& profile) const
 {
+    // A file player has no optical link. Retain a finite packet spacing for ATS and CLPI.
+    if (profile == "software") return 256000000;
     if (profile.empty())
         return !uhd ? 48000000 : rate > 13625000 ? 127900000 : 109000000;
     if ((uhd && profile == "bd") || (!uhd && (profile == "uhd" || profile == "uhd-high")))
