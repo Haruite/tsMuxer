@@ -295,7 +295,8 @@ bool parseRequest(const string& meta, Request& req)
                 if (key.empty() || key == "MUXOPT")
                     continue;
                 if (key == "--playlist-start" || key == "--playlist-end" || key == "--playlist-range" ||
-                    key == "--playlist-ranges" || key == "--demux-result" || key == "--check-pmt")
+                    key == "--playlist-ranges" || key == "--demux-result" || key == "--check-pmt" ||
+                    key == "--subpath-clock")
                     selected = true;
                 opts.emplace_back(key, value);
             }
@@ -321,6 +322,13 @@ bool parseRequest(const string& meta, Request& req)
         }
         else if (key == "--playlist-range" || key == "--playlist-ranges")
             ranges(value, req);
+        else if (key == "--subpath-clock")
+        {
+            const auto id = integer(value, key);
+            if (req.subPathClock >= 0 || id > 255)
+                THROW(ERR_USAGE, "Specify one --subpath-clock index from 0 to 255.")
+            req.subPathClock = static_cast<int>(id);
+        }
         else if (key == "--demux-result")
             req.report = value;
         else if (key == "--ffmpeg")
@@ -343,6 +351,8 @@ bool parseRequest(const string& meta, Request& req)
     for (const auto& fields : tracks)
     {
         const auto& sel = req.tracks.emplace_back(select(fields, req));
+        if (req.subPathClock >= 0 && (req.standalone || sel.pid))
+            THROW(ERR_USAGE, "--subpath-clock requires an MPLS source and STN selectors.")
         if (!labels.insert(sel.label()).second)
             THROW(ERR_USAGE, "Duplicate selection " << sel.label())
     }
@@ -938,6 +948,9 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
     for (size_t i = 0; i < entries.size(); ++i)
     {
         const auto* stream = selected(parser, entries[i], sel);
+        if (req.subPathClock >= 0 && (!stream || stream->refSubPathId != req.subPathClock ||
+                                     parser.isInMainClip(*stream)))
+            continue;
         if (stream && !parser.isInMainClip(*stream))
         {
             const int ref = stream->refSubPathId;
@@ -947,17 +960,18 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
             for (size_t j = 0; j < sub.items.size(); ++j)
             {
                 const auto& item = sub.items[j];
-                const auto origin = subStart(parser, pos, item);
+                const auto origin = req.subPathClock >= 0 ? pos[j] : subStart(parser, pos, item);
                 const auto a = (std::max)(range.start, origin);
                 const auto b = (std::min<int64_t>)(range.end, origin + 2LL * (item.OUT_time - item.IN_time));
                 if (a >= b || !subItems.emplace(ref, j).second)
                     continue;
-                const auto* atSync = selected(parser, entries.at(item.syncPlayItem), sel);
+                const size_t owner = static_cast<size_t>(item.syncPlayItem) < entries.size() ? item.syncPlayItem : i;
+                const auto* atSync = selected(parser, entries[owner], sel);
                 const auto* mapped = atSync && atSync->refSubPathId == ref ? atSync : stream;
                 if (static_cast<size_t>(mapped->refSubClipId) >= sub.subClips.at(j).size())
                     THROW(ERR_SOURCE, "Missing clip entry in SubPath " << ref << ", SubPlayItem " << j)
                 Span& span = spans.emplace_back();
-                span.item = item.syncPlayItem;
+                span.item = owner;
                 span.subPath = ref;
                 span.subItem = static_cast<int>(j);
                 span.file = pathOf(req.source, sub.subClips[j][mapped->refSubClipId]);
@@ -993,6 +1007,8 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
         span.in = 2LL * item.IN_time + a - pos[i];
         span.out = span.in + b - a;
     }
+    if (req.subPathClock >= 0 && subItems.empty())
+        THROW(ERR_USAGE, sel.label() << " does not reference SubPath " << req.subPathClock)
     std::stable_sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.start < b.start; });
     // Two adjacent PlayItems can divide one GOP of the same clip. Only
     // widen the outer edges. A deliberate replay keeps a separate visit.
@@ -1012,8 +1028,9 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
         if (span.start > last)
             track.gaps.push_back({last, span.start});
         auto& index = indexes.try_emplace(span.file, span.file).first->second;
-        const bool split = track.parts.empty() || span.start > last || span.subPath >= 0 || !index.exists ||
-                           track.parts.back().spans.back().subPath >= 0 ||
+        const bool split = track.parts.empty() || span.start > last || !index.exists ||
+                           (!isVideoStreamType(span.type) &&
+                            (span.subPath >= 0 || track.parts.back().spans.back().subPath >= 0)) ||
                            !indexes.at(track.parts.back().spans.back().file).exists;
         if (split)
             track.parts.emplace_back();
@@ -1580,7 +1597,22 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
             THROW(ERR_SOURCE, "Cannot read playlist " << req.source)
         parser.selectAngle(req.angle);
         entries = tables(parser);
-        pos = positions(parser);
+        if (req.subPathClock < 0)
+            pos = positions(parser);
+        else
+        {
+            // Browsable slideshow audio and asynchronous PiP can outlast a one-frame main clip.
+            // On their own clock the SubPlayItems are consecutive and have no main chapter marks.
+            if (static_cast<size_t>(req.subPathClock) >= parser.m_subPaths.size())
+                THROW(ERR_USAGE, "Missing SubPath " << req.subPathClock)
+            pos.push_back(0);
+            for (const auto& item : parser.m_subPaths[req.subPathClock].items)
+            {
+                if (item.OUT_time <= item.IN_time)
+                    THROW(ERR_SOURCE, "Invalid SubPlayItem duration")
+                pos.push_back(pos.back() + 2LL * (item.OUT_time - item.IN_time));
+            }
+        }
     }
     const auto duration = pos.back();
     std::map<std::pair<size_t, string>, Input> inputs;
@@ -1666,7 +1698,10 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
         }
     }
     doc.number("readWindows", windows);
-    describeIssues(doc, req, parser, entries, pos, indexes);
+    if (req.subPathClock >= 0)
+        doc.number("subPathClock", req.subPathClock);
+    else
+        describeIssues(doc, req, parser, entries, pos, indexes);
     for (size_t i = 0; i < results.size(); ++i)
     {
         const auto& range = req.ranges[i];
@@ -1680,7 +1715,7 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
                 break;
             }
         r.number("number", i + 1).number("start", range.start).number("end", range.end).number("outputStart", origin);
-        if (req.chapters)
+        if (req.chapters && req.subPathClock < 0)
             for (const auto& mark : parser.m_marks)
             {
                 if (static_cast<size_t>(mark.m_playItemID) >= entries.size())

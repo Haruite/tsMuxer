@@ -2000,6 +2000,8 @@ All parameters in this group start with two dashes:
                       Per-stream queue limits in bytes. Zero is unlimited.
 --playlist-start=<ticks> / --playlist-end=<ticks>
                       Demux an interval of one MPLS in 90 kHz ticks, end excluded.
+--subpath-clock=<N>
+                      Demux STN streams of external SubPath N (zero-based) on its own timeline.
 --playlist-ranges=<start:end,...>
                       Demux several intervals in one pass. Each has its own files.
                       Structured demux defaults to --cut-pictures=trim. It keeps

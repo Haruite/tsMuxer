@@ -671,6 +671,13 @@ start a new file. Audio repair applies independently within each continuous
 part and range. Add `no-audio-repair` to a track line to disable it.
 For LPCM, `w64` selects Wave64.
 
+Use `--subpath-clock=N` with STN selectors for an external SubPath, such as
+browsable slideshow audio or asynchronous PiP. The zero-based index matches
+`subPaths` in the playlist listing. Ranges use the consecutive SubPlayItem
+durations from tick zero, independent of the main presentation. The report
+includes `subPathClock` and omits main chapter marks. Leave this option out
+when preserving synchronization with the main presentation.
+
 Use `S_HDMV/TEXTST` with the corresponding `stn=pg:N` or the TextST-only
 number `stn=textst:N`. The demuxer follows the referenced SubPath, maps
 each SubPlayItem's IN/OUT through its sync PlayItem and sync start, and

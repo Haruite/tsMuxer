@@ -284,6 +284,11 @@ def check(root, exe):
     text = demux("text", sub, [VIDEO, FIRST, TEXT])
     require(payload(text) == source[0], "TextST changed video")
     require(json.loads(invoke("--json", sub))["subPaths"][0]["items"][1]["start"] == 810000, "SubPath times")
+    independent = demux("sub-clock", sub, [TEXT], "--subpath-clock=0")
+    require(independent["subPathClock"] == 0 and independent["duration"] == 1080000, "SubPath clock duration")
+    sub_range = independent["ranges"][0]
+    require(not sub_range.get("chapters") and
+            [p["start"] for p in sub_range["tracks"][0]["parts"]] == [0, 540000], "independent SubPlayItems")
     tracks = text["ranges"][0]["tracks"][2]["parts"]
     require([p["start"] for p in tracks] == [90000, 810000], "SubPlayItem clock")
     require(tracks[0]["styleHash"] != tracks[1]["styleHash"], "distinct TextST styles")

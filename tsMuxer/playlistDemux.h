@@ -44,6 +44,7 @@ struct Request
     enum class Cut { TRIM, COVER, INSIDE } cut = Cut::TRIM;
     bool chapters = true;
     int angle = 1;
+    int subPathClock = -1;
 };
 
 struct Span
