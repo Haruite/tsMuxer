@@ -485,56 +485,14 @@ namespace
 struct KeyTime
 {
     int64_t key = -1, shown = -1, before = -1;
-};
-
-// Look through AUD, parameter sets and SEI up to the first coded picture.
-// The prefix and the picture header can straddle transport packets.
-struct AccessPoint
-{
-    uint32_t prefix = ~0u;
-    int mpegHeader = 0;
-    bool done = false;
-
-    bool feed(Type type, const uint8_t* data, size_t size)
-    {
-        for (size_t i = 0; i < size; ++i)
-        {
-            prefix = (prefix << 8) | data[i];
-            if (mpegHeader && --mpegHeader == 0)
-            {
-                done = true;
-                return (data[i] & 0x38) == 8;  // I picture
-            }
-            if (prefix >> 8 != 1)
-                continue;
-            const int code = data[i];
-            if (type == Type::VIDEO_H264 && (code & 31) >= 1 && (code & 31) <= 5)
-            {
-                done = true;
-                return (code & 31) == 5;
-            }
-            if (type == Type::VIDEO_H265 && ((code >> 1) & 63) < 32)
-            {
-                done = true;
-                const int nal = (code >> 1) & 63;
-                return nal >= 16 && nal <= 21;  // BLA, IDR or CRA
-            }
-            if ((type == Type::VIDEO_MPEG2 || type == Type::VIDEO_MPEG1) && !code)
-                mpegHeader = 2;
-            if (type == Type::VIDEO_VC1 && (code == 0x0d || code == 0x0e || code == 0x0f))
-            {
-                done = true;
-                return code != 0x0d;
-            }
-        }
-        return false;
-    }
+    bool idr = false;
 };
 
 struct Index
 {
     int stride = 192;
     int videoPid = -1;
+    Type videoType = Type::RESERVED;
     int64_t first = -1, last = -1;
     vector<ClipEntryPoint> keys;
     std::map<size_t, KeyTime> times;
@@ -630,6 +588,8 @@ struct Index
         }
         if (!readClipEntryPoints(name, videoPid, keys))
             keys.clear();
+        else if (const auto video = info.m_streamInfo.find(videoPid); video != info.m_streamInfo.end())
+            videoType = video->second.stream_coding_type;
     }
 
     // A damaged or missing CPI must not turn a short selection into a whole-file copy.
@@ -637,12 +597,13 @@ struct Index
     void rebuild(const MPLSStreamInfo& video)
     {
         videoPid = video.streamPID;
+        videoType = video.stream_coding_type;
         File source;
         if (!source.open(file.c_str(), File::ofRead))
             THROW(ERR_SOURCE, "Cannot index " << file)
         vector<bdmv::Packet> block(4096);
         vector<ClipEntryPoint> points;
-        AccessPoint picture;
+        ClipAccessPoint picture{videoType};
         uint32_t spn = 0, start = 0;
         int64_t pts = -1, earliest = INT64_MAX, latest = -1, penultimate = -1, lastKey = -1;
         for (;;)
@@ -667,7 +628,7 @@ struct Index
                     skip = pes.header;
                     pts = pes.pts;
                     start = spn;
-                    picture = {};
+                    picture = {videoType};
                     if (pts < 0)
                         continue;
                     earliest = (std::min)(earliest, pts);
@@ -679,7 +640,7 @@ struct Index
                     else if (pts < latest && pts > penultimate)
                         penultimate = pts;
                 }
-                if (pts < 0 || picture.done || !picture.feed(video.stream_coding_type, h.payload + skip, h.length - skip))
+                if (pts < 0 || picture.done || !picture.feed(h.payload + skip, h.length - skip))
                     continue;
                 if (pts <= lastKey)
                     THROW(ERR_SOURCE, "Ambiguous video clock while rebuilding the entry points of " << file)
@@ -726,8 +687,10 @@ struct Index
         if (auto it = times.find(i); it != times.end())
             return it->second;
         KeyTime t;
-        if (!METADemuxer::keyPictureTimes(file, videoPid, keys[i], t.key, t.shown, t.before))
+        ClipAccessPoint picture{videoType};
+        if (!METADemuxer::keyPictureTimes(file, videoPid, keys[i], t.key, t.shown, t.before, &picture))
             THROW(ERR_SOURCE, "Cannot verify CLPI entry at SPN " << keys[i].spn << " of " << file)
+        t.idr = picture.idr;
         return times.emplace(i, t).first->second;
     }
 
@@ -764,7 +727,21 @@ struct Index
         return i;
     }
 
-    void bounds(Span& span, const bool inside)
+    // A chapter has a 45 kHz clock. Only a verified IDR can resolve the missing
+    // low bit of its 90 kHz PTS. Keep arbitrary cuts and open GOPs exact.
+    int64_t chapterPts(int64_t pts)
+    {
+        const size_t i = boundary(pts - 1, true);
+        if (i < keys.size() && keys[i].pts <= pts + 1)
+        {
+            const auto& t = at(i);
+            if (t.idr && std::abs(t.key - pts) == 1)
+                return t.key;
+        }
+        return pts;
+    }
+
+    void bounds(Span& span, const bool inside, const Interval& chapterCuts)
     {
         span.firstInClip = first >= 0 && span.in <= first + 2;
         span.lastInClip = last > 0 && span.out >= last - 2;
@@ -782,17 +759,23 @@ struct Index
                 THROW(ERR_SOURCE, "No CLPI video entry points for a safe cut of " << file)
             return;
         }
-        const size_t a = span.firstInClip ? 0 : boundary(span.in, inside && video && !span.continuesPrevious);
-        size_t b = span.lastInClip ? keys.size() : boundary(span.out, !inside || !video || span.continuedByNext);
+        const bool mainVideo = video && span.subPath < 0;
+        const bool cutIn = !span.firstInClip && !span.continuesPrevious;
+        const bool cutOut = !span.lastInClip && !span.continuedByNext;
+        const int64_t in = mainVideo && cutIn && span.start == chapterCuts.start ? chapterPts(span.in) : span.in;
+        const int64_t out = mainVideo && cutOut && span.end == chapterCuts.end ? chapterPts(span.out) : span.out;
+        span.alignedChapterStart = in != span.in;
+        const size_t a = span.firstInClip ? 0 : boundary(in, inside && video && !span.continuesPrevious);
+        size_t b = span.lastInClip ? keys.size() : boundary(out, !inside || !video || span.continuedByNext);
         if (video)
         {
             // A CRA may be decoded before leading pictures presented before the requested end.
             // Include their reference in the scan and let the writer retain only the needed prefix.
-            if (span.trimEnd && b < keys.size() && at(b).shown < span.out)
+            if (span.trimEnd && b < keys.size() && at(b).shown < out)
                 ++b;
             if (a >= b || a >= keys.size())
                 THROW(ERR_SOURCE, "No complete video access interval in this range of " << file)
-            if (!span.firstInClip && !span.continuesPrevious)
+            if (cutIn)
                 span.videoStart = at(a).key;
             if (!span.continuedByNext)
             {
@@ -921,7 +904,7 @@ void attributes(Span& span, const M2TSStreamInfo& entry)
 }
 
 void plan(Track& track, const Selection& sel, const Request& req, const Interval& range, const MPLSParser& parser,
-          const Tables& entries, const vector<int64_t>& pos, Indexes& indexes)
+          const Tables& entries, const vector<int64_t>& pos, const Interval& chapterCuts, Indexes& indexes)
 {
     vector<Span> spans;
     std::set<std::pair<int, size_t>> subItems;
@@ -1083,7 +1066,7 @@ void plan(Track& track, const Selection& sel, const Request& req, const Interval
                         index.alignClock(span, parser.m_playItems[span.item]);
                     }
                     span.trimEnd = req.cut == Request::Cut::TRIM && span.end == range.end;
-                    index.bounds(span, req.cut == Request::Cut::INSIDE);
+                    index.bounds(span, req.cut == Request::Cut::INSIDE, chapterCuts);
                 }
                 span.clipStart = req.standalone ? span.in : index.first;
             }
@@ -1614,6 +1597,23 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
             }
         }
     }
+    // --no-chapters suppresses reporting, not identification of chapter cuts.
+    vector<int64_t> chapters;
+    if (req.subPathClock < 0)
+        for (const auto& mark : parser.m_marks)
+        {
+            const size_t item = static_cast<size_t>(mark.m_playItemID);
+            if (item < entries.size())
+                chapters.push_back(pos[item] + 2LL * (static_cast<int64_t>(mark.m_markTime) -
+                                                      parser.m_playItems[item].IN_time));
+        }
+    const auto chapterCut = [&](int64_t tick)
+    {
+        // A PlayItem boundary already specifies which physical clip supplies the next picture.
+        if (std::binary_search(pos.begin(), pos.end(), tick))
+            return UNSET;
+        return std::find(chapters.begin(), chapters.end(), tick) == chapters.end() ? UNSET : tick;
+    };
     const auto duration = pos.back();
     std::map<std::pair<size_t, string>, Input> inputs;
     vector<vector<Track>> results(req.ranges.size());
@@ -1625,6 +1625,7 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
         if (range.end <= range.start || range.end > duration)
             THROW(ERR_USAGE, "Invalid playlist interval " << range.start << ".." << range.end
                             << " for duration " << duration << " ticks")
+        const Interval chapterCuts{chapterCut(range.start), chapterCut(range.end)};
         results[i].resize(req.tracks.size());
         for (size_t t = 0; t < req.tracks.size(); ++t)
         {
@@ -1632,7 +1633,7 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
             const auto& choice = req.tracks[t];
             try
             {
-                plan(result, choice, req, range, parser, entries, pos, indexes);
+                plan(result, choice, req, range, parser, entries, pos, chapterCuts, indexes);
             }
             catch (const VodCoreException& e)
             {
@@ -1707,24 +1708,20 @@ int run(Request& req, MuxerManager& owner, const string& work, const string& des
         const auto& range = req.ranges[i];
         auto& r = doc.list("ranges").addObject();
         int64_t origin = range.start;
+        bool alignedChapterStart = false;
         for (const auto& track : results[i])
             if (!track.parts.empty() && track.parts.front().success &&
                 isVideoStreamType(track.parts.front().spans.front().type))
             {
                 origin = track.parts.front().first;
+                alignedChapterStart = track.parts.front().spans.front().alignedChapterStart;
                 break;
             }
         r.number("number", i + 1).number("start", range.start).number("end", range.end).number("outputStart", origin);
-        if (req.chapters && req.subPathClock < 0)
-            for (const auto& mark : parser.m_marks)
-            {
-                if (static_cast<size_t>(mark.m_playItemID) >= entries.size())
-                    continue;
-                const auto at = pos[mark.m_playItemID] + 2LL * (static_cast<int64_t>(mark.m_markTime) -
-                                                               parser.m_playItems[mark.m_playItemID].IN_time);
+        if (req.chapters)
+            for (const auto at : chapters)
                 if (at >= range.start && at < range.end)
-                    r.list("chapters").addNumber(at - origin);
-            }
+                    r.list("chapters").addNumber(alignedChapterStart && at == range.start ? 0 : at - origin);
         bool rangeSuccess = false, rangeErrors = false, rangeFailed = false;
         for (size_t t = 0; t < req.tracks.size(); ++t)
         {

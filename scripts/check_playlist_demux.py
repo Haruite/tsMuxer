@@ -93,10 +93,10 @@ def check(root, exe):
         require(p.returncode == code, (p.returncode, p.stdout[-400:], p.stderr[-250:]))
         return p.stdout
 
-    def author(name, tracks, options=""):
+    def author(name, tracks, options="", fps="24"):
         meta = root / "author.meta"
         meta.write_text(f'MUXOPT --blu-ray --start-time=00:00:30.000 {options}\n'
-                        f'V_MPEG4/ISO/AVC, "v.264", fps=24\n{tracks}\n', encoding="utf-8")
+                        f'V_MPEG4/ISO/AVC, "v.264", fps={fps}\n{tracks}\n', encoding="utf-8")
         invoke(meta, name)
         return root / name / "BDMV/PLAYLIST/00000.mpls"
 
@@ -441,6 +441,46 @@ def check(root, exe):
         kept = pictures(row["tracks"][0]["parts"][0]["path"])
         require(frame <= len(kept) <= frame + 4 and kept == original[:len(kept)], "open GOP lost or skipped pictures")
     print("    Open GOP presentation order at B-picture cuts")
+
+    def chapter_disc(name, gop):
+        # Frames 12 and 36 have odd 90 kHz timestamps. Store their 45 kHz
+        # chapter marks one tick early and one tick late respectively.
+        subprocess.run(["x264", "--no-progress", "--log-level", "error", "--demuxer", "y4m", "--preset", "veryfast",
+                        "--keyint", "12", "--min-keyint", "12", "--scenecut", "0", "--aud", *gop, "-o", "v.264", "-"],
+                       input=y4m, cwd=root, check=True)
+        playlist = author(name, "", "--custom-chapters=00:00:00.000;00:00:00.500;00:00:01.500", fps="24000/1001")
+        data = bytearray(playlist.read_bytes())
+        origin = struct.unpack_from(">I", data, next(items(data)) + 14)[0]
+        marks = struct.unpack_from(">I", data, 12)[0]
+        require(struct.unpack_from(">H", data, marks + 4)[0] == 3, "chapter clock fixture")
+        for i, tick in enumerate((45044, 135136), 1):
+            struct.pack_into(">I", data, marks + 10 + i * 14, origin + tick // 2)
+        playlist.write_bytes(data)
+        return playlist
+
+    rounded = chapter_disc("chapter clock", ["--bframes", "0"])
+    uncut = payload(demux("chapter uncut", rounded, [VIDEO]))
+    windows = "--playlist-ranges=0:45044,45044:135136,135136:270270"
+    for mode in ("trim", "cover", "inside"):
+        result = demux("chapter " + mode, rounded, [VIDEO], windows + " --cut-pictures=" + mode)
+        ranges = result["ranges"]
+        require([r["outputStart"] for r in ranges] == [0, 45045, 135135] and
+                [r["tracks"][0]["frames"] for r in ranges] == [12, 24, 36] and
+                all(r["chapters"] == [0] for r in ranges), ("chapter rounding", mode, ranges))
+        require(b"".join(payload(result, i) for i in range(3)) == uncut,
+                "chapter cuts must not repeat or lose pictures")
+    manual = demux("manual cut", rounded, [VIDEO], "--playlist-range=225224:270270")
+    require(manual["ranges"][0]["outputStart"] == 180180, "unmarked cut snapped to a later IDR")
+    drop_index(rounded, "00000")
+    rebuilt = demux("rounded without CLPI", rounded, [VIDEO], windows + " --no-chapters")
+    require([r["outputStart"] for r in rebuilt["ranges"]] == [0, 45045, 135135] and
+            all("chapters" not in r for r in rebuilt["ranges"]), "rounding with rebuilt index")
+    open_gop = chapter_disc("open chapters", ["--bframes", "3", "--b-adapt", "0", "--open-gop"])
+    first, last = demux("non-IDR chapters", open_gop, [VIDEO],
+                        "--playlist-ranges=45044:270270,135136:270270")["ranges"]
+    require(first["outputStart"] == 0 and last["outputStart"] == 135135 and last["chapters"] == [1],
+            "a non-IDR picture changed a chapter cut")
+    print("    Chapter rounding at verified IDRs, open GOPs, manual cuts and rebuilt index")
 
 
 if __name__ == "__main__":

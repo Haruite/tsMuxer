@@ -7209,7 +7209,7 @@ std::vector<MPLSParser> METADemuxer::getMplsInfo(const string& mplsFileName, con
 // follow it in the order of decoding, as an open GOP has them (-1: none). False when the clip file does not have the
 // picture where the map says.
 bool METADemuxer::keyPictureTimes(const string& m2tsFileName, const int pid, const ClipEntryPoint& key, int64_t& keyPts,
-                            int64_t& firstShown, int64_t& lastBefore)
+                                  int64_t& firstShown, int64_t& lastBefore, ClipAccessPoint* picture)
 {
     lastBefore = -1;
     File file;
@@ -7225,10 +7225,18 @@ bool METADemuxer::keyPictureTimes(const string& m2tsFileName, const int pid, con
         for (int pos = 0; pos + 192 <= len; pos += 192)
         {
             uint8_t* packet = buffer.data() + pos + 4;  // after the 4 bytes of arrival time
-            if (packet[0] != 0x47 || ((packet[1] & 0x1f) << 8 | packet[2]) != pid || !(packet[1] & 0x40) ||
-                !(packet[3] & 0x10))
+            if (packet[0] != 0x47 || ((packet[1] & 0x1f) << 8 | packet[2]) != pid || !(packet[3] & 0x10))
                 continue;
             const int offset = packet[3] & 0x20 ? 5 + packet[4] : 4;
+            if (!(packet[1] & 0x40))
+            {
+                if (picture && !picture->done && keyPts >= 0 && offset < 188)
+                    picture->feed(packet + offset, 188 - offset);
+                continue;
+            }
+            // Only the indexed PES can identify this entry. Later pictures provide timing only.
+            if (keyPts >= 0)
+                picture = nullptr;
             if (offset + 14 > 188)
                 continue;
             auto* pes = reinterpret_cast<PESPacket*>(packet + offset);
@@ -7240,6 +7248,11 @@ bool METADemuxer::keyPictureTimes(const string& m2tsFileName, const int pid, con
                 if ((pts & ~int64_t{511}) != key.pts)
                     return false;
                 keyPts = firstShown = pts;
+                const int payload = offset + 9 + pes->m_pesHeaderLen;
+                if (pes->m_pesHeaderLen < 5 || payload > 188)
+                    picture = nullptr;
+                if (picture)
+                    picture->feed(packet + payload, 188 - payload);
             }
             else if (pts > keyPts)
                 return true;

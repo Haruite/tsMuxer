@@ -378,9 +378,9 @@ class METADemuxer final : public AbstractDemuxer
     // The size of the sources the tracks taken are read from, less what the tracks left out take of a transport
     // stream file of its own (measured on a sample of the file): the size the image is estimated from
     [[nodiscard]] int64_t selectedSourceSize();
-    // The STREAM folder of the disc a playlist belongs to, with a separator at its end; empty when there is none.
     static bool keyPictureTimes(const std::string& file, int pid, const ClipEntryPoint& key, int64_t& keyPts,
-                                int64_t& firstShown, int64_t& lastBefore);
+                                int64_t& firstShown, int64_t& lastBefore, ClipAccessPoint* picture = nullptr);
+    // The STREAM folder of the disc a playlist belongs to, with a separator at its end; empty when there is none.
     static std::string playlistStreamDir(const std::string& mplsFileName);
     static std::string mplsTrackToFullName(const std::string& mplsFileName, const std::string& mplsNum);
     static std::string mplsTrackToSSIFName(const std::string& mplsFileName, const std::string& mplsNum);

@@ -900,6 +900,43 @@ void CLPIParser::parseCPI(uint8_t* buffer, const uint8_t* end)
 
 void CLPIParser::EP_map(BitStreamReader& reader) {}
 
+bool ClipAccessPoint::feed(const uint8_t* data, size_t size)
+{
+    for (size_t i = 0; i < size; ++i)
+    {
+        prefix = (prefix << 8) | data[i];
+        if (mpegHeader && --mpegHeader == 0)
+        {
+            done = true;
+            return (data[i] & 0x38) == 8;  // I picture
+        }
+        if (prefix >> 8 != 1)
+            continue;
+        const int code = data[i];
+        if (type == StreamType::VIDEO_H264 && (code & 31) >= 1 && (code & 31) <= 5)
+        {
+            done = true;
+            idr = (code & 31) == 5;
+            return idr;
+        }
+        if (type == StreamType::VIDEO_H265 && ((code >> 1) & 63) < 32)
+        {
+            done = true;
+            const int nal = (code >> 1) & 63;
+            idr = nal == 19 || nal == 20;
+            return nal >= 16 && nal <= 21;  // BLA, IDR or CRA
+        }
+        if ((type == StreamType::VIDEO_MPEG2 || type == StreamType::VIDEO_MPEG1) && !code)
+            mpegHeader = 2;
+        if (type == StreamType::VIDEO_VC1 && (code == 0x0d || code == 0x0e || code == 0x0f))
+        {
+            done = true;
+            return code != 0x0d;
+        }
+    }
+    return false;
+}
+
 bool readClipEntryPoints(const std::string& clpiFileName, int& videoPid, std::vector<ClipEntryPoint>& points)
 {
     points.clear();

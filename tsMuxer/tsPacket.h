@@ -711,6 +711,19 @@ struct ClipEntryPoint
 };
 bool readClipEntryPoints(const std::string& clpiFileName, int& videoPid, std::vector<ClipEntryPoint>& points);
 
+// Inspect the first coded picture across transport packet boundaries. A random
+// access point (e.g. a CRA) is not necessarily an IDR.
+struct ClipAccessPoint
+{
+    StreamType type;
+    uint32_t prefix = ~0u;
+    int mpegHeader = 0;
+    bool done = false;
+    bool idr = false;
+
+    bool feed(const uint8_t* data, size_t size);
+};
+
 struct PlayListMark
 {
     int m_playItemID;

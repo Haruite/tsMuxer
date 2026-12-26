@@ -65,6 +65,7 @@ struct Span
     bool firstInClip = false, lastInClip = false, estimatedEnd = false;
     bool pmtMissing = false;
     bool trimEnd = false;
+    bool alignedChapterStart = false;
     int64_t clipStart = -1;
     bool continuesPrevious = false, continuedByNext = false;
     int64_t offset() const { return start - in; }

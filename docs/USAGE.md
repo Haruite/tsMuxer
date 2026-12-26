@@ -650,6 +650,10 @@ the previous output file first.
   to decode the selection and completes their presentation sequence.
   `--cut-pictures=cover` extends to the next random access point and
   `--cut-pictures=inside` selects complete GOPs inside the interval.
+  At an MPLS chapter inside a PlayItem, a verified AVC or HEVC IDR can differ
+  from the chapter by one 90 kHz tick because the chapter clock runs at 45 kHz.
+  Both sides of the cut use that IDR even with `--no-chapters`. The report
+  keeps the requested interval and gives the actual video origin in `outputStart`.
   Audio uses its own frame timestamps. Adjacent outputs can share pictures at
   a cut inside a GOP. Check the actual times in the report.
 - For PGS, the reader looks back for the display state at the cut. An active
