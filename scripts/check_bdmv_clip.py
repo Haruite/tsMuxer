@@ -134,6 +134,22 @@ def check(root, exe):
         require(rows[pid]["sha256"] == hashlib.sha256((root / file).read_bytes()).hexdigest(), "added ES")
     require(rows[4608]["firstPts"] == source["startPts"] + 90000, "SUP origin")
     require(result["entryPoints"] == source["entryPoints"], "lost EP_map entries")
+    # The last source ATS can precede the final PES queue window. Exercise
+    # supplemental data and PCR continuation without moving the source clock.
+    extended = bytearray(info)
+    seq = struct.unpack_from(">I", info, 8)[0]
+    end = source["endPts"] + 2 * 90000
+    struct.pack_into(">I", extended, seq + 22, end // 2)
+    (root / "long.clpi").write_bytes(extended)
+    (root / "tail.ac3").write_bytes((root / "core.ac3").read_bytes()[:1536])  # 384 kb/s, 32 ms
+    shift = (end - source["startPts"]) // 90 - 32
+    job(all_tracks + ' --clip-info="long.clpi"', f'A_AC3, "tail.ac3", timeshift={shift}ms', "tail")
+    tail = inspect(root / "tail/00000.m2ts")
+    last = next(t for t in tail["tracks"] if t["pid"] == 4354)
+    require(tail["endPts"] == end and tail["startPts"] == source["startPts"]
+            and last["firstPts"] == source["startPts"] + shift * 90 and not last["latePackets"]
+            and last["sha256"] == hashlib.sha256((root / "tail.ac3").read_bytes()).hexdigest(),
+            "the final audio frame must retain its payload and presentation timestamp")
     job(all_tracks, "\n".join(f"{sub}, output-pid={4608+i}" for i in range(24)), "large-pmt")
     large = root / "large-pmt/00000.m2ts"
     full = inspect(large)

@@ -462,7 +462,8 @@ void rewrite(const Job& job, Info& info, const Probe& probe, Plan& plan, const s
     Psi original;
     uint32_t previous = 0;
     int64_t clock = probe.origin;
-    bool ready = false;
+    int64_t lastPcr = -1, lastPcrClock = 0;
+    int pcrCounter = 0;
     int64_t reused = 0, inserted = 0;
     for (uint32_t i = 0; i < info.count; ++i)
     {
@@ -477,7 +478,7 @@ void rewrite(const Job& job, Info& info, const Probe& probe, Plan& plan, const s
         for (int64_t at = clock + output.minGap; at + output.minGap <= next; at += output.minGap)
         {
             Packet added;
-            if (!plan.take(at, added, ready))
+            if (!plan.take(at, added, lastPcr >= 0))
                 break;
             put(added.data(), prefix | ((previous + static_cast<uint32_t>(at - clock)) & ATS_MASK));
             output.add(added);
@@ -492,8 +493,15 @@ void rewrite(const Job& job, Info& info, const Probe& probe, Plan& plan, const s
             ++key;
         }
         Header h(packet);
-        if (h.pcr >= 0)
-            ready = true;
+        if (h.pid == info.pcr)
+        {
+            pcrCounter = h.cc;
+            if (h.pcr >= 0)
+            {
+                lastPcr = h.pcr;
+                lastPcrClock = clock;
+            }
+        }
         if (h.pid == info.pmt)
         {
             if (original.feed(h) && original.data != probe.pmt)
@@ -536,7 +544,7 @@ void rewrite(const Job& job, Info& info, const Probe& probe, Plan& plan, const s
         else if (h.pid == NUL_PID || info.streams.count(h.pid) || (h.pid == info.pmt && !plan.pmt.empty()))
         {
             Packet out;
-            if (!plan.take(clock, out, ready))
+            if (!plan.take(clock, out, lastPcr >= 0))
             {
                 if (h.pid == NUL_PID)
                 {
@@ -565,12 +573,47 @@ void rewrite(const Job& job, Info& info, const Probe& probe, Plan& plan, const s
     // once during read-back, including any partial final repeat.
     if (!plan.pmt.empty())
         original.checkPmtEnd(probe.pmt, report);
-    for (const auto& a : plan.additions)
+    // The last source packet can arrive more than one second before OUT.
+    // Continue the arrival clock for pending PES, keeping the one-second
+    // queue window and the same decode deadlines as in the source loop.
+    const int pcrPid = plan.mapping.count(info.pcr) ? plan.mapping.at(info.pcr) : info.pcr;
+    for (;;)
     {
-        if (!a->empty())
-            THROW(ERR_SOURCE, "Not enough room for all data of " << a->track.file)
-        plan.reference[a->track.pid] = a->expected;
+        int64_t earliest = INT64_MAX;
+        for (const auto& a : plan.additions)
+            if (!a->empty())
+                earliest = (std::min)(earliest, a->earliest());
+        if (earliest == INT64_MAX)
+            break;
+        if (lastPcr < 0)
+            THROW(ERR_SOURCE, "Missing PCR for supplemental data")
+        auto at = (std::max)(clock + output.minGap, earliest);
+        Packet packet;
+        if (at - lastPcrClock >= CLOCK / 20)
+        {
+            // Adaptation-only packets retain the last continuity counter.
+            at = (std::max)(clock + output.minGap, lastPcrClock + CLOCK / 20);
+            lastPcr += at - lastPcrClock;
+            lastPcrClock = at;
+            packet.fill(255);
+            packet[4] = 0x47;
+            put(packet.data() + 5, pcrPid, 2);
+            packet[7] = static_cast<uint8_t>(0x20 | pcrCounter);
+            packet[8] = 183;
+            packet[9] = 0x10;
+            put(packet.data() + 10, static_cast<uint32_t>(lastPcr / 600));
+            put(packet.data() + 14, static_cast<uint32_t>(((lastPcr / 300 & 1) << 15) | 0x7e00 | (lastPcr % 300)), 2);
+        }
+        else if (!plan.take(at, packet, true))
+            THROW(ERR_SOURCE, "Cannot schedule supplemental data")
+        previous = (previous & ~ATS_MASK) | ((previous + static_cast<uint32_t>(at - clock)) & ATS_MASK);
+        put(packet.data(), previous);
+        output.add(packet);
+        ++inserted;
+        clock = at;
     }
+    for (const auto& a : plan.additions)
+        plan.reference[a->track.pid] = a->expected;
     output.finish(previous);
     auto data = info.encode(plan.mapping, plan.streams, output.count, rate);
     save(base + ".clpi", data.data(), data.size());
