@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
 #include <sstream>
@@ -262,49 +263,49 @@ std::string MatroskaMuxer::codecNameToMatroskaID(const std::string& codecName, i
 {
     // Video
     if (codecName == "V_MPEG4/ISO/AVC")
-        return MATROSKA_CODEC_ID_AVC_FOURCC;
+        return kCodecV_MPEG4_ISO_AVC;
     if (codecName == "V_MPEGH/ISO/HEVC")
-        return MATROSKA_CODEC_ID_HEVC_FOURCC;
+        return kCodecV_MPEGH_ISO_HEVC;
     if (codecName == "V_MPEGI/ISO/VVC")
-        return MATROSKA_CODEC_ID_VVC_FOURCC;
+        return kCodecV_MPEGI_ISO_VVC;
     if (codecName == "V_AV1")
-        return MATROSKA_CODEC_ID_AV1;
+        return kCodecV_AV1;
     if (codecName == "V_MS/VFW/WVC1")
-        return MATROSKA_CODEC_ID_VIDEO_VFW_FOURCC;
+        return kCodecV_MS_VFW_FOURCC;
     if (codecName == "V_MPEG-2")
-        return MATROSKA_CODEC_ID_VIDEO_MPEG2;
+        return kCodecV_MPEG2;
 
     // Audio
     if (codecName == "A_AC3")
     {
         if (codecID == CODEC_A_EAC3)
-            return MATROSKA_CODEC_ID_AUDIO_EAC3;
+            return kCodecA_EAC3;
         if (codecID == CODEC_A_HDAC3)
-            return MATROSKA_CODEC_ID_AUDIO_TRUEHD;
-        return MATROSKA_CODEC_ID_AUDIO_AC3;
+            return kCodecA_TRUEHD;
+        return kCodecA_AC3;
     }
     if (codecName == "A_AAC")
-        return MATROSKA_CODEC_ID_AUDIO_AAC;
+        return kCodecA_AAC;
     if (codecName == "A_DTS")
-        return MATROSKA_CODEC_ID_AUDIO_DTS;
+        return kCodecA_DTS;
     if (codecName == "A_LPCM")
-        return MATROSKA_CODEC_ID_AUDIO_PCM_LIT;
+        return kCodecA_PCM_INT_LIT;
     if (codecName == "A_MLP")
-        return MATROSKA_CODEC_ID_AUDIO_TRUEHD;
+        return kCodecA_TRUEHD;
     if (codecName == "A_MP3")
-        return MATROSKA_CODEC_ID_AUDIO_MPEG_L3;
+        return kCodecA_MPEG_L3;
     if (codecName == "A_FLAC")
-        return MATROSKA_CODEC_ID_AUDIO_FLAC;
+        return kCodecA_FLAC;
     if (codecName == "A_OPUS")
-        return MATROSKA_CODEC_ID_AUDIO_OPUS;
+        return kCodecA_OPUS;
 
     // Subtitles
     if (codecName == "S_TEXT/UTF8")
-        return MATROSKA_CODEC_ID_SRT;
+        return kCodecS_TEXT_UTF8;
     if (codecName == "S_HDMV/PGS")
-        return MATROSKA_CODEC_ID_SUBTITLE_PGS;
+        return kCodecS_HDMV_PGS;
     if (codecName == "S_SUP")
-        return MATROSKA_CODEC_ID_SUBTITLE_PGS;
+        return kCodecS_HDMV_PGS;
 
     return codecName;
 }
@@ -324,6 +325,12 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
     // which a transport stream gets from writeAdditionData, come in the packets
     if (auto* h264 = dynamic_cast<H264StreamReader*>(codecReader))
         h264->setAddDataInPackets(true);
+    if (auto* aac = dynamic_cast<AACStreamReader*>(codecReader))
+        aac->setMatroskaOut();
+    // a block of Matroska has a time of its own: a hole of the source's picture times is kept up to the bound it is
+    // looked for to (PictureHoles), not only to the 0.7 s a transport stream allows
+    if (auto* video = dynamic_cast<MPEGStreamReader*>(codecReader))
+        video->setHoleBound(INTERNAL_PTS_FREQ * 10);
 
     // The CodecID must describe what is IN the track, not what the meta line asked for. This used the
     // META's name, and a text subtitle is drawn into PGS pictures before it is written, so a track
@@ -384,10 +391,10 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
     if (const auto src = params.find("srcflags"); src != params.end())
     {
         static const std::pair<const char*, uint32_t> NAMES[] = {
-            {"forced", MATROSKA_ID_TRACKFLAGFORCED},         {"hearing", MATROSKA_ID_TRACKFLAGHEARINGIMPAIRED},
-            {"visual", MATROSKA_ID_TRACKFLAGVISUALIMPAIRED}, {"descriptions", MATROSKA_ID_TRACKFLAGTEXTDESCRIPTIONS},
-            {"original", MATROSKA_ID_TRACKFLAGORIGINAL},     {"commentary", MATROSKA_ID_TRACKFLAGCOMMENTARY},
-            {"enabled", MATROSKA_ID_TRACKFLAGENABLED}};
+            {"forced", kIdFlagForced},         {"hearing", kIdFlagHearingImpaired},
+            {"visual", kIdFlagVisualImpaired}, {"descriptions", kIdFlagTextDescriptions},
+            {"original", kIdFlagOriginal},     {"commentary", kIdFlagCommentary},
+            {"enabled", kIdFlagEnabled}};
         for (const std::string& item : splitStr(src->second.c_str(), ','))
         {
             const size_t eq = item.find('=');
@@ -398,14 +405,13 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
     }
     // The same flags from the meta, which win over the source's: the name alone or =1 sets one, =0 clears it.
     {
-        static const std::pair<const char*, uint32_t> OPTIONS[] = {
-            {"forced", MATROSKA_ID_TRACKFLAGFORCED},
-            {"hearing-impaired", MATROSKA_ID_TRACKFLAGHEARINGIMPAIRED},
-            {"visual-impaired", MATROSKA_ID_TRACKFLAGVISUALIMPAIRED},
-            {"text-descriptions", MATROSKA_ID_TRACKFLAGTEXTDESCRIPTIONS},
-            {"original", MATROSKA_ID_TRACKFLAGORIGINAL},
-            {"commentary", MATROSKA_ID_TRACKFLAGCOMMENTARY},
-            {"enabled", MATROSKA_ID_TRACKFLAGENABLED}};
+        static const std::pair<const char*, uint32_t> OPTIONS[] = {{"forced", kIdFlagForced},
+                                                                   {"hearing-impaired", kIdFlagHearingImpaired},
+                                                                   {"visual-impaired", kIdFlagVisualImpaired},
+                                                                   {"text-descriptions", kIdFlagTextDescriptions},
+                                                                   {"original", kIdFlagOriginal},
+                                                                   {"commentary", kIdFlagCommentary},
+                                                                   {"enabled", kIdFlagEnabled}};
         for (const auto& [option, flagId] : OPTIONS)
             if (const auto it = params.find(option); it != params.end())
                 track.flags[flagId] = it->second.empty() || !defaultParamMeansNo(it->second) ? 1 : 0;
@@ -482,7 +488,7 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
     // default=forced, also set from a subtitle file named "forced", is the forced track. Matroska has a flag for that,
     // FlagForced, and it was not written: the track came out as the default one and nothing more.
     if (track.defaultExplicit && defaultParamKind(defaultParam->second) == 2)
-        track.flags[MATROSKA_ID_TRACKFLAGFORCED] = 1;
+        track.flags[kIdFlagForced] = 1;
     if (!track.defaultExplicit)
     {
         // Nothing said in the meta, so the source container's own flag stands in. METADemuxer puts
@@ -536,7 +542,7 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
             // point has a codec ID of its own
             track.bitDepth = lpcmReader->keptBits();
             if (lpcmReader->keptFloat())
-                track.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_PCM_FLOAT;
+                track.matroskaCodecID = kCodecA_PCM_FLOAT_IEEE;
             // A_PCM/INT/LIT is plain little endian PCM in WAV channel order. Left to itself the
             // reader produces Blu-ray LPCM: a 4 byte header on every 5 ms frame, big endian samples,
             // Blu-ray channel order and a silent extra channel when the count is odd. Every other
@@ -1214,7 +1220,7 @@ void MatroskaMuxer::writeVoid(const int totalBytes)
     if (totalBytes < VOID_MIN_BYTES)
         return;
     uint8_t buf[8];
-    int len = ebml_write_id(buf, EBML_ID_VOID);
+    int len = ebml_write_id(buf, kIdVoid);
     len += ebml_write_size_fixed(buf + len, static_cast<uint64_t>(totalBytes) - VOID_MIN_BYTES, 2);
     writeToFile(buf, len);
     const std::vector<uint8_t> filler(static_cast<size_t>(totalBytes) - VOID_MIN_BYTES, VOID_FILLER_BYTE);
@@ -1228,17 +1234,17 @@ void MatroskaMuxer::writeEBMLHeader()
     // Build the EBML header content
     uint8_t buf[256];
     int pos = 0;
-    pos += ebml_write_uint(buf + pos, EBML_ID_EBMLVERSION, 1);
-    pos += ebml_write_uint(buf + pos, EBML_ID_EBMLREADVERSION, 1);
-    pos += ebml_write_uint(buf + pos, EBML_ID_EBMLMAXIDLENGTH, 4);
-    pos += ebml_write_uint(buf + pos, EBML_ID_EBMLMAXSIZELENGTH, 8);
-    pos += ebml_write_string(buf + pos, EBML_ID_DOCTYPE, m_webm ? "webm" : "matroska");
-    pos += ebml_write_uint(buf + pos, EBML_ID_DOCTYPEVERSION, 4);
-    pos += ebml_write_uint(buf + pos, EBML_ID_DOCTYPEREADVERSION, 2);
+    pos += ebml_write_uint(buf + pos, kIdEBMLVersion, 1);
+    pos += ebml_write_uint(buf + pos, kIdEBMLReadVersion, 1);
+    pos += ebml_write_uint(buf + pos, kIdEBMLMaxIDLength, 4);
+    pos += ebml_write_uint(buf + pos, kIdEBMLMaxSizeLength, 8);
+    pos += ebml_write_string(buf + pos, kIdDocType, m_webm ? "webm" : "matroska");
+    pos += ebml_write_uint(buf + pos, kIdDocTypeVersion, 4);
+    pos += ebml_write_uint(buf + pos, kIdDocTypeReadVersion, 2);
 
     // Write the EBML master element
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, EBML_ID_HEADER);
+    int hdrLen = ebml_write_id(header, kIdEBML);
     hdrLen += ebml_write_size(header + hdrLen, pos);
     writeToFile(header, hdrLen);
     writeToFile(buf, pos);
@@ -1253,32 +1259,32 @@ void MatroskaMuxer::writeSegmentInfo()
     std::vector<uint8_t> bufStore(512 + m_title.size());
     uint8_t* buf = bufStore.data();
     int pos = 0;
-    pos += ebml_write_uint(buf + pos, MATROSKA_ID_TIMECODESCALE, 1000000);  // 1 ms
+    pos += ebml_write_uint(buf + pos, kIdTimestampScale, 1000000);  // 1 ms
 
     // Duration placeholder (patched in close() with actual value)
     const int durationElementStart = pos;
-    pos += ebml_write_float(buf + pos, MATROSKA_ID_DURATION, 0.0);
+    pos += ebml_write_float(buf + pos, kIdDuration, 0.0);
 
     // The title of the file: --title=, or a Matroska source's own, which a remux used to drop.
     if (!m_title.empty())
-        pos += ebml_write_string(buf + pos, MATROSKA_ID_TITLE, m_title);
+        pos += ebml_write_string(buf + pos, kIdTitle, m_title);
     // --keep-editions: the source's identity, which the ordered editions of this file and of the files linked to it
     // name it by.
     if (m_keepEditions)
         for (const auto& [id, uid] :
-             {std::pair<uint32_t, const std::string*>{MATROSKA_ID_SEGMENTUID, &m_sourceEditions.segmentUid},
+             {std::pair<uint32_t, const std::string*>{kIdSegmentUUID, &m_sourceEditions.segmentUid},
               {0x3CB923, &m_sourceEditions.prevUid},
               {0x3EB923, &m_sourceEditions.nextUid}})
             if (uid->size() == 16)
                 pos += ebml_write_binary(buf + pos, id, reinterpret_cast<const uint8_t*>(uid->data()), 16);
     // MuxingApp names the library with its version (RFC 9559, 5.1.2.13); the version was missing.
-    pos += ebml_write_string(buf + pos, MATROSKA_ID_MUXINGAPP, "tsMuxeR " TSMUXER_VERSION);
+    pos += ebml_write_string(buf + pos, kIdMuxingApp, "tsMuxeR " TSMUXER_VERSION);
     // The version that wrote the file. Without it nobody could tell from a file which tsMuxeR
     // made it, which is the first thing a fault report needs
-    pos += ebml_write_string(buf + pos, MATROSKA_ID_WRITINGAPP, "tsMuxeR " TSMUXER_VERSION);
+    pos += ebml_write_string(buf + pos, kIdWritingApp, "tsMuxeR " TSMUXER_VERSION);
 
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, MATROSKA_ID_INFO);
+    int hdrLen = ebml_write_id(header, kIdInfo);
     hdrLen += ebml_write_size(header + hdrLen, pos + CRC_ELEMENT_BYTES);
     writeToFile(header, hdrLen);
     beginCrc();
@@ -1286,7 +1292,7 @@ void MatroskaMuxer::writeSegmentInfo()
     m_infoBodyFilePos = m_file.pos();
     m_infoBody.assign(buf, buf + pos);
 
-    // MATROSKA_ID_DURATION (0x4489) = 2-byte ID + 1-byte size -> float64 at offset +3
+    // kIdDuration (0x4489) = 2-byte ID + 1-byte size -> float64 at offset +3
     m_durationValueFilePos = m_file.pos() + durationElementStart + 3;
 
     writeToFile(buf, pos);
@@ -1319,43 +1325,42 @@ int MatroskaMuxer::writeColourInfo(uint8_t* dst, const MkvTrackInfo& track)
             const auto it = src(key);
             return own == 2 && it != track.srcColour.end() ? static_cast<uint64_t>(it->second) : own;
         };
-        p += ebml_write_uint(body + p, MATROSKA_ID_COLOURMATRIXCOEFF, value("m", track.colourMatrix));
-        p += ebml_write_uint(body + p, MATROSKA_ID_COLOURTRANSFERCHARACTER, value("t", track.colourTransfer));
-        p += ebml_write_uint(body + p, MATROSKA_ID_COLOURPRIMARIES, value("p", track.colourPrimaries));
+        p += ebml_write_uint(body + p, kIdMatrixCoefficients, value("m", track.colourMatrix));
+        p += ebml_write_uint(body + p, kIdTransferCharacteristics, value("t", track.colourTransfer));
+        p += ebml_write_uint(body + p, kIdPrimaries, value("p", track.colourPrimaries));
     }
     else if (srcColourDesc)
     {
-        for (const auto& [key, id] : {std::pair<const char*, uint32_t>{"m", MATROSKA_ID_COLOURMATRIXCOEFF},
-                                      {"t", MATROSKA_ID_COLOURTRANSFERCHARACTER},
-                                      {"p", MATROSKA_ID_COLOURPRIMARIES}})
+        for (const auto& [key, id] : {std::pair<const char*, uint32_t>{"m", kIdMatrixCoefficients},
+                                      {"t", kIdTransferCharacteristics},
+                                      {"p", kIdPrimaries}})
             if (const auto it = src(key); it != track.srcColour.end())
                 p += ebml_write_uint(body + p, id, static_cast<uint64_t>(it->second));
     }
     if (const auto it = src("r"); it != track.srcColour.end())
-        p += ebml_write_uint(body + p, MATROSKA_ID_COLOURRANGE, static_cast<uint64_t>(it->second));
+        p += ebml_write_uint(body + p, kIdRange, static_cast<uint64_t>(it->second));
     if (!haveMastering && (srcLight || srcMastering))
     {
-        for (const auto& [key, id] :
-             {std::pair<const char*, uint32_t>{"cll", MATROSKA_ID_COLOURMAXCLL}, {"fall", MATROSKA_ID_COLOURMAXFALL}})
+        for (const auto& [key, id] : {std::pair<const char*, uint32_t>{"cll", kIdMaxCLL}, {"fall", kIdMaxFALL}})
             if (const auto it = src(key); it != track.srcColour.end() && it->second > 0)
                 p += ebml_write_uint(body + p, id, static_cast<uint64_t>(it->second));
         if (srcMastering)
         {
             uint8_t mm[192];
             int m = 0;
-            for (const auto& [key, id] : {std::pair<const char*, uint32_t>{"rx", MATROSKA_ID_PRIMARYRCHROMATICITYX},
-                                          {"ry", MATROSKA_ID_PRIMARYRCHROMATICITYY},
-                                          {"gx", MATROSKA_ID_PRIMARYGCHROMATICITYX},
-                                          {"gy", MATROSKA_ID_PRIMARYGCHROMATICITYY},
-                                          {"bx", MATROSKA_ID_PRIMARYBCHROMATICITYX},
-                                          {"by", MATROSKA_ID_PRIMARYBCHROMATICITYY},
-                                          {"wx", MATROSKA_ID_WHITEPOINTCHROMATICITYX},
-                                          {"wy", MATROSKA_ID_WHITEPOINTCHROMATICITYY},
-                                          {"lmax", MATROSKA_ID_LUMINANCEMAX},
-                                          {"lmin", MATROSKA_ID_LUMINANCEMIN}})
+            for (const auto& [key, id] : {std::pair<const char*, uint32_t>{"rx", kIdPrimaryRChromaticityX},
+                                          {"ry", kIdPrimaryRChromaticityY},
+                                          {"gx", kIdPrimaryGChromaticityX},
+                                          {"gy", kIdPrimaryGChromaticityY},
+                                          {"bx", kIdPrimaryBChromaticityX},
+                                          {"by", kIdPrimaryBChromaticityY},
+                                          {"wx", kIdWhitePointChromaticityX},
+                                          {"wy", kIdWhitePointChromaticityY},
+                                          {"lmax", kIdLuminanceMax},
+                                          {"lmin", kIdLuminanceMin}})
                 if (const auto it = src(key); it != track.srcColour.end())
                     m += ebml_write_float(mm + m, id, it->second);
-            p += ebml_write_master_open(body + p, MATROSKA_ID_MASTERINGMETADATA, m);
+            p += ebml_write_master_open(body + p, kIdMasteringMetadata, m);
             memcpy(body + p, mm, m);
             p += m;
         }
@@ -1369,33 +1374,33 @@ int MatroskaMuxer::writeColourInfo(uint8_t* dst, const MkvTrackInfo& track)
         const unsigned maxCLL = hdr10[5] >> 16;
         const unsigned maxFALL = hdr10[5] & 0xffff;
         if (maxCLL)
-            p += ebml_write_uint(body + p, MATROSKA_ID_COLOURMAXCLL, maxCLL);
+            p += ebml_write_uint(body + p, kIdMaxCLL, maxCLL);
         if (maxFALL)
-            p += ebml_write_uint(body + p, MATROSKA_ID_COLOURMAXFALL, maxFALL);
+            p += ebml_write_uint(body + p, kIdMaxFALL, maxFALL);
 
         constexpr double CHROMA_UNIT = 50000.0;  // SEI sends 0.00002 units
         uint8_t mm[192];
         int m = 0;
         const auto x = [](const unsigned packed) { return (packed >> 16) / CHROMA_UNIT; };
         const auto y = [](const unsigned packed) { return (packed & 0xffff) / CHROMA_UNIT; };
-        m += ebml_write_float(mm + m, MATROSKA_ID_PRIMARYGCHROMATICITYX, x(hdr10[0]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_PRIMARYGCHROMATICITYY, y(hdr10[0]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_PRIMARYBCHROMATICITYX, x(hdr10[1]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_PRIMARYBCHROMATICITYY, y(hdr10[1]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_PRIMARYRCHROMATICITYX, x(hdr10[2]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_PRIMARYRCHROMATICITYY, y(hdr10[2]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_WHITEPOINTCHROMATICITYX, x(hdr10[3]));
-        m += ebml_write_float(mm + m, MATROSKA_ID_WHITEPOINTCHROMATICITYY, y(hdr10[3]));
+        m += ebml_write_float(mm + m, kIdPrimaryGChromaticityX, x(hdr10[0]));
+        m += ebml_write_float(mm + m, kIdPrimaryGChromaticityY, y(hdr10[0]));
+        m += ebml_write_float(mm + m, kIdPrimaryBChromaticityX, x(hdr10[1]));
+        m += ebml_write_float(mm + m, kIdPrimaryBChromaticityY, y(hdr10[1]));
+        m += ebml_write_float(mm + m, kIdPrimaryRChromaticityX, x(hdr10[2]));
+        m += ebml_write_float(mm + m, kIdPrimaryRChromaticityY, y(hdr10[2]));
+        m += ebml_write_float(mm + m, kIdWhitePointChromaticityX, x(hdr10[3]));
+        m += ebml_write_float(mm + m, kIdWhitePointChromaticityY, y(hdr10[3]));
         // [4] packs max in whole cd/m2 (already divided by 10000 on parse) and min still in 0.0001 cd/m2 units.
-        m += ebml_write_float(mm + m, MATROSKA_ID_LUMINANCEMAX, static_cast<double>(hdr10[4] >> 16));
-        m += ebml_write_float(mm + m, MATROSKA_ID_LUMINANCEMIN, (hdr10[4] & 0xffff) / 10000.0);
+        m += ebml_write_float(mm + m, kIdLuminanceMax, static_cast<double>(hdr10[4] >> 16));
+        m += ebml_write_float(mm + m, kIdLuminanceMin, (hdr10[4] & 0xffff) / 10000.0);
 
-        p += ebml_write_master_open(body + p, MATROSKA_ID_MASTERINGMETADATA, m);
+        p += ebml_write_master_open(body + p, kIdMasteringMetadata, m);
         memcpy(body + p, mm, m);
         p += m;
     }
 
-    int pos = ebml_write_master_open(dst, MATROSKA_ID_VIDEOCOLOUR, p);
+    int pos = ebml_write_master_open(dst, kIdColour, p);
     memcpy(dst + pos, body, p);
     return pos + p;
 }
@@ -1419,36 +1424,36 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
     std::vector<uint8_t> inner(bufSize);
     int pos = 0;
 
-    pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKNUMBER, track.trackNumber);
-    pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKUID, track.trackUID);
-    pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKTYPE, track.trackType);
-    pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKFLAGLACING, 0);
-    pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKFLAGDEFAULT, track.isDefault ? 1 : 0);
+    pos += ebml_write_uint(inner.data() + pos, kIdTrackNumber, track.trackNumber);
+    pos += ebml_write_uint(inner.data() + pos, kIdTrackUID, track.trackUID);
+    pos += ebml_write_uint(inner.data() + pos, kIdTrackType, track.trackType);
+    pos += ebml_write_uint(inner.data() + pos, kIdFlagLacing, 0);
+    pos += ebml_write_uint(inner.data() + pos, kIdFlagDefault, track.isDefault ? 1 : 0);
     // WebM has FlagForced and FlagEnabled but not the flags RFC 9559 added (hearing and visual impaired, text
     // descriptions, original, commentary): a .webm output carries only the elements of the WebM subset
     for (const auto& [flagId, value] : track.flags)
-        if (!m_webm || flagId == MATROSKA_ID_TRACKFLAGFORCED || flagId == MATROSKA_ID_TRACKFLAGENABLED)
+        if (!m_webm || flagId == kIdFlagForced || flagId == kIdFlagEnabled)
             pos += ebml_write_uint(inner.data() + pos, flagId, value);
     if (!track.name.empty())
-        pos += ebml_write_string(inner.data() + pos, MATROSKA_ID_TRACKNAME, track.name);
+        pos += ebml_write_string(inner.data() + pos, kIdName, track.name);
     // Text subtitles in WebM are WebVTT, whose blocks hold the cue text as a Matroska text track's do.
-    pos += ebml_write_string(inner.data() + pos, MATROSKA_ID_CODECID,
-                             m_webm && track.matroskaCodecID == MATROSKA_CODEC_ID_SRT ? MATROSKA_CODEC_ID_WEBM_WEBVTT
-                                                                                      : track.matroskaCodecID);
+    pos += ebml_write_string(
+        inner.data() + pos, kIdCodecID,
+        m_webm && track.matroskaCodecID == kCodecS_TEXT_UTF8 ? kCodecD_WEBVTT_SUBTITLES : track.matroskaCodecID);
 
     // Matroska treats a MISSING Language as "eng", so leaving it out does not mean "unknown", it
     // silently claims every untagged track is English. Write "und" instead when we have nothing.
-    pos += ebml_write_string(inner.data() + pos, MATROSKA_ID_TRACKLANGUAGE,
+    pos += ebml_write_string(inner.data() + pos, kIdLanguage,
                              track.language.empty() ? std::string("und") : track.language);
     // The source's BCP 47 tag, so that pt-BR stays pt-BR and is not reduced to the three letters of Language. A reader
     // that knows the element takes it and ignores Language (RFC 9559, 12); one that does not still finds Language.
     // Not a WebM element: a .webm output has Language only.
     if (!track.languageBCP47.empty() && !m_webm)
-        pos += ebml_write_string(inner.data() + pos, MATROSKA_ID_TRACKLANGUAGEBCP47, track.languageBCP47);
+        pos += ebml_write_string(inner.data() + pos, kIdLanguageBCP47, track.languageBCP47);
 
     if (!track.codecPrivate.empty())
     {
-        pos += ebml_write_binary(inner.data() + pos, MATROSKA_ID_CODECPRIVATE, track.codecPrivate.data(),
+        pos += ebml_write_binary(inner.data() + pos, kIdCodecPrivate, track.codecPrivate.data(),
                                  static_cast<int>(track.codecPrivate.size()));
     }
 
@@ -1456,7 +1461,7 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
     // says so with SeekPreRoll. Without it a player that seeks starts decoding cold, at the seek
     // point itself.
     if (track.codecID == CODEC_A_OPUS)
-        pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_SEEKPREROLL, 80000000);
+        pos += ebml_write_uint(inner.data() + pos, kIdSeekPreRoll, 80000000);
     // The Matroska rules for Opus ask for CodecDelay, the pre-skip of the OpusHead in CodecPrivate (bytes 10 and 11,
     // little endian, always counted at 48 kHz). Without it a player takes the block times as they stand, and the
     // audio came out later by the pre-skip, 6.5 ms for a usual encoder, than the same blocks in the source.
@@ -1465,22 +1470,22 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
     {
         const unsigned preSkip = track.codecPrivate[10] | (track.codecPrivate[11] << 8);
         if (preSkip > 0)
-            pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_CODECDELAY,
+            pos += ebml_write_uint(inner.data() + pos, kIdCodecDelay,
                                    static_cast<uint64_t>(preSkip) * 1000000000ULL / 48000);
     }
     // The encoder priming an MP4 source's edit list skips (srccodecdelay): a player drops it as CodecDelay asks,
     // where it came out as sound at the start of the track.
     else if (track.srcCodecDelayNs > 0)
-        pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_CODECDELAY, track.srcCodecDelayNs);
+        pos += ebml_write_uint(inner.data() + pos, kIdCodecDelay, track.srcCodecDelayNs);
 
     if (track.fps > 0)
     {
         // rounded, as the audio's is: cut off, 29.97 fps was written 33366666 ns where it is 33366666.7
         const auto durationNs = static_cast<uint64_t>(llround(1000000000.0 / track.fps));
-        pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKDEFAULTDURATION, durationNs);
+        pos += ebml_write_uint(inner.data() + pos, kIdDefaultDuration, durationNs);
     }
     else if (track.trackType == 2 && track.audioFrameNs > 0)
-        pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_TRACKDEFAULTDURATION, track.audioFrameNs);
+        pos += ebml_write_uint(inner.data() + pos, kIdDefaultDuration, track.audioFrameNs);
 
     // Video sub-element
     if (track.trackType == 1 && track.width > 0 && track.height > 0)
@@ -1490,21 +1495,20 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         // the moment colour metadata was written into it.
         uint8_t videoBuf[512];
         int vPos = 0;
-        vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOPIXELWIDTH, track.width);
-        vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOPIXELHEIGHT, track.height);
+        vPos += ebml_write_uint(videoBuf + vPos, kIdPixelWidth, track.width);
+        vPos += ebml_write_uint(videoBuf + vPos, kIdPixelHeight, track.height);
         // FlagInterlaced: 1 interlaced, 2 progressive. Progressive was not written, which a reader takes as
         // undetermined (RFC 9559, 5.1.4.1.28.1, where 0 SHOULD be avoided). Only the MPEG-2, H.264 and VC-1 readers
         // find out which it is; for the others nothing is written, as before.
         if (track.interlaced)
         {
-            vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOFLAGINTERLACED, 1);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdFlagInterlaced, 1);
             // The source's field order, which only an interlaced track has.
             if (track.srcFieldOrder >= 0)
-                vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOFIELDORDER,
-                                        static_cast<uint64_t>(track.srcFieldOrder));
+                vPos += ebml_write_uint(videoBuf + vPos, kIdFieldOrder, static_cast<uint64_t>(track.srcFieldOrder));
         }
         else if (track.codecID == CODEC_V_MPEG2 || track.codecID == CODEC_V_MPEG4_H264 || track.codecID == CODEC_V_VC1)
-            vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOFLAGINTERLACED, 2);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdFlagInterlaced, 2);
 
         // DisplayWidth / DisplayHeight, written when the picture is not shown at its pixel size. The shape the stream
         // gives first, then the size the source container gave over it: a picture shown 4:3 by its container came out
@@ -1567,8 +1571,8 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         }
         if (streamShaped || displayW != track.width || displayH != track.height)
         {
-            vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEODISPLAYWIDTH, displayW);
-            vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEODISPLAYHEIGHT, displayH);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdDisplayWidth, displayW);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdDisplayHeight, displayH);
         }
 
         // Colour description, and HDR10 mastering metadata when the stream carries it.
@@ -1587,14 +1591,14 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         vPos += writeColourInfo(videoBuf + vPos, track);
 
         // The source's crop and projection (rotation among it), as the source gave them.
-        static constexpr uint32_t CROP_IDS[4] = {MATROSKA_ID_VIDEOPIXELCROPTOP, MATROSKA_ID_VIDEOPIXELCROPBOTTOM,
-                                                 MATROSKA_ID_VIDEOPIXELCROPLEFT, MATROSKA_ID_VIDEOPIXELCROPRIGHT};
+        static constexpr uint32_t CROP_IDS[4] = {kIdPixelCropTop, kIdPixelCropBottom, kIdPixelCropLeft,
+                                                 kIdPixelCropRight};
         for (int i = 0; i < 4; ++i)
             if (track.srcCrop[i] > 0)
                 vPos += ebml_write_uint(videoBuf + vPos, CROP_IDS[i], track.srcCrop[i]);
         if (!track.srcProjection.empty() && track.srcProjection.size() <= 256 &&
             vPos + static_cast<int>(track.srcProjection.size()) + 8 <= static_cast<int>(sizeof(videoBuf)))
-            vPos += ebml_write_binary(videoBuf + vPos, MATROSKA_ID_VIDEOPROJECTION, track.srcProjection.data(),
+            vPos += ebml_write_binary(videoBuf + vPos, kIdProjection, track.srcProjection.data(),
                                       static_cast<int>(track.srcProjection.size()));
 
         // 3D: both views travel in one block, so the track has to say so or a player has no
@@ -1602,21 +1606,20 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         // which is how a reference 3D file describes exactly this arrangement; 14 the same with the right eye first,
         // where the base view is the right eye. 13 was written for both, and a player showed each eye the other's view.
         if (track.foldKind == MkvTrackInfo::FoldKind::MvcDependent)
-            vPos += ebml_write_uint(
-                videoBuf + vPos, MATROSKA_ID_VIDEOSTEREOMODE_CURRENT,
-                m_rightEyeFirst ? MATROSKA_STEREO_BOTH_EYES_RIGHT_FIRST : MATROSKA_STEREO_BOTH_EYES_LEFT_FIRST);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdStereoMode,
+                                    m_rightEyeFirst ? kStereoBothRightFirst : kStereoBothLeftFirst);
         // The source's StereoMode for a picture that holds both views itself (1 to 12: side by side, top and bottom,
         // checkerboard, interleaved rows or columns, anaglyph), which was dropped. 13 and 14 say that a block holds
         // two views, which only the folded 3D track above does.
-        else if (track.srcStereoMode >= 1 && track.srcStereoMode < MATROSKA_STEREO_BOTH_EYES_LEFT_FIRST)
-            vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOSTEREOMODE_CURRENT, track.srcStereoMode);
+        else if (track.srcStereoMode >= 1 && track.srcStereoMode < kStereoBothLeftFirst)
+            vPos += ebml_write_uint(videoBuf + vPos, kIdStereoMode, track.srcStereoMode);
         // The source's AlphaMode, where the track keeps the BlockAdditions that hold the alpha channel. It was
         // dropped while the alpha blocks were kept, and a player that follows it showed the picture opaque.
         if (track.srcAlphaMode != 0 && track.copyMaxBlockAddId >= 1)
-            vPos += ebml_write_uint(videoBuf + vPos, MATROSKA_ID_VIDEOALPHAMODE, track.srcAlphaMode);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdAlphaMode, track.srcAlphaMode);
 
         // Write Video master
-        pos += ebml_write_master_open(inner.data() + pos, MATROSKA_ID_TRACKVIDEO, vPos);
+        pos += ebml_write_master_open(inner.data() + pos, kIdVideo, vPos);
         memcpy(inner.data() + pos, videoBuf, vPos);
         pos += vPos;
 
@@ -1632,10 +1635,10 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         {
             uint8_t body[64];
             int b = 0;
-            b += ebml_write_uint(body + b, MATROSKA_ID_BLOCKADDIDTYPE, track.dvBlockAddIdType);
-            b += ebml_write_binary(body + b, MATROSKA_ID_BLOCKADDIDEXTRADATA, track.dvConfig,
+            b += ebml_write_uint(body + b, kIdBlockAddIDType, track.dvBlockAddIdType);
+            b += ebml_write_binary(body + b, kIdBlockAddIDExtraData, track.dvConfig,
                                    static_cast<int>(sizeof(track.dvConfig)));
-            pos += ebml_write_master_open(inner.data() + pos, MATROSKA_ID_BLOCKADDITIONMAPPING, b);
+            pos += ebml_write_master_open(inner.data() + pos, kIdBlockAdditionMapping, b);
             memcpy(inner.data() + pos, body, b);
             pos += b;
 
@@ -1646,10 +1649,10 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
             {
                 std::vector<uint8_t> body2(64 + track.dvElConfig.size());
                 int b2 = 0;
-                b2 += ebml_write_uint(body2.data() + b2, MATROSKA_ID_BLOCKADDIDTYPE, 0x68766345 /* hvcE */);
-                b2 += ebml_write_binary(body2.data() + b2, MATROSKA_ID_BLOCKADDIDEXTRADATA, track.dvElConfig.data(),
+                b2 += ebml_write_uint(body2.data() + b2, kIdBlockAddIDType, 0x68766345 /* hvcE */);
+                b2 += ebml_write_binary(body2.data() + b2, kIdBlockAddIDExtraData, track.dvElConfig.data(),
                                         static_cast<int>(track.dvElConfig.size()));
-                pos += ebml_write_master_open(inner.data() + pos, MATROSKA_ID_BLOCKADDITIONMAPPING, b2);
+                pos += ebml_write_master_open(inner.data() + pos, kIdBlockAdditionMapping, b2);
                 memcpy(inner.data() + pos, body2.data(), b2);
                 pos += b2;
             }
@@ -1660,10 +1663,10 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         {
             std::vector<uint8_t> body(64 + track.mvcConfig.size());
             int b = 0;
-            b += ebml_write_uint(body.data() + b, MATROSKA_ID_BLOCKADDIDTYPE, 0x6D766343 /* mvcC */);
-            b += ebml_write_binary(body.data() + b, MATROSKA_ID_BLOCKADDIDEXTRADATA, track.mvcConfig.data(),
+            b += ebml_write_uint(body.data() + b, kIdBlockAddIDType, 0x6D766343 /* mvcC */);
+            b += ebml_write_binary(body.data() + b, kIdBlockAddIDExtraData, track.mvcConfig.data(),
                                    static_cast<int>(track.mvcConfig.size()));
-            pos += ebml_write_master_open(inner.data() + pos, MATROSKA_ID_BLOCKADDITIONMAPPING, b);
+            pos += ebml_write_master_open(inner.data() + pos, kIdBlockAdditionMapping, b);
             memcpy(inner.data() + pos, body.data(), b);
             pos += b;
         }
@@ -1672,11 +1675,10 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
     // A track copied as it is: the source's BlockAdditionMappings and MaxBlockAdditionID as they stand, so that the
     // BlockAdditions its blocks carry still say what they are (RFC 9559, 5.1.4.1.17)
     if (track.copyMaxBlockAddId > 0)
-        pos += ebml_write_uint(inner.data() + pos, MATROSKA_ID_MAXBLOCKADDITIONID, track.copyMaxBlockAddId);
+        pos += ebml_write_uint(inner.data() + pos, kIdMaxBlockAdditionID, track.copyMaxBlockAddId);
     for (const auto& mapping : track.copyAddMappings)
     {
-        pos += ebml_write_master_open(inner.data() + pos, MATROSKA_ID_BLOCKADDITIONMAPPING,
-                                      static_cast<int>(mapping.size()));
+        pos += ebml_write_master_open(inner.data() + pos, kIdBlockAdditionMapping, static_cast<int>(mapping.size()));
         memcpy(inner.data() + pos, mapping.data(), mapping.size());
         pos += static_cast<int>(mapping.size());
     }
@@ -1686,17 +1688,17 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
     {
         uint8_t audioBuf[128];
         int aPos = 0;
-        aPos += ebml_write_float(audioBuf + aPos, MATROSKA_ID_AUDIOSAMPLINGFREQ, static_cast<double>(track.sampleRate));
+        aPos += ebml_write_float(audioBuf + aPos, kIdSamplingFrequency, static_cast<double>(track.sampleRate));
         if (track.outputSampleRate > 0 && track.outputSampleRate != track.sampleRate)
-            aPos += ebml_write_float(audioBuf + aPos, MATROSKA_ID_AUDIOOUTSAMPLINGFREQ,
+            aPos += ebml_write_float(audioBuf + aPos, kIdOutputSamplingFrequency,
                                      static_cast<double>(track.outputSampleRate));
         const int channelsAt = aPos + 2;  // the one byte ID 0x9F and a one byte size come first
-        aPos += ebml_write_uint(audioBuf + aPos, MATROSKA_ID_AUDIOCHANNELS, track.channels);
+        aPos += ebml_write_uint(audioBuf + aPos, kIdChannels, track.channels);
         if (track.bitDepth > 0)
-            aPos += ebml_write_uint(audioBuf + aPos, MATROSKA_ID_AUDIOBITDEPTH, track.bitDepth);
+            aPos += ebml_write_uint(audioBuf + aPos, kIdBitDepth, track.bitDepth);
 
         // Write Audio master
-        pos += ebml_write_master_open(inner.data() + pos, MATROSKA_ID_TRACKAUDIO, aPos);
+        pos += ebml_write_master_open(inner.data() + pos, kIdAudio, aPos);
         if (channelsValueAt && track.channels > 0 && track.channels < 256)
             *channelsValueAt = pos + channelsAt;
         memcpy(inner.data() + pos, audioBuf, aPos);
@@ -1739,7 +1741,7 @@ std::vector<uint8_t> MatroskaMuxer::buildTracksElement(std::vector<uint8_t>& all
 
         // Write TrackEntry master header + content
         uint8_t header[16];
-        int hdrLen = ebml_write_id(header, MATROSKA_ID_TRACKENTRY);
+        int hdrLen = ebml_write_id(header, kIdTrackEntry);
         hdrLen += ebml_write_size(header + hdrLen, entryContent.size());
         allEntries.insert(allEntries.end(), header, header + hdrLen);
         if (channelsAt >= 0)
@@ -1748,7 +1750,7 @@ std::vector<uint8_t> MatroskaMuxer::buildTracksElement(std::vector<uint8_t>& all
     }
 
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, MATROSKA_ID_TRACKS);
+    int hdrLen = ebml_write_id(header, kIdTracks);
     hdrLen += sizeBytes > 0 ? ebml_write_size_fixed(header + hdrLen, allEntries.size() + CRC_ELEMENT_BYTES, sizeBytes)
                             : ebml_write_size(header + hdrLen, allEntries.size() + CRC_ELEMENT_BYTES);
     std::vector<uint8_t> element(header, header + hdrLen);
@@ -1779,7 +1781,7 @@ void MatroskaMuxer::writeVoidExact(const int64_t totalBytes)
         return;
     const int sizeBytes = totalBytes >= 9 ? 8 : 1;
     uint8_t buf[16];
-    int len = ebml_write_id(buf, EBML_ID_VOID);
+    int len = ebml_write_id(buf, kIdVoid);
     len += ebml_write_size_fixed(buf + len, static_cast<uint64_t>(totalBytes - 1 - sizeBytes), sizeBytes);
     writeToFile(buf, len);
     const std::vector<uint8_t> filler(static_cast<size_t>(totalBytes - len), VOID_FILLER_BYTE);
@@ -1819,13 +1821,14 @@ void MatroskaMuxer::writeTracks()
 }
 
 // A packet of a PGS track: its forced pictures, if the track has both kinds, go to a track of their own
-void MatroskaMuxer::feedForcedPgs(MkvTrackInfo& track, const AVPacket& avPacket)
+void MatroskaMuxer::feedForcedPgs(MkvTrackInfo& track, const MediaPacket& avPacket)
 {
     if (track.forcedDerived || track.noForcedTrack || m_webm)
         return;
     std::deque<PgsForcedFilter::Segment> segments;
-    m_forcedPgs[track.streamIndex].push(avPacket.data, static_cast<size_t>(avPacket.size),
-                                        internalClockToPts(avPacket.pts), internalClockToPts(avPacket.dts), segments);
+    m_forcedPgs[track.streamIndex].push(avPacket.payload, static_cast<size_t>(avPacket.payloadSize),
+                                        internalClockToPts(avPacket.presentTime),
+                                        internalClockToPts(avPacket.decodeTime), segments);
     if (!segments.empty())
         writeForcedPgs(track.streamIndex, segments);
 }
@@ -1840,7 +1843,7 @@ void MatroskaMuxer::writeForcedPgs(const int sourceStream, std::deque<PgsForcedF
         // get it a second time
         for (const auto& [index, t] : m_tracks)
             if (index != sourceStream && t.codecID == CODEC_S_PGS && t.language == source.language)
-                if (const auto flag = t.flags.find(MATROSKA_ID_TRACKFLAGFORCED); flag != t.flags.end() && flag->second)
+                if (const auto flag = t.flags.find(kIdFlagForced); flag != t.flags.end() && flag->second)
                 {
                     source.noForcedTrack = true;
                     segments.clear();
@@ -1855,7 +1858,7 @@ void MatroskaMuxer::writeForcedPgs(const int sourceStream, std::deque<PgsForcedF
         forced.language = source.language;
         forced.languageBCP47 = source.languageBCP47;
         forced.name = source.name.empty() ? std::string("Forced") : source.name + " (forced)";
-        forced.flags[MATROSKA_ID_TRACKFLAGFORCED] = 1;
+        forced.flags[kIdFlagForced] = 1;
         forced.markedDefault = false;
         forced.forcedDerived = true;
         forced.noForcedTrack = true;
@@ -1875,16 +1878,16 @@ void MatroskaMuxer::writeForcedPgs(const int sourceStream, std::deque<PgsForcedF
     }
     for (PgsForcedFilter::Segment& seg : segments)
     {
-        AVPacket packet;
-        packet.stream_index = forcedStream;
-        packet.codec = m_tracks[forcedStream].codecReader;
-        packet.codecID = CODEC_S_PGS;
-        packet.data = seg.data.data();
-        packet.size = static_cast<int>(seg.data.size());
-        packet.pts = ptsToInternalClock(seg.pts);
-        packet.dts = ptsToInternalClock(seg.dts);
-        packet.flags = seg.startsSet ? AVPacket::FORCE_NEW_FRAME : 0;
-        packet.duration = 0;
+        MediaPacket packet;
+        packet.trackNo = forcedStream;
+        packet.producer = m_tracks[forcedStream].codecReader;
+        packet.codecNumber = CODEC_S_PGS;
+        packet.payload = seg.data.data();
+        packet.payloadSize = static_cast<int>(seg.data.size());
+        packet.presentTime = ptsToInternalClock(seg.pts);
+        packet.decodeTime = ptsToInternalClock(seg.dts);
+        packet.packetFlags = seg.startsSet ? MediaPacket::FORCE_NEW_FRAME : 0;
+        packet.shownDuration = 0;
         muxPacketInternal(packet);
     }
     segments.clear();
@@ -1903,7 +1906,7 @@ void MatroskaMuxer::feedForcedVobSub(const int sourceStream, VobSubForcedTrack::
     {
         MkvTrackInfo& source = m_tracks[sourceStream];
         // a track that is marked forced itself is the forced track
-        if (const auto own = source.flags.find(MATROSKA_ID_TRACKFLAGFORCED); own != source.flags.end() && own->second)
+        if (const auto own = source.flags.find(kIdFlagForced); own != source.flags.end() && own->second)
         {
             source.noForcedTrack = true;
             return;
@@ -1911,7 +1914,7 @@ void MatroskaMuxer::feedForcedVobSub(const int sourceStream, VobSubForcedTrack::
         // a track of the same language that is marked forced is that track already
         for (const auto& [index, t] : m_tracks)
             if (index != sourceStream && t.matroskaCodecID == source.matroskaCodecID && t.language == source.language)
-                if (const auto flag = t.flags.find(MATROSKA_ID_TRACKFLAGFORCED); flag != t.flags.end() && flag->second)
+                if (const auto flag = t.flags.find(kIdFlagForced); flag != t.flags.end() && flag->second)
                 {
                     source.noForcedTrack = true;
                     return;
@@ -1926,7 +1929,7 @@ void MatroskaMuxer::feedForcedVobSub(const int sourceStream, VobSubForcedTrack::
         forced.language = source.language;
         forced.languageBCP47 = source.languageBCP47;
         forced.name = source.name.empty() ? std::string("Forced") : source.name + " (forced)";
-        forced.flags[MATROSKA_ID_TRACKFLAGFORCED] = 1;
+        forced.flags[kIdFlagForced] = 1;
         forced.markedDefault = false;
         forced.forcedDerived = true;
         forced.noForcedTrack = true;
@@ -2105,6 +2108,52 @@ bool MatroskaMuxer::couldFoldDualLayer() const
     return hevcVideoTracks >= 2;
 }
 
+// ** A LINK TO NOTHING STAYS. ** The check of the path in openDstFile opens the output, and where that made the file it
+// is removed again. An output named by a symbolic link to a file not there yet was made where the link points, and the
+// link was removed in its place: the link was lost and an empty file was left. The file goes now, and the link stays.
+static void removeProbeFile(const std::string& name)
+{
+    if (!dryRun::enabled())
+    {
+#ifdef _WIN32
+        const std::string native = windowsPath(name);
+#else
+        const std::string& native = name;
+#endif
+        const std::filesystem::path given(std::u8string(native.begin(), native.end()));
+        std::error_code ec;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(given, ec)) && !ec)
+        {
+            std::filesystem::path made = std::filesystem::canonical(given, ec);
+            // ** WHERE THE WHOLE PATH CANNOT BE WORKED OUT, THE LINK IS FOLLOWED BY THE NAME IT HOLDS. ** The file
+            // stayed then, as where a folder above the output may not be read. The system opened the file by the
+            // name the link holds, so that name is followed, through a link of a link too, and the file it ends at
+            // goes, where the system says that it is the file the link opens. The link stays, as before.
+            if (ec)
+            {
+                made = given;
+                for (int links = 0; links < 40; ++links)
+                {
+                    if (!std::filesystem::is_symlink(std::filesystem::symlink_status(made, ec)))
+                        break;
+                    const std::filesystem::path to = std::filesystem::read_symlink(made, ec);
+                    if (ec)
+                        return;
+                    made = to.is_absolute() ? to : made.parent_path() / to;
+                }
+                if (std::filesystem::is_symlink(std::filesystem::symlink_status(made, ec)) || ec)
+                    return;  // a ring of links, or nothing where the name ends: no link is removed
+                if (!std::filesystem::equivalent(given, made, ec) || ec)
+                    return;  // another file than the one the link opens
+            }
+            const bool gone = std::filesystem::remove(made, ec);
+            writtenFiles::removed(name, gone);  // the file of the link: its number may go to another file next
+            return;
+        }
+    }
+    deleteFile(name);
+}
+
 void MatroskaMuxer::openDstFile()
 {
     m_fileName = m_origFileName;
@@ -2161,7 +2210,7 @@ void MatroskaMuxer::openDstFile()
         THROW(ERR_CANT_CREATE_FILE, "Can't create output file " << m_fileName)
     m_file.close();
     if (!existedBeforeProbe)
-        deleteFile(m_fileName);
+        removeProbeFile(m_fileName);
 
     m_headerWritten = false;
 }
@@ -2180,7 +2229,7 @@ void MatroskaMuxer::openDestination()
 
     // 2. Write Segment header with unknown size (patched at close time)
     uint8_t segBuf[16];
-    int pos = ebml_write_id(segBuf, MATROSKA_ID_SEGMENT);
+    int pos = ebml_write_id(segBuf, kIdSegment);
     writeToFile(segBuf, pos);
     m_segmentSizePos = m_file.pos();
     pos = ebml_write_unknown_size(segBuf, 8);
@@ -2227,32 +2276,31 @@ void MatroskaMuxer::refreshTrackFromReader(MkvTrackInfo& track)
     // A_EAC3 with the 7.1 of that part while it holds the 5.1 AC-3 core, as TrueHD with down-to-ac3 is declared A_AC3.
     if (const auto ac3 = dynamic_cast<AC3StreamReader*>(track.codecReader); ac3 && ac3->getDownconvertToAC3())
     {
-        if (track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_EAC3)
-            track.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_AC3;
+        if (track.matroskaCodecID == kCodecA_EAC3)
+            track.matroskaCodecID = kCodecA_AC3;
     }
-    else if (ac3 && track.ac3CoreOfStream < 0 && track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_AC3 &&
-             ac3->carriesEac3())
-        track.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_EAC3;
+    else if (ac3 && track.ac3CoreOfStream < 0 && track.matroskaCodecID == kCodecA_AC3 && ac3->carriesEac3())
+        track.matroskaCodecID = kCodecA_EAC3;
     // Three formats were labelled as their bigger relatives, because one reader serves both: MPEG-1 video as
     // V_MPEG2, MLP that is not TrueHD as A_TRUEHD, and DTS Express as plain DTS. Matroska names each on its own,
     // and a player that trusts the label decodes the wrong thing. What a stream is, is known once its header is
     // read.
     if (const auto m2v = dynamic_cast<MPEG2StreamReader*>(track.codecReader);
-        m2v && track.matroskaCodecID == MATROSKA_CODEC_ID_VIDEO_MPEG2 && m2v->isMpeg1())
-        track.matroskaCodecID = MATROSKA_CODEC_ID_VIDEO_MPEG1;
+        m2v && track.matroskaCodecID == kCodecV_MPEG2 && m2v->isMpeg1())
+        track.matroskaCodecID = kCodecV_MPEG1;
     if (const auto mlp = dynamic_cast<MLPStreamReader*>(track.codecReader);
-        mlp && track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_TRUEHD && mlp->m_subType == MlpSubType::stMLP)
-        track.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_MLP;
+        mlp && track.matroskaCodecID == kCodecA_TRUEHD && mlp->subType == TrueHdSubType::MLP)
+        track.matroskaCodecID = kCodecA_MLP;
     if (const auto dts = dynamic_cast<DTSStreamReader*>(track.codecReader);
-        dts && track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_DTS &&
+        dts && track.matroskaCodecID == kCodecA_DTS &&
         dts->getDTSHDMode() == DTSStreamReader::DTSHD_SUBTYPE::DTS_SUBTYPE_EXPRESS)
-        track.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_DTS_EXPRESS;
+        track.matroskaCodecID = kCodecA_DTS_EXPRESS;
     // MPEG audio is one reader for three layers, and Matroska names each: an MP2 track was
     // declared A_MPEG/L3. The layer is known once a frame has been read.
     if (const auto mpa = dynamic_cast<MpegAudioStreamReader*>(track.codecReader); mpa && mpa->getLayer() >= 1)
         track.matroskaCodecID = mpa->getLayer() == 1   ? "A_MPEG/L1"
                                 : mpa->getLayer() == 2 ? "A_MPEG/L2"
-                                                       : MATROSKA_CODEC_ID_AUDIO_MPEG_L3;
+                                                       : kCodecA_MPEG_L3;
 
     if (track.trackType == 1)  // video
     {
@@ -2312,14 +2360,14 @@ void MatroskaMuxer::refreshTrackFromReader(MkvTrackInfo& track)
         // of the independent one, so the track header said 6 while the audio decodes as 7.1. The same two
         // channels are added wherever the listing and the transport stream descriptor name the track 7.1.
         if (const auto ac3 = dynamic_cast<AC3StreamReader*>(track.codecReader);
-            ac3 && track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_EAC3 && ac3->hasExtChannels())
+            ac3 && track.matroskaCodecID == kCodecA_EAC3 && ac3->hasExtChannels())
             track.channels = ac3->getChannels() + 2;
         const auto lpcmReader = dynamic_cast<LPCMStreamReader*>(track.codecReader);
         if (lpcmReader)
         {
             track.bitDepth = lpcmReader->keptBits();
             if (lpcmReader->keptFloat())
-                track.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_PCM_FLOAT;
+                track.matroskaCodecID = kCodecA_PCM_FLOAT_IEEE;
         }
         // BitDepth for the lossless codecs whose readers know it: FLAC from its STREAMINFO, DTS-HD from its
         // extension. It was written for LPCM alone.
@@ -2373,7 +2421,7 @@ void MatroskaMuxer::refreshTrackFromReader(MkvTrackInfo& track)
 // The AC-3 core of a TrueHD track, as a track of its own (refreshTrackProperties). False when the track has none.
 bool MatroskaMuxer::makeAc3CoreTrack(const int streamIdx, MkvTrackInfo& track, MkvTrackInfo& core)
 {
-    if (track.trackType != 2 || track.matroskaCodecID != MATROSKA_CODEC_ID_AUDIO_TRUEHD || track.dropAc3Core)
+    if (track.trackType != 2 || track.matroskaCodecID != kCodecA_TRUEHD || track.dropAc3Core)
         return false;
     // isTrueHD means "AC-3 core plus lossless", the disc arrangement. A TrueHD track read out
     // of a Matroska file has no core, and down-to-ac3 has already turned the whole thing into
@@ -2405,7 +2453,7 @@ bool MatroskaMuxer::makeAc3CoreTrack(const int streamIdx, MkvTrackInfo& track, M
     core.streamIndex = AC3_CORE_STREAM_BASE + streamIdx;
     core.codecReader = track.codecReader;
     core.codecID = CODEC_A_AC3;
-    core.matroskaCodecID = MATROSKA_CODEC_ID_AUDIO_AC3;
+    core.matroskaCodecID = kCodecA_AC3;
     core.trackType = 2;
     core.language = track.language;
     // The rate and channel count read from an AC-3 family reader a few lines above describe the
@@ -2458,7 +2506,7 @@ void MatroskaMuxer::refreshTrackProperties()
                 const size_t len = mapping[i + 2] & 0x7F;  // these small elements have a one byte size
                 if (!(mapping[i + 2] & 0x80) || i + 3 + len > mapping.size())
                     break;
-                if (id == MATROSKA_ID_BLOCKADDIDTYPE)
+                if (id == kIdBlockAddIDType)
                     for (size_t k = 0; k < len; ++k) type = type << 8 | mapping[i + 3 + k];
                 i += 3 + len;
             }
@@ -2651,6 +2699,14 @@ void MatroskaMuxer::refreshTrackProperties()
                "folded into one track and this file carries no Dolby Vision. The base layer is the larger "
                "picture and belongs first. Swap the two video lines and the pair is folded as it should be.");
 
+    // ** A DOLBY VISION TRACK WITH NO FALLBACK IS SAID IN MATROSKA TOO, ** once, as on every other output: it was
+    // said for a transport stream and a disc only. Every video track but an enhancement layer, folded into its base
+    // or named one by its RPU.
+    for (const auto& [streamIdx, track] : m_tracks)
+        if (const auto hevc = dynamic_cast<HEVCStreamReader*>(track.codecReader);
+            hevc != nullptr && track.trackType == 1 && track.foldedIntoStream < 0)
+            hevc->warnIfDvTrackHasNoFallback();
+
     // --dv-profile=8.1 with nothing to convert used to be accepted in silence. There is only ever
     // something to convert when a dual layer source has been folded into one track, so if no fold
     // happened the option did nothing at all and the file came out exactly as profile 7 would have
@@ -2742,7 +2798,7 @@ void MatroskaMuxer::writeDeferredHeader()
     // openDstFile could not tell. Still before the file is created.
     if (m_webm)
         for (const auto& [index, track] : m_tracks)
-            if (track.trackType == MKV_TRACK_TYPE_SUBTITLE && track.matroskaCodecID != MATROSKA_CODEC_ID_SRT &&
+            if (track.trackType == MKV_TRACK_TYPE_SUBTITLE && track.matroskaCodecID != kCodecS_TEXT_UTF8 &&
                 !isWebmVttText(track.matroskaCodecID))
                 THROW(ERR_USAGE,
                       "A WebM file holds subtitles as text only, and this one is drawn into pictures. "
@@ -2823,12 +2879,7 @@ void MatroskaMuxer::writeDeferredHeader()
     // not go looking for them later.
     if (isSplitting())
     {
-        m_allChapters = m_chapters;
-        m_allChapterInfo = m_chapterInfo;
-        for (const double seconds : m_chapters)
-            if (seconds > 0.0)
-                m_chapterSplitPts.push_back(static_cast<int64_t>(seconds * INTERNAL_PTS_FREQ));
-        std::sort(m_chapterSplitPts.begin(), m_chapterSplitPts.end());
+        takeChapterSplits();
         // The lowest numbered video track, or audio track when there is no video, or the lowest numbered track. A
         // subtitle track first in the meta decided the split of a sound-only output, so parts were cut where a
         // subtitle began, and a part could be as long as the gap between two subtitles.
@@ -2885,8 +2936,7 @@ bool readEbmlNumber(const std::vector<uint8_t>& d, size_t& at, const size_t end,
 // ChapterTrack
 bool isChapterMaster(const uint32_t id)
 {
-    return id == MATROSKA_ID_EDITIONENTRY || id == MATROSKA_ID_CHAPTERATOM || id == 0x80 || id == 0x6944 ||
-           id == 0x6911 || id == 0x8F;
+    return id == kIdEditionEntry || id == kIdChapterAtom || id == 0x80 || id == 0x6944 || id == 0x6911 || id == 0x8F;
 }
 
 std::vector<EbmlNode> parseEbml(const std::vector<uint8_t>& d, size_t at, const size_t end)
@@ -2942,65 +2992,100 @@ void setUint(EbmlNode& n, const uint64_t v)
     for (int i = bytes - 1; i >= 0; --i) n.body.push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
 
+// A chapter time in ns. In a damaged file it can be too large to be reckoned with: it is cut to one that is not.
+int64_t chapterNs(const std::vector<uint8_t>& body)
+{
+    static constexpr int64_t LARGEST = INT64_MAX / 4;
+    return std::clamp(static_cast<int64_t>(uintOf(body)), -LARGEST, LARGEST);
+}
+
 int64_t atomStart(const EbmlNode& atom)
 {
     for (const EbmlNode& c : atom.children)
-        if (c.id == MATROSKA_ID_CHAPTERTIMESTART)
-            return static_cast<int64_t>(uintOf(c.body));
+        if (c.id == kIdChapterTimeStart)
+            return chapterNs(c.body);
     return 0;
 }
 
-// The atoms of one level that fall into [winStart, winEnd) of the source's clock, moved so that origin is 0. With
-// keepPlaying, the last atom that starts at or before winStart is kept as well, starting at winStart: the chapter
-// playing where a cut begins, as MuxerManager::readSourceChapters keeps it. An end is clipped to the window; where
-// nothing of an atom is left it is dropped, and an ordered edition, which needs every end, drops it altogether.
-void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t winStart, const int64_t winEnd,
-               const bool keepPlaying, const bool ordered, const int64_t slack)
+// What moveAtoms keeps of the source's chapters, on the source's clock in ns
+struct AtomWindow
+{
+    int64_t origin;  // this time is 0 in the output
+    int64_t start;   // the window
+    int64_t end;
+    int64_t playingUntil;  // the last atom up to here is the one playing where a cut begins; INT64_MIN: none is
+    int64_t startSlack;    // how much before the start an atom still belongs to the window
+    int64_t endSlack;      // and how much before the end one belongs to the next window
+    bool atStart;          // an atom less than startSlack after the origin is at the origin
+};
+
+// The times of all atoms, those inside others too
+void atomStarts(const std::vector<EbmlNode>& nodes, std::vector<int64_t>& starts)
+{
+    for (const EbmlNode& n : nodes)
+        if (n.id == kIdChapterAtom)
+        {
+            starts.push_back(atomStart(n));
+            atomStarts(n.children, starts);
+        }
+}
+
+// The atoms of one level that fall into the window, moved so that its origin is 0. Where a cut begins, the last atom
+// that starts at or before the cut is kept as well, at the start: the chapter playing there, as
+// MuxerManager::readSourceChapters keeps it. An end is clipped to the window; where nothing of an atom is left it is
+// dropped, and an ordered edition, which needs every end, drops it altogether.
+void moveAtoms(std::vector<EbmlNode>& nodes, const AtomWindow& w, const bool ordered)
 {
     // The chapter playing at the cut, and apart from it the hidden one in effect there: a hidden chapter is not what a
     // player shows, so it must not take the place of the one it does
     const auto hidden = [](const EbmlNode& atom)
     {
         for (const EbmlNode& c : atom.children)
-            if (c.id == MATROSKA_ID_CHAPTERFLAGHIDDEN)
+            if (c.id == kIdChapterFlagHidden)
                 return uintOf(c.body) != 0;
         return false;
     };
     int playing = -1, playingHidden = -1;
+    const bool keepPlaying = w.playingUntil != INT64_MIN;
     if (keepPlaying)
         for (int i = 0; i < static_cast<int>(nodes.size()); ++i)
         {
-            if (nodes[i].id != MATROSKA_ID_CHAPTERATOM || atomStart(nodes[i]) > winStart)
+            if (nodes[i].id != kIdChapterAtom || atomStart(nodes[i]) > w.playingUntil)
                 continue;
             int& which = hidden(nodes[i]) ? playingHidden : playing;
             if (which < 0 || atomStart(nodes[i]) >= atomStart(nodes[which]))
                 which = i;
         }
     std::vector<EbmlNode> kept;
+    bool oneAtStart = false;
     for (int i = 0; i < static_cast<int>(nodes.size()); ++i)
     {
         EbmlNode& n = nodes[i];
-        if (n.id != MATROSKA_ID_CHAPTERATOM)
+        if (n.id != kIdChapterAtom)
         {
             kept.push_back(std::move(n));
             continue;
         }
         const int64_t start = atomStart(n);
-        const bool inside =
-            keepPlaying ? start > winStart && start < winEnd : start >= winStart - slack && start < winEnd - slack;
+        const bool inside = keepPlaying ? start > w.playingUntil && start < w.end
+                                        : start >= w.start - w.startSlack && start < w.end - w.endSlack;
         if (!inside && i != playing && i != playingHidden)
             continue;
         // The chapter playing where the cut begins opens the output, which may begin before the cut
-        const int64_t newStart = i == playing || i == playingHidden ? 0 : (std::max)(start, winStart) - origin;
+        int64_t newStart =
+            i == playing || i == playingHidden ? 0 : (std::max)(int64_t{0}, (std::max)(start, w.start) - w.origin);
+        if (w.atStart && newStart < w.startSlack && !oneAtStart)
+            newStart = 0;
+        oneAtStart = oneAtStart || newStart == 0;
         bool drop = false;
         std::vector<EbmlNode> children;
         for (EbmlNode& c : n.children)
         {
-            if (c.id == MATROSKA_ID_CHAPTERTIMESTART)
+            if (c.id == kIdChapterTimeStart)
                 setUint(c, static_cast<uint64_t>((std::max)(int64_t{0}, newStart)));
-            else if (c.id == MATROSKA_ID_CHAPTERTIMEEND)
+            else if (c.id == kIdChapterTimeEnd)
             {
-                const int64_t end = (std::min)(static_cast<int64_t>(uintOf(c.body)), winEnd) - origin;
+                const int64_t end = (std::min)(chapterNs(c.body), w.end) - w.origin;
                 if (end <= newStart)
                 {
                     drop = ordered;
@@ -3013,7 +3098,7 @@ void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t
         if (drop)
             continue;
         n.children = std::move(children);
-        moveAtoms(n.children, origin, winStart, winEnd, keepPlaying, ordered, slack);
+        moveAtoms(n.children, w, ordered);
         kept.push_back(std::move(n));
     }
     nodes = std::move(kept);
@@ -3032,21 +3117,21 @@ void MatroskaMuxer::setSourceChapterTree(const std::vector<uint8_t>& chapters, c
     {
         for (const EbmlNode& n : nodes)
         {
-            if (n.id == MATROSKA_ID_CHAPTERATOM)
+            if (n.id == kIdChapterAtom)
             {
                 if (depth > 0)
                     hiddenOrNested = true;
                 // A disabled chapter too: the flat list leaves it out, and the tree keeps it with its flag.
                 for (const EbmlNode& c : n.children)
-                    if ((c.id == MATROSKA_ID_CHAPTERFLAGHIDDEN && uintOf(c.body) != 0) ||
-                        (c.id == MATROSKA_ID_CHAPTERFLAGENABLED && uintOf(c.body) == 0))
+                    if ((c.id == kIdChapterFlagHidden && uintOf(c.body) != 0) ||
+                        (c.id == kIdChapterFlagEnabled && uintOf(c.body) == 0))
                         hiddenOrNested = true;
                 look(n.children, depth + 1);
             }
         }
     };
     for (const EbmlNode& e : editions)
-        if (e.id == MATROSKA_ID_EDITIONENTRY)
+        if (e.id == kIdEditionEntry)
         {
             ++editionCount;
             look(e.children, 0);
@@ -3060,11 +3145,39 @@ void MatroskaMuxer::setSourceChapterTree(const std::vector<uint8_t>& chapters, c
     }
 }
 
+// The times of the chapters without the pauses that are closed. A chapter of another file (ChapterSegmentUUID) keeps
+// its times, which are those of that file. The checksum an edition may carry is not right any more, and is left out.
+static void placeAtoms(std::vector<EbmlNode>& nodes, const ClosedPauses& pauses)
+{
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const EbmlNode& n) { return n.id == 0xBF; }),
+                nodes.end());
+    for (EbmlNode& n : nodes)
+    {
+        if (n.id == kIdChapterAtom &&
+            std::any_of(n.children.begin(), n.children.end(), [](const EbmlNode& c) { return c.id == 0x6E67; }))
+            continue;
+        if (n.id == kIdChapterTimeStart || n.id == kIdChapterTimeEnd)
+            setUint(n, static_cast<uint64_t>(pauses.placed(static_cast<int64_t>(uintOf(n.body)))));
+        else if (n.id == kIdEditionEntry || n.id == kIdChapterAtom)
+            placeAtoms(n.children, pauses);
+    }
+}
+
 void MatroskaMuxer::setCutOrigin(const int64_t before)
 {
-    const double seconds = static_cast<double>(before) / static_cast<double>(INTERNAL_PTS_FREQ);
-    const auto ns = static_cast<int64_t>(seconds * 1e9 + 0.5);
+    m_originBeforeSec = static_cast<double>(before) / static_cast<double>(INTERNAL_PTS_FREQ);
+    m_treeOriginBeforeNs = static_cast<int64_t>(m_originBeforeSec * 1e9 + 0.5);
+    moveByCutOrigin();
+}
+
+void MatroskaMuxer::moveByCutOrigin()
+{
+    const double seconds = m_originBeforeSec;
+    const int64_t ns = m_treeOriginBeforeNs;
     for (double& start : m_chapters)
+        if (start > 0)
+            start += seconds;
+    for (double& start : m_chaptersAsGiven)
         if (start > 0)
             start += seconds;
     for (AVChapter& chapter : m_chapterInfo)
@@ -3074,7 +3187,80 @@ void MatroskaMuxer::setCutOrigin(const int64_t before)
         if (chapter.end >= 0)
             chapter.end += ns;
     }
-    m_treeOriginBeforeNs = ns;
+}
+
+// A split output's chapters, and where --split-chapters starts a part
+void MatroskaMuxer::takeChapterSplits()
+{
+    m_allChapters = m_chapters;
+    m_allChapterInfo = m_chapterInfo;
+    // (counted anew, as in TSMuxer::placeChapters)
+    const int64_t waiting = chapterWaitedFor(m_chapterGiven, m_nextChapterSplit, INTERNAL_PTS_FREQ);
+    takeSplitChapters(m_chapters, m_chaptersAsGiven.empty() ? m_chapters : m_chaptersAsGiven, INTERNAL_PTS_FREQ,
+                      m_chapterSplitPts, m_chapterGiven);
+    m_nextChapterSplit = nextChapterToSplit(m_chapterSplitPts, m_chapterGiven, m_chaptersSplit, m_chaptersPassed,
+                                            waiting, INTERNAL_PTS_FREQ);
+    const int64_t slack = splitSlack();
+    if (!m_pauses.empty())
+        for (int64_t& chapter : m_chapterSplitPts)
+            if (chapter > 2 * slack)
+                chapter -= slack;
+}
+
+// The parts of a split take the list as they are finished (writePartChapters); another output has it written again when
+// it is (rewriteChapters)
+void MatroskaMuxer::placeChapters(const std::vector<double>& chapters, const std::vector<double>& asGiven,
+                                  const std::vector<AVChapter>& info, const ClosedPauses& pauses)
+{
+    m_pauses = pauses;
+    m_chaptersPlaced = true;
+    m_chapters = chapters;
+    m_chaptersAsGiven = asGiven;
+    m_chapterInfo = info;
+    moveByCutOrigin();
+    if (m_partNum > 0)
+        takeChapterSplits();
+}
+
+// The chapters were written in front of the clusters, where a player finds them at once, before the pauses that are
+// closed were known. The list is written again in its place, with a Void behind it where it is shorter, and behind the
+// clusters only where it has become longer.
+void MatroskaMuxer::rewriteChapters()
+{
+    m_chaptersElement.clear();
+    m_chaptersHeld = true;
+    writeChapters();
+    m_chaptersHeld = false;
+    const int64_t room = m_chaptersPos > 0 ? m_chaptersSize : 0;
+    // A Void has two bytes at least: where one is left over, the size of the element is written one byte longer
+    constexpr int ID_BYTES = 4;
+    if (static_cast<int64_t>(m_chaptersElement.size()) + 1 == room)
+    {
+        int sizeBytes = 1;
+        while ((m_chaptersElement[ID_BYTES] & (0x80 >> (sizeBytes - 1))) == 0) ++sizeBytes;
+        uint8_t longer[8];
+        ebml_write_size_fixed(longer, m_chaptersElement.size() - ID_BYTES - sizeBytes, sizeBytes + 1);
+        m_chaptersElement.insert(m_chaptersElement.begin() + ID_BYTES, 0);
+        std::copy(longer, longer + sizeBytes + 1, m_chaptersElement.begin() + ID_BYTES);
+    }
+    const auto size = static_cast<int64_t>(m_chaptersElement.size());
+    const int64_t end = m_file.pos();
+    const bool fits = size > 0 && (size == room || size + 2 <= room);
+    if (room > 0)
+    {
+        m_file.seek(m_chaptersPos + m_segmentStartPos);
+        if (fits)
+            writeToFile(m_chaptersElement);
+        if (!fits || size < room)
+            writeVoidExact(fits ? room - size : room);
+        m_file.seek(end);
+    }
+    if (fits)
+        return;
+    m_chaptersPos = size > 0 ? end - m_segmentStartPos : 0;
+    m_chaptersSize = size;
+    if (size > 0)
+        writeToFile(m_chaptersElement);
 }
 
 // Every edition of the source, moved: for the whole output by the cut, for a part of a split to that part. The UIDs,
@@ -3083,6 +3269,8 @@ void MatroskaMuxer::setCutOrigin(const int64_t before)
 bool MatroskaMuxer::writeChapterTree()
 {
     std::vector<EbmlNode> editions = parseEbml(m_sourceChapterTree, 0, m_sourceChapterTree.size());
+    if (!m_pauses.empty())
+        placeAtoms(editions, m_pauses);
     // The output begins at its first picture, m_treeOriginBeforeNs before the cut with --cut-pictures=cover
     const int64_t fileStart = m_treeCutStartNs - m_treeOriginBeforeNs;
     int64_t origin = fileStart, winStart = m_treeCutStartNs, winEnd = m_treeCutEndNs;
@@ -3090,16 +3278,20 @@ bool MatroskaMuxer::writeChapterTree()
     if (m_writingPart)
     {
         origin = fileStart + static_cast<int64_t>(m_partStartSec * 1e9 + 0.5);
-        winStart = (std::max)(origin, m_treeCutStartNs);
+        winStart = (std::max)(fileStart + static_cast<int64_t>(m_partFromSec * 1e9 + 0.5), m_treeCutStartNs);
         winEnd = m_partEndSec >= 1e299
                      ? m_treeCutEndNs
                      : (std::min)(m_treeCutEndNs, fileStart + static_cast<int64_t>(m_partEndSec * 1e9 + 0.5));
         keepPlaying = false;
     }
+    AtomWindow window{origin, winStart, winEnd, INT64_MIN, m_partFromSlack, chapterSlack(), !m_pauses.empty()};
+    if (!m_writingPart || m_partFromSlack < 0)
+        window.startSlack = window.endSlack;
+    window.atStart = window.atStart && m_writingPart;
     std::vector<EbmlNode> kept;
     for (EbmlNode& e : editions)
     {
-        if (e.id != MATROSKA_ID_EDITIONENTRY)
+        if (e.id != kIdEditionEntry)
             continue;
         bool ordered = false;
         std::vector<EbmlNode> children;
@@ -3107,28 +3299,41 @@ bool MatroskaMuxer::writeChapterTree()
         {
             if (c.id == 0x45BD)  // EditionFlagHidden
                 continue;
-            if (c.id == MATROSKA_ID_EDITIONFLAGORDERED && uintOf(c.body) != 0)
+            if (c.id == kIdEditionFlagOrdered && uintOf(c.body) != 0)
                 ordered = true;
             children.push_back(std::move(c));
         }
         e.children = std::move(children);
-        moveAtoms(e.children, origin, winStart, winEnd, keepPlaying, ordered, 500000);
-        if (std::any_of(e.children.begin(), e.children.end(),
-                        [](const EbmlNode& c) { return c.id == MATROSKA_ID_CHAPTERATOM; }))
+        if (keepPlaying)
+        {
+            std::vector<int64_t> starts;
+            atomStarts(e.children, starts);
+            window.playingUntil = m_pauses.playingUntil(winStart, starts);
+        }
+        moveAtoms(e.children, window, ordered);
+        if (std::any_of(e.children.begin(), e.children.end(), [](const EbmlNode& c) { return c.id == kIdChapterAtom; }))
             kept.push_back(std::move(e));
     }
     if (kept.empty())
         return false;
     std::vector<uint8_t> body;
     writeEbml(kept, body);
-    uint8_t hdr[16];
-    const int h = ebml_write_master_open(hdr, MATROSKA_ID_CHAPTERS, body.size() + CRC_ELEMENT_BYTES);
-    m_chaptersPos = m_file.pos() - m_segmentStartPos;
-    writeToFile(hdr, h);
-    beginCrc();
-    writeToFile(body.data(), static_cast<int>(body.size()));
-    endCrc();
+    putChapters(body);
     return true;
+}
+
+void MatroskaMuxer::putChapters(const std::vector<uint8_t>& body)
+{
+    uint8_t hdr[16 + CRC_ELEMENT_BYTES];
+    const int h = ebml_write_master_open(hdr, kIdChapters, body.size() + CRC_ELEMENT_BYTES);
+    putCrcElement(hdr + h, static_cast<uint32_t>(crc32(0L, body.data(), static_cast<uInt>(body.size()))));
+    m_chaptersElement.assign(hdr, hdr + h + CRC_ELEMENT_BYTES);
+    m_chaptersElement.insert(m_chaptersElement.end(), body.begin(), body.end());
+    if (m_chaptersHeld)
+        return;
+    m_chaptersPos = m_file.pos() - m_segmentStartPos;
+    m_chaptersSize = static_cast<int64_t>(m_chaptersElement.size());
+    writeToFile(m_chaptersElement);
 }
 
 // A Blu-ray playlist carries a couple of hundred chapter marks and an MKV source carries its own,
@@ -3142,14 +3347,16 @@ void MatroskaMuxer::writeChapters()
     {
         if (m_sourceEditions.chapters.empty())
             return;
-        uint8_t hdr[16];
-        const int h =
-            ebml_write_master_open(hdr, MATROSKA_ID_CHAPTERS, m_sourceEditions.chapters.size() + CRC_ELEMENT_BYTES);
-        m_chaptersPos = m_file.pos() - m_segmentStartPos;
-        writeToFile(hdr, h);
-        beginCrc();
-        writeToFile(m_sourceEditions.chapters.data(), static_cast<int>(m_sourceEditions.chapters.size()));
-        endCrc();
+        if (m_pauses.empty())
+        {
+            putChapters(m_sourceEditions.chapters);
+            return;
+        }
+        std::vector<EbmlNode> editions = parseEbml(m_sourceEditions.chapters, 0, m_sourceEditions.chapters.size());
+        placeAtoms(editions, m_pauses);
+        std::vector<uint8_t> body;
+        writeEbml(editions, body);
+        putChapters(body);
         return;
     }
     // Every edition of a Matroska source, its hidden and nested chapters with them. Not for WebM, which has no
@@ -3210,33 +3417,32 @@ void MatroskaMuxer::writeChapters()
             // Sized from the strings rather than fixed, because a source title has no length limit.
             std::vector<uint8_t> display(title.size() + lang.size() + tag.size() + 64);
             int d = 0;
-            d += ebml_write_string(display.data() + d, MATROSKA_ID_CHAPSTRING, title);
-            d += ebml_write_string(display.data() + d, MATROSKA_ID_CHAPTERLANGUAGE, lang);
+            d += ebml_write_string(display.data() + d, kIdChapString, title);
+            d += ebml_write_string(display.data() + d, kIdChapLanguage, lang);
             if (!tag.empty() && !m_webm)  // not a WebM element
-                d += ebml_write_string(display.data() + d, MATROSKA_ID_CHAPLANGUAGEBCP47, tag);
+                d += ebml_write_string(display.data() + d, kIdChapLanguageBCP47, tag);
             uint8_t dispHdr[16];
-            const int dh = ebml_write_master_open(dispHdr, MATROSKA_ID_CHAPTERDISPLAY, d);
+            const int dh = ebml_write_master_open(dispHdr, kIdChapterDisplay, d);
             displays.insert(displays.end(), dispHdr, dispHdr + dh);
             displays.insert(displays.end(), display.begin(), display.begin() + d);
         }
 
         std::vector<uint8_t> atom(64);
         int p = 0;
-        p += ebml_write_uint(atom.data() + p, MATROSKA_ID_CHAPTERUID, ++uid);
-        p += ebml_write_uint(atom.data() + p, MATROSKA_ID_CHAPTERTIMESTART,
-                             static_cast<uint64_t>(startSec * 1000000000.0 + 0.5));
+        p += ebml_write_uint(atom.data() + p, kIdChapterUID, ++uid);
+        p +=
+            ebml_write_uint(atom.data() + p, kIdChapterTimeStart, static_cast<uint64_t>(startSec * 1000000000.0 + 0.5));
         // The end the source gave, which was dropped. Optional for chapters that are not ordered (RFC 9559, 20.2.2).
         if (index < m_chapterInfo.size() &&
             m_chapterInfo[index].end > static_cast<int64_t>(startSec * 1000000000.0 + 0.5))
-            p += ebml_write_uint(atom.data() + p, MATROSKA_ID_CHAPTERTIMEEND,
-                                 static_cast<uint64_t>(m_chapterInfo[index].end));
+            p += ebml_write_uint(atom.data() + p, kIdChapterTimeEnd, static_cast<uint64_t>(m_chapterInfo[index].end));
         if (!m_webm)  // not a WebM element
-            p += ebml_write_uint(atom.data() + p, MATROSKA_ID_CHAPTERFLAGHIDDEN, 0);
+            p += ebml_write_uint(atom.data() + p, kIdChapterFlagHidden, 0);
         atom.resize(p);
         atom.insert(atom.end(), displays.begin(), displays.end());
 
         uint8_t hdr[16];
-        const int h = ebml_write_master_open(hdr, MATROSKA_ID_CHAPTERATOM, atom.size());
+        const int h = ebml_write_master_open(hdr, kIdChapterAtom, atom.size());
         atoms.insert(atoms.end(), hdr, hdr + h);
         atoms.insert(atoms.end(), atom.begin(), atom.end());
     }
@@ -3248,24 +3454,19 @@ void MatroskaMuxer::writeChapters()
     int e = 0;
     if (!m_webm)  // neither is a WebM element
     {
-        e += ebml_write_uint(ed + e, MATROSKA_ID_EDITIONUID, 0x0EDU);
+        e += ebml_write_uint(ed + e, kIdEditionUID, 0x0EDU);
         // No EditionFlagHidden: RFC 9559 does not define it (0x45BD is not in its element list).
-        e += ebml_write_uint(ed + e, MATROSKA_ID_EDITIONFLAGDEFAULT, 1);
+        e += ebml_write_uint(ed + e, kIdEditionFlagDefault, 1);
     }
     edition.insert(edition.end(), ed, ed + e);
     edition.insert(edition.end(), atoms.begin(), atoms.end());
 
     uint8_t hdr[16];
-    int h = ebml_write_master_open(hdr, MATROSKA_ID_EDITIONENTRY, edition.size());
+    const int h = ebml_write_master_open(hdr, kIdEditionEntry, edition.size());
     std::vector<uint8_t> chapters(hdr, hdr + h);
     chapters.insert(chapters.end(), edition.begin(), edition.end());
 
-    h = ebml_write_master_open(hdr, MATROSKA_ID_CHAPTERS, chapters.size() + CRC_ELEMENT_BYTES);
-    m_chaptersPos = m_file.pos() - m_segmentStartPos;
-    writeToFile(hdr, h);
-    beginCrc();
-    writeToFile(chapters.data(), static_cast<int>(chapters.size()));
-    endCrc();
+    putChapters(chapters);
 }
 
 // How many tracks have to deliver a packet before the header can be written. Subtitle tracks do
@@ -3337,21 +3538,21 @@ void MatroskaMuxer::replayBufferedPackets()
     if (!hasVideo && m_owner != nullptr)
         minPts = (std::min)(minPts, (std::max)(int64_t{0}, m_owner->getCutStart()));
 
-    m_firstTimecode = minPts;
+    m_firstTimecode = m_outputStart = minPts;
     m_firstTimecodeSet = true;
 
     // Replay all buffered packets through the normal mux path
     for (auto& pkt : m_preHeaderPackets)
     {
-        AVPacket tmpPacket;
-        tmpPacket.stream_index = pkt.stream_index;
-        tmpPacket.pts = pkt.pts;
-        tmpPacket.dts = pkt.dts;
-        tmpPacket.flags = pkt.flags;
-        tmpPacket.duration = pkt.duration;
+        MediaPacket tmpPacket;
+        tmpPacket.trackNo = pkt.stream_index;
+        tmpPacket.presentTime = pkt.pts;
+        tmpPacket.decodeTime = pkt.dts;
+        tmpPacket.packetFlags = pkt.flags;
+        tmpPacket.shownDuration = pkt.duration;
         tmpPacket.addedBytes = pkt.addedBytes;
-        tmpPacket.data = pkt.data.data();
-        tmpPacket.size = static_cast<int>(pkt.data.size());
+        tmpPacket.payload = pkt.data.data();
+        tmpPacket.payloadSize = static_cast<int>(pkt.data.size());
         muxPacketInternal(tmpPacket);
     }
     m_preHeaderPackets.clear();
@@ -3385,7 +3586,7 @@ int64_t MatroskaMuxer::startCluster(int64_t timecodeMs)
 
     // Write ClusterTimecode into buffer
     uint8_t buf[16];
-    const int len = ebml_write_uint(buf, MATROSKA_ID_CLUSTERTIMECODE, static_cast<uint64_t>(timecodeMs));
+    const int len = ebml_write_uint(buf, kIdTimestamp, static_cast<uint64_t>(timecodeMs));
     m_clusterBuf.insert(m_clusterBuf.end(), buf, buf + len);
     m_clusterDataSize += len;
     return shift;
@@ -3430,12 +3631,12 @@ std::vector<uint8_t> MatroskaMuxer::convertAV1ToLowOverhead(const uint8_t* data,
             break;
 
         // Find the start of the NEXT start code to determine current OBU's boundary
-        uint8_t* nextStartCode = NALUnit::findNALWithStartCode(curObu, dataEnd, true);
+        uint8_t* nextStartCode = NALUnit::findNALWithStartCode(curObu, dataEnd, false);
 
-        // OBU payload runs from curObu+hdrLen to nextStartCode
-        // Trim trailing zero bytes (they're part of the start code prefix, not the OBU)
-        uint8_t* obuPayloadEnd = nextStartCode;
-        while (obuPayloadEnd > curObu + hdrLen && obuPayloadEnd[-1] == 0) obuPayloadEnd--;
+        // OBU payload runs from curObu+hdrLen to nextStartCode, 00 00 01: the zero bytes in front of it are the OBU's
+        // own, as av1_start_codes_to_low_overhead reads them. They were taken off, and a picture whose OBU ends in
+        // zero bytes could not be decoded.
+        const uint8_t* const obuPayloadEnd = nextStartCode;
 
         const uint8_t* payload = curObu + hdrLen;
         const int payloadWithEPLen = static_cast<int>(obuPayloadEnd - payload);
@@ -3763,10 +3964,9 @@ void MatroskaMuxer::flushCluster()
         const int64_t delta = m_partMinRelMs;
         const int64_t newTc = m_clusterTimecodeMs - delta;
         uint8_t oldBuf[16], newBuf[16];
-        const int oldLen =
-            ebml_write_uint(oldBuf, MATROSKA_ID_CLUSTERTIMECODE, static_cast<uint64_t>(m_clusterTimecodeMs));
+        const int oldLen = ebml_write_uint(oldBuf, kIdTimestamp, static_cast<uint64_t>(m_clusterTimecodeMs));
         if (delta != INT64_MAX && delta > 0 && newTc >= 0 &&
-            ebml_write_uint(newBuf, MATROSKA_ID_CLUSTERTIMECODE, static_cast<uint64_t>(newTc)) == oldLen &&
+            ebml_write_uint(newBuf, kIdTimestamp, static_cast<uint64_t>(newTc)) == oldLen &&
             m_clusterBuf.size() >= static_cast<size_t>(CRC_ELEMENT_BYTES + oldLen) &&
             memcmp(m_clusterBuf.data() + CRC_ELEMENT_BYTES, oldBuf, oldLen) == 0)
         {
@@ -3781,7 +3981,7 @@ void MatroskaMuxer::flushCluster()
 
     // Write Cluster master element with known size
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, MATROSKA_ID_CLUSTER);
+    int hdrLen = ebml_write_id(header, kIdCluster);
     hdrLen += ebml_write_size(header + hdrLen, m_clusterBuf.size());
     writeToFile(header, hdrLen);
     if (m_clusterBuf.size() >= CRC_ELEMENT_BYTES)
@@ -3834,7 +4034,7 @@ void MatroskaMuxer::flushPendingFrame(MkvTrackInfo& track)
                            fieldMs);
                 writeBlock(track, second.data(), static_cast<int>(second.size()),
                            track.pendingPts + static_cast<int64_t>(llround(fieldInternal)),
-                           track.pendingFlags & ~AVPacket::IS_IFRAME, fieldMs);
+                           track.pendingFlags & ~MediaPacket::IS_IFRAME, fieldMs);
                 track.pendingFrameData.clear();
                 track.pendingAdded.clear();
                 track.hasPendingFrame = false;
@@ -3936,18 +4136,39 @@ void MatroskaMuxer::writeTextBlock(MkvTrackInfo& track, const uint8_t* data, int
                                    const int64_t duration, const std::vector<uint8_t>& additions)
 {
     // WebVTT in WebM: a block is the cue's identifier, its settings and its text, a line each before the text. Both
-    // are empty here.
+    // are empty here. A '<' of the text that opens no tag (a letter or '/' after it, and a '>' later on its line) is
+    // written "&lt;". WebVTT reads one before a digit as a timestamp tag: an "<00:00:01.500>" written in SRT or tx3g
+    // text timed the cue's karaoke. Before anything else it opens a tag, which took the text up to the next '>', or
+    // all the rest of the text where none came.
     std::vector<uint8_t> webVtt;
-    if (m_webm && track.matroskaCodecID == MATROSKA_CODEC_ID_SRT)
+    if (m_webm && track.matroskaCodecID == kCodecS_TEXT_UTF8)
     {
+        std::vector<bool> closed(static_cast<size_t>((std::max)(size, 0)));  // a '>' after this byte on its line
+        bool gt = false;
+        for (int i = size - 1; i >= 0; --i)
+        {
+            closed[static_cast<size_t>(i)] = gt;
+            if (data[i] == '\n' || data[i] == '\r')
+                gt = false;
+            else if (data[i] == '>')
+                gt = true;
+        }
         webVtt.assign({'\n', '\n'});
-        webVtt.insert(webVtt.end(), data, data + size);
+        for (int i = 0; i < size; ++i)
+        {
+            const auto next = static_cast<uint8_t>(i + 1 < size ? data[i + 1] | 0x20 : 0);
+            if (data[i] == '<' && (!closed[static_cast<size_t>(i)] ||
+                                   (!(next >= 'a' && next <= 'z') && !(i + 1 < size && data[i + 1] == '/'))))
+                webVtt.insert(webVtt.end(), {'&', 'l', 't', ';'});
+            else
+                webVtt.push_back(data[i]);
+        }
         data = webVtt.data();
         size = static_cast<int>(webVtt.size());
     }
     if (duration <= 0 && additions.empty())
     {
-        writeBlock(track, data, size, pts, AVPacket::IS_IFRAME);
+        writeBlock(track, data, size, pts, MediaPacket::IS_IFRAME);
         return;
     }
     // The start and the end on the same millisecond grid as every other block, so that the end
@@ -3978,21 +4199,19 @@ void MatroskaMuxer::writeTextBlock(MkvTrackInfo& track, const uint8_t* data, int
     const int trackNumLen = ebml_write_size(trackNumBuf, track.trackNumber);
     const int blockPayloadSize = trackNumLen + 2 + 1 + size;
     uint8_t blockHeader[16];
-    int blockHeaderLen = ebml_write_id(blockHeader, MATROSKA_ID_BLOCK);
+    int blockHeaderLen = ebml_write_id(blockHeader, kIdBlock);
     blockHeaderLen += ebml_write_size(blockHeader + blockHeaderLen, blockPayloadSize);
     uint8_t durationElement[16];
     const int durationLen =
-        durationMs > 0 ? ebml_write_uint(durationElement, MATROSKA_ID_BLOCKDURATION, static_cast<uint64_t>(durationMs))
-                       : 0;
+        durationMs > 0 ? ebml_write_uint(durationElement, kIdBlockDuration, static_cast<uint64_t>(durationMs)) : 0;
     uint8_t additionsHeader[16];
-    const int additionsHeaderLen =
-        additions.empty()
-            ? 0
-            : ebml_write_master_open(additionsHeader, MATROSKA_ID_BLOCKADDITIONS, static_cast<int>(additions.size()));
+    const int additionsHeaderLen = additions.empty() ? 0
+                                                     : ebml_write_master_open(additionsHeader, kIdBlockAdditions,
+                                                                              static_cast<int>(additions.size()));
     const int groupPayloadSize =
         blockHeaderLen + blockPayloadSize + durationLen + additionsHeaderLen + static_cast<int>(additions.size());
     uint8_t groupHeader[16];
-    int groupHeaderLen = ebml_write_id(groupHeader, MATROSKA_ID_BLOCKGROUP);
+    int groupHeaderLen = ebml_write_id(groupHeader, kIdBlockGroup);
     groupHeaderLen += ebml_write_size(groupHeader + groupHeaderLen, groupPayloadSize);
 
     m_clusterBuf.insert(m_clusterBuf.end(), groupHeader, groupHeader + groupHeaderLen);
@@ -4067,7 +4286,7 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
         // keyframe's, so a part started a frame early and its first picture showed at 42 ms instead of 0.
         const bool reorders =
             track.codecID != CODEC_V_VP8 && track.codecID != CODEC_V_VP9 && track.codecID != CODEC_V_AV1;
-        if (!m_startingPart && drivesSplit(track) && (pendingFlags & AVPacket::IS_IFRAME) && m_clusterOpen &&
+        if (!m_startingPart && drivesSplit(track) && (pendingFlags & MediaPacket::IS_IFRAME) && m_clusterOpen &&
             splitDue(pts))
             startNextPart(track, (std::min)(pts, track.hasPendingFrame && reorders ? track.pendingDts : pts));
     }
@@ -4096,7 +4315,7 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
     // Decide whether to start a new cluster
     const bool needNewCluster = !m_clusterOpen || (relMs - m_clusterTimecodeMs >= CLUSTER_MAX_DURATION_MS) ||
                                 (m_clusterDataSize >= CLUSTER_MAX_SIZE) ||
-                                (track.trackType == 1 && (pendingFlags & AVPacket::IS_IFRAME) && m_clusterOpen &&
+                                (track.trackType == 1 && (pendingFlags & MediaPacket::IS_IFRAME) && m_clusterOpen &&
                                  (relMs - m_clusterTimecodeMs >= 1000));
 
     // The block offset is 16 bits. A block further from its cluster than that, in either direction,
@@ -4109,8 +4328,9 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
     // Cue points, as RFC 9559 (22.1) recommends: every video keyframe, every subtitle a player can show from, and
     // in a file without video each audio track at most once every 500 ms. Only video keyframes had one, so a player
     // could not seek to a subtitle, and a file of audio alone had no Cues at all.
-    if ((pendingFlags & AVPacket::IS_IFRAME) && (track.trackType == 1 || track.trackType == MKV_TRACK_TYPE_SUBTITLE ||
-                                                 (track.trackType == 2 && audioCueDue(track, relMs))))
+    if ((pendingFlags & MediaPacket::IS_IFRAME) &&
+        (track.trackType == 1 || track.trackType == MKV_TRACK_TYPE_SUBTITLE ||
+         (track.trackType == 2 && audioCueDue(track, relMs))))
         addCue(track, relMs, -1);
 
     if (m_partOriginPending && drivesSplit(track))
@@ -4141,29 +4361,28 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
         const int trackNumLen = ebml_write_size(trackNumBuf, track.trackNumber);
         const int blockPayloadSize = trackNumLen + 2 + 1 + frameSize;
         uint8_t blockHeader[16];
-        int blockHeaderLen = ebml_write_id(blockHeader, MATROSKA_ID_BLOCK);
+        int blockHeaderLen = ebml_write_id(blockHeader, kIdBlock);
         blockHeaderLen += ebml_write_size(blockHeader + blockHeaderLen, blockPayloadSize);
         // after the Block: its BlockDuration, its DiscardPadding, or both
         uint8_t paddingElement[32];
         int paddingLen = 0;
         if (lastFrameMs > 0)
-            paddingLen +=
-                ebml_write_uint(paddingElement, MATROSKA_ID_BLOCKDURATION, static_cast<uint64_t>(lastFrameMs));
+            paddingLen += ebml_write_uint(paddingElement, kIdBlockDuration, static_cast<uint64_t>(lastFrameMs));
         if (endPaddingNs > 0)
-            paddingLen += ebml_write_sint(paddingElement + paddingLen, MATROSKA_ID_DISCARDPADDING, endPaddingNs);
+            paddingLen += ebml_write_sint(paddingElement + paddingLen, kIdDiscardPadding, endPaddingNs);
         // the frame's BlockAdditions as well: the correction part of the last frame of a hybrid WavPack track was lost
         std::vector<uint8_t> additions;
         uint8_t additionsHeader[16];
         int additionsHeaderLen = 0;
         if (track.frameAdditions && m_owner && m_owner->takeBlockAdditions(track.streamIndex, pts, additions) &&
             !additions.empty())
-            additionsHeaderLen = ebml_write_master_open(additionsHeader, MATROSKA_ID_BLOCKADDITIONS, additions.size());
+            additionsHeaderLen = ebml_write_master_open(additionsHeader, kIdBlockAdditions, additions.size());
         else
             additions.clear();
         const int groupPayloadSize =
             blockHeaderLen + blockPayloadSize + paddingLen + additionsHeaderLen + static_cast<int>(additions.size());
         uint8_t groupHeader[16];
-        int groupHeaderLen = ebml_write_id(groupHeader, MATROSKA_ID_BLOCKGROUP);
+        int groupHeaderLen = ebml_write_id(groupHeader, kIdBlockGroup);
         groupHeaderLen += ebml_write_size(groupHeader + groupHeaderLen, groupPayloadSize);
         m_clusterBuf.insert(m_clusterBuf.end(), groupHeader, groupHeader + groupHeaderLen);
         m_clusterBuf.insert(m_clusterBuf.end(), blockHeader, blockHeader + blockHeaderLen);
@@ -4191,22 +4410,21 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
             const int trackNumLen = ebml_write_size(trackNumBuf, track.trackNumber);
             const int blockPayloadSize = trackNumLen + 2 + 1 + frameSize;
             uint8_t blockHeader[16];
-            int blockHeaderLen = ebml_write_id(blockHeader, MATROSKA_ID_BLOCK);
+            int blockHeaderLen = ebml_write_id(blockHeader, kIdBlock);
             blockHeaderLen += ebml_write_size(blockHeader + blockHeaderLen, blockPayloadSize);
             uint8_t referenceElement[16];
             int referenceLen = 0;
-            if (!(pendingFlags & AVPacket::IS_IFRAME))
+            if (!(pendingFlags & MediaPacket::IS_IFRAME))
             {
                 const int64_t ref = track.lastBlockRelMs - relMs;
-                referenceLen = ebml_write_sint(referenceElement, MATROSKA_ID_BLOCKREFERENCE, ref != 0 ? ref : -1);
+                referenceLen = ebml_write_sint(referenceElement, kIdReferenceBlock, ref != 0 ? ref : -1);
             }
             uint8_t additionsHeader[16];
-            const int additionsHeaderLen =
-                ebml_write_master_open(additionsHeader, MATROSKA_ID_BLOCKADDITIONS, additions.size());
+            const int additionsHeaderLen = ebml_write_master_open(additionsHeader, kIdBlockAdditions, additions.size());
             const int groupPayloadSize = blockHeaderLen + blockPayloadSize + referenceLen + additionsHeaderLen +
                                          static_cast<int>(additions.size());
             uint8_t groupHeader[16];
-            int groupHeaderLen = ebml_write_id(groupHeader, MATROSKA_ID_BLOCKGROUP);
+            int groupHeaderLen = ebml_write_id(groupHeader, kIdBlockGroup);
             groupHeaderLen += ebml_write_size(groupHeader + groupHeaderLen, groupPayloadSize);
             m_clusterBuf.insert(m_clusterBuf.end(), groupHeader, groupHeader + groupHeaderLen);
             m_clusterBuf.insert(m_clusterBuf.end(), blockHeader, blockHeader + blockHeaderLen);
@@ -4233,18 +4451,18 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
         const int trackNumLen = ebml_write_size(trackNumBuf, track.trackNumber);
         const int blockPayloadSize = trackNumLen + 2 + 1 + frameSize;
         uint8_t blockHeader[16];
-        int blockHeaderLen = ebml_write_id(blockHeader, MATROSKA_ID_BLOCK);
+        int blockHeaderLen = ebml_write_id(blockHeader, kIdBlock);
         blockHeaderLen += ebml_write_size(blockHeader + blockHeaderLen, blockPayloadSize);
         uint8_t afterBlock[32];
-        int afterLen = ebml_write_uint(afterBlock, MATROSKA_ID_BLOCKDURATION, static_cast<uint64_t>(durationMs));
-        if (!(pendingFlags & AVPacket::IS_IFRAME))
+        int afterLen = ebml_write_uint(afterBlock, kIdBlockDuration, static_cast<uint64_t>(durationMs));
+        if (!(pendingFlags & MediaPacket::IS_IFRAME))
         {
             const int64_t ref = track.lastBlockRelMs - relMs;
-            afterLen += ebml_write_sint(afterBlock + afterLen, MATROSKA_ID_BLOCKREFERENCE, ref != 0 ? ref : -1);
+            afterLen += ebml_write_sint(afterBlock + afterLen, kIdReferenceBlock, ref != 0 ? ref : -1);
         }
         const int groupPayloadSize = blockHeaderLen + blockPayloadSize + afterLen;
         uint8_t groupHeader[16];
-        int groupHeaderLen = ebml_write_id(groupHeader, MATROSKA_ID_BLOCKGROUP);
+        int groupHeaderLen = ebml_write_id(groupHeader, kIdBlockGroup);
         groupHeaderLen += ebml_write_size(groupHeader + groupHeaderLen, groupPayloadSize);
         m_clusterBuf.insert(m_clusterBuf.end(), groupHeader, groupHeader + groupHeaderLen);
         m_clusterBuf.insert(m_clusterBuf.end(), blockHeader, blockHeader + blockHeaderLen);
@@ -4268,7 +4486,7 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
     const int blockPayloadSize = trackNumLen + 2 + 1 + frameSize;
 
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, MATROSKA_ID_SIMPLEBLOCK);
+    int hdrLen = ebml_write_id(header, kIdSimpleBlock);
     hdrLen += ebml_write_size(header + hdrLen, blockPayloadSize);
 
     m_clusterBuf.insert(m_clusterBuf.end(), header, header + hdrLen);
@@ -4277,7 +4495,7 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
     m_clusterBuf.push_back(static_cast<uint8_t>(relTimeMs & 0xFF));
 
     uint8_t flags = 0;
-    if (pendingFlags & AVPacket::IS_IFRAME)
+    if (pendingFlags & MediaPacket::IS_IFRAME)
         flags |= 0x80;
     m_clusterBuf.push_back(flags);
 
@@ -4384,7 +4602,7 @@ void MatroskaMuxer::drainHeldFrames(MkvTrackInfo& track, const bool atEndOfStrea
     }
 }
 
-// The first frame of an MP3 written by LAME and its kind is a Xing or Info frame: no sound, but the stream's length
+// The first frame of an MP3 can be a Xing or Info frame: no sound, but the stream's length
 // and, in the LAME tag after it, the encoder delay and padding in samples (12 bits each). True when frame is one,
 // with delay and padding set, -1 for the delay when it has no LAME tag.
 static bool readMp3InfoFrame(const uint8_t* frame, const int size, int& delay, int& padding)
@@ -4425,12 +4643,12 @@ static bool readMp3InfoFrame(const uint8_t* frame, const int size, int& delay, i
     return true;
 }
 
-bool MatroskaMuxer::muxPacket(AVPacket& avPacket)
+bool MatroskaMuxer::muxPacket(MediaPacket& avPacket)
 {
-    if (avPacket.data == nullptr || avPacket.size == 0)
+    if (avPacket.payload == nullptr || avPacket.payloadSize == 0)
         return true;
 
-    auto it = m_tracks.find(avPacket.stream_index);
+    auto it = m_tracks.find(avPacket.trackNo);
     if (it == m_tracks.end())
         return true;
 
@@ -4440,7 +4658,7 @@ bool MatroskaMuxer::muxPacket(AVPacket& avPacket)
     if (it->second.codecID == CODEC_A_MPEG_AUDIO && !it->second.mp3InfoChecked)
     {
         it->second.mp3InfoChecked = true;
-        if (readMp3InfoFrame(avPacket.data, avPacket.size, it->second.mp3Delay, it->second.mp3Padding))
+        if (readMp3InfoFrame(avPacket.payload, avPacket.payloadSize, it->second.mp3Delay, it->second.mp3Padding))
             return true;
     }
 
@@ -4462,25 +4680,25 @@ bool MatroskaMuxer::muxPacket(AVPacket& avPacket)
     if (!m_headerWritten)
     {
         if (it->second.trackType != MKV_TRACK_TYPE_SUBTITLE)
-            m_seenStreams.insert(avPacket.stream_index);
+            m_seenStreams.insert(avPacket.trackNo);
         if (it->second.trackType == 1)
         {
             auto& [lastPts, count] =
-                m_preHeaderPictures.try_emplace(avPacket.stream_index, avPacket.pts, 0).first->second;
-            if (count == 0 || avPacket.pts != lastPts)
+                m_preHeaderPictures.try_emplace(avPacket.trackNo, avPacket.presentTime, 0).first->second;
+            if (count == 0 || avPacket.presentTime != lastPts)
                 ++count;
-            lastPts = avPacket.pts;
+            lastPts = avPacket.presentTime;
         }
 
         // Buffer a copy of this packet
         BufferedPacket bp;
-        bp.stream_index = avPacket.stream_index;
-        bp.pts = avPacket.pts;
-        bp.dts = avPacket.dts;
-        bp.flags = avPacket.flags;
-        bp.duration = avPacket.duration;
+        bp.stream_index = avPacket.trackNo;
+        bp.pts = avPacket.presentTime;
+        bp.dts = avPacket.decodeTime;
+        bp.flags = avPacket.packetFlags;
+        bp.duration = avPacket.shownDuration;
         bp.addedBytes = avPacket.addedBytes;
-        bp.data.assign(avPacket.data, avPacket.data + avPacket.size);
+        bp.data.assign(avPacket.payload, avPacket.payload + avPacket.payloadSize);
         m_preHeaderPackets.push_back(std::move(bp));
 
         // The timeline starts at the earliest timestamp in this buffer, so the buffer must reach
@@ -4499,10 +4717,10 @@ bool MatroskaMuxer::muxPacket(AVPacket& avPacket)
         // Leading pictures come a few frames late, never seconds. A video track with fewer pictures than that
         // (a short picture-in-picture, a still or a slide show) held the header back to the end of the mux, with
         // every packet of every track copied into memory meanwhile. Ten seconds of held packets are enough.
-        if (!m_preHeaderSpanStarted || avPacket.pts < m_preHeaderMinPts)
-            m_preHeaderMinPts = avPacket.pts;
+        if (!m_preHeaderSpanStarted || avPacket.presentTime < m_preHeaderMinPts)
+            m_preHeaderMinPts = avPacket.presentTime;
         m_preHeaderSpanStarted = true;
-        const bool spanFull = avPacket.pts - m_preHeaderMinPts >= PRE_HEADER_MAX_SPAN;
+        const bool spanFull = avPacket.presentTime - m_preHeaderMinPts >= PRE_HEADER_MAX_SPAN;
         if (spanFull)
             videoReady = true;
         // ** A TRACK THAT STARTS LATE IS NOT WAITED FOR EITHER, once the held packets span those ten seconds. **
@@ -4542,13 +4760,13 @@ bool MatroskaMuxer::muxPacket(AVPacket& avPacket)
         return true;
     }
 
-    if (!m_lateStreams.empty() && m_lateStreams.erase(avPacket.stream_index))
-        lateTrackArrived(avPacket.stream_index);
+    if (!m_lateStreams.empty() && m_lateStreams.erase(avPacket.trackNo))
+        lateTrackArrived(avPacket.trackNo);
 
     // Track first timecode for relative calculations
     if (!m_firstTimecodeSet)
     {
-        m_firstTimecode = avPacket.pts;
+        m_firstTimecode = m_outputStart = avPacket.presentTime;
         m_firstTimecodeSet = true;
     }
 
@@ -4583,9 +4801,9 @@ static bool pgsSetIsRandomAccess(const std::vector<uint8_t>& data)
     return data.size() > 10 && data[0] == PGS_SEGMENT_PCS && (data[10] & 0xC0) != 0;
 }
 
-bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
+bool MatroskaMuxer::muxPacketInternal(MediaPacket& avPacket)
 {
-    auto it = m_tracks.find(avPacket.stream_index);
+    auto it = m_tracks.find(avPacket.trackNo);
     if (it == m_tracks.end())
         return true;
 
@@ -4597,7 +4815,7 @@ bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
     // and an AC-3 frame sitting inside one is something a player will hand to an MLP decoder. So
     // the core leaves this track, and unless it was turned down it is written to a track of its
     // own (built in refreshTrackProperties) rather than thrown away.
-    if (track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_TRUEHD)
+    if (track.matroskaCodecID == kCodecA_TRUEHD)
     {
         // Two core frames arrive WITHOUT the flag: the first one, before the reader's state machine
         // has classified the stream, and the last one, which end of stream flushing hands over
@@ -4608,17 +4826,17 @@ bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
         // claims something else entirely: the 351 byte core frame at the end of a stream reads as
         // 5870 bytes. So a packet is treated as the core only when it carries the AC-3 sync word
         // AND fails to describe itself as MLP, which no real lossless frame can do.
-        const bool isAc3Core = isTrueHDCorePacket(avPacket.data, avPacket.size);
-        if ((avPacket.flags & AVPacket::IS_CORE_PACKET) || isAc3Core)
+        const bool isAc3Core = isTrueHDCorePacket(avPacket.payload, avPacket.payloadSize);
+        if ((avPacket.packetFlags & MediaPacket::IS_CORE_PACKET) || isAc3Core)
         {
             if (track.ac3CoreStreamIndex < 0)
                 return true;
             // Re-enter as an ordinary packet on the companion track. That track is A_AC3, so it
             // cannot take this branch a second time, and the core flag is cleared so nothing
             // downstream still reads it as part of a TrueHD stream.
-            AVPacket corePacket = avPacket;
-            corePacket.stream_index = track.ac3CoreStreamIndex;
-            corePacket.flags &= ~AVPacket::IS_CORE_PACKET;
+            MediaPacket corePacket = avPacket;
+            corePacket.trackNo = track.ac3CoreStreamIndex;
+            corePacket.packetFlags &= ~MediaPacket::IS_CORE_PACKET;
             return muxPacketInternal(corePacket);
         }
     }
@@ -4634,14 +4852,14 @@ bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
 
         // A packet with a new timestamp means the previous access unit is complete. Only then can
         // it be matched, because a large one arrives as several packets.
-        if (!bl.pendingElData.empty() && bl.elPts != avPacket.pts)
+        if (!bl.pendingElData.empty() && bl.elPts != avPacket.presentTime)
         {
             bl.elDone[bl.elPts] = std::move(bl.pendingElData);
             bl.pendingElData.clear();
             drainHeldFrames(bl, false);
         }
-        bl.elPts = avPacket.pts;
-        bl.pendingElData.insert(bl.pendingElData.end(), avPacket.data, avPacket.data + avPacket.size);
+        bl.elPts = avPacket.presentTime;
+        bl.pendingElData.insert(bl.pendingElData.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
         return true;
     }
 
@@ -4662,48 +4880,50 @@ bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
     // BlockAdditions body (4 bytes), that body, and then the block's data (MatroskaCopyStreamReader).
     if (track.codecID == CODEC_S_MKVCOPY)
     {
-        if (avPacket.size < 4)
+        if (avPacket.payloadSize < 4)
             return true;
-        const uint8_t* p = avPacket.data;
+        const uint8_t* p = avPacket.payload;
         const size_t addSize =
             static_cast<size_t>(p[0]) << 24 | static_cast<size_t>(p[1]) << 16 | static_cast<size_t>(p[2]) << 8 | p[3];
-        if (4 + addSize > static_cast<size_t>(avPacket.size))
+        if (4 + addSize > static_cast<size_t>(avPacket.payloadSize))
             return true;
-        HeldText held{avPacket.stream_index, avPacket.duration,
-                      std::vector<uint8_t>(p + 4 + addSize, p + avPacket.size),
+        HeldText held{avPacket.trackNo, avPacket.shownDuration,
+                      std::vector<uint8_t>(p + 4 + addSize, p + avPacket.payloadSize),
                       std::vector<uint8_t>(p + 4, p + 4 + addSize)};
         // the forced units of DVD subtitles, to a track of their own (the map may grow: `track` stays valid in it)
         if (track.matroskaCodecID == "S_VOBSUB" && !track.forcedDerived && !track.noForcedTrack && !m_webm)
-            feedForcedVobSub(avPacket.stream_index, {avPacket.pts, avPacket.duration, held.data, held.additions});
+            feedForcedVobSub(avPacket.trackNo,
+                             {avPacket.presentTime, avPacket.shownDuration, held.data, held.additions});
         bool othersPresent = false;
         for (const auto& [idx, t] : m_tracks) othersPresent |= t.trackType != MKV_TRACK_TYPE_SUBTITLE;
         if (!othersPresent)
         {
-            writeTextBlock(track, held.data.data(), static_cast<int>(held.data.size()), avPacket.pts, held.duration,
-                           held.additions);
+            writeTextBlock(track, held.data.data(), static_cast<int>(held.data.size()), avPacket.presentTime,
+                           held.duration, held.additions);
             return true;
         }
-        m_heldText.emplace(avPacket.pts, std::move(held));
+        m_heldText.emplace(avPacket.presentTime, std::move(held));
         return true;
     }
 
     if (track.codecID == CODEC_S_SRT)
     {
-        if (avPacket.size <= 0)
+        if (avPacket.payloadSize <= 0)
             return true;
         bool othersPresent = false;
         for (const auto& [idx, t] : m_tracks) othersPresent |= t.trackType != MKV_TRACK_TYPE_SUBTITLE;
         if (!othersPresent)
         {
-            writeTextBlock(track, avPacket.data, avPacket.size, avPacket.pts, avPacket.duration);
+            writeTextBlock(track, avPacket.payload, avPacket.payloadSize, avPacket.presentTime, avPacket.shownDuration);
             return true;
         }
-        m_heldText.emplace(avPacket.pts, HeldText{avPacket.stream_index, avPacket.duration,
-                                                  std::vector<uint8_t>(avPacket.data, avPacket.data + avPacket.size)});
+        m_heldText.emplace(avPacket.presentTime,
+                           HeldText{avPacket.trackNo, avPacket.shownDuration,
+                                    std::vector<uint8_t>(avPacket.payload, avPacket.payload + avPacket.payloadSize)});
         return true;
     }
 
-    if (track.codecID == CODEC_S_PGS && avPacket.size > 0)
+    if (track.codecID == CODEC_S_PGS && avPacket.payloadSize > 0)
     {
         // A composition segment opens the next set, so a set still open without its END is
         // written first. But a segment longer than a packet arrives in pieces, and a piece after
@@ -4712,23 +4932,24 @@ bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
         // at a wrong time. A packet only starts a segment when the bytes collected so far end
         // exactly where a segment ends, so the type byte is believed only then.
         uint8_t lastType = 0;
-        if (track.hasPendingFrame && avPacket.data[0] == PGS_SEGMENT_PCS &&
+        if (track.hasPendingFrame && avPacket.payload[0] == PGS_SEGMENT_PCS &&
             pgsWholeSegments(track.pendingFrameData, lastType))
             flushPendingFrame(track);  // a set that never got its END
         if (!track.hasPendingFrame)
         {
-            track.pendingPts = avPacket.pts;
-            track.pendingDts = avPacket.dts;
-            track.pendingFlags = avPacket.flags;
+            track.pendingPts = avPacket.presentTime;
+            track.pendingDts = avPacket.decodeTime;
+            track.pendingFlags = avPacket.packetFlags;
             track.hasPendingFrame = true;
         }
-        track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.data, avPacket.data + avPacket.size);
+        track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.payload,
+                                      avPacket.payload + avPacket.payloadSize);
         // A set that can be shown on its own is a random access point, and RFC 9559 (10.4) says a
         // SimpleBlock that is one MUST carry the keyframe flag. The packets of a PGS track never
         // carried it, so no subtitle block was ever marked, and a player seeking into the file had
         // nothing to tell it where a subtitle could be shown from.
         if (pgsSetIsRandomAccess(track.pendingFrameData))
-            track.pendingFlags |= AVPacket::IS_IFRAME;
+            track.pendingFlags |= MediaPacket::IS_IFRAME;
         if (pgsDisplaySetComplete(track.pendingFrameData))
             flushPendingFrame(track);
         // its forced pictures, to a track of their own (after its own set: the map may grow, `track` is not used on)
@@ -4740,33 +4961,33 @@ bool MatroskaMuxer::muxPacketInternal(AVPacket& avPacket)
     // If this packet has a different PTS than the pending frame, flush the pending frame first.
     // This handles the case where the MPEG stream reader splits large frames into multiple
     // packets with the same PTS.
-    if (track.hasPendingFrame && avPacket.pts != track.pendingPts)
+    if (track.hasPendingFrame && avPacket.presentTime != track.pendingPts)
         flushPendingFrame(track);
 
     // Accumulate data
     if (!track.hasPendingFrame)
     {
-        track.pendingPts = avPacket.pts;
-        track.pendingDts = avPacket.dts;
-        track.pendingFlags = avPacket.flags;
+        track.pendingPts = avPacket.presentTime;
+        track.pendingDts = avPacket.decodeTime;
+        track.pendingFlags = avPacket.packetFlags;
         track.hasPendingFrame = true;
     }
     else
     {
         // Same PTS - merge flags (keep keyframe flag if any chunk has it)
-        track.pendingFlags |= (avPacket.flags & AVPacket::IS_IFRAME);
+        track.pendingFlags |= (avPacket.packetFlags & MediaPacket::IS_IFRAME);
     }
     // The DTS reader marks a frame as one a player can start from by its core, and DTS Express has no core, so not
     // one of its blocks carried the keyframe flag. Every DTS Express frame decodes on its own.
     // The LPCM reader marks no frame at all, so an LPCM block had no keyframe flag, a file of LPCM alone had no Cues
     // and could not be split. Every PCM frame decodes on its own.
-    if (track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_DTS_EXPRESS ||
-        track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_PCM_LIT ||
-        track.matroskaCodecID == MATROSKA_CODEC_ID_AUDIO_PCM_FLOAT)
-        track.pendingFlags |= AVPacket::IS_IFRAME;
+    if (track.matroskaCodecID == kCodecA_DTS_EXPRESS || track.matroskaCodecID == kCodecA_PCM_INT_LIT ||
+        track.matroskaCodecID == kCodecA_PCM_FLOAT_IEEE)
+        track.pendingFlags |= MediaPacket::IS_IFRAME;
     if (avPacket.addedBytes > 0 && track.codecID == CODEC_V_MPEG4_H264)
         track.pendingAdded.emplace_back(static_cast<int>(track.pendingFrameData.size()), avPacket.addedBytes);
-    track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.data, avPacket.data + avPacket.size);
+    track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.payload,
+                                  avPacket.payload + avPacket.payloadSize);
 
     return true;
 }
@@ -4848,28 +5069,27 @@ void MatroskaMuxer::writeCues()
     {
         const int64_t timecodeMs = m_cueEntries[i].timecodeMs;
         uint8_t timeBuf[16];
-        const int timeLen = ebml_write_uint(timeBuf, MATROSKA_ID_CUETIME, static_cast<uint64_t>(timecodeMs));
+        const int timeLen = ebml_write_uint(timeBuf, kIdCueTime, static_cast<uint64_t>(timecodeMs));
         std::vector<uint8_t> point(timeBuf, timeBuf + timeLen);
         for (; i < m_cueEntries.size() && m_cueEntries[i].timecodeMs == timecodeMs; ++i)
         {
             const CueEntry& cue = m_cueEntries[i];
             uint8_t ctpBuf[64];
             int ctpLen = 0;
-            ctpLen += ebml_write_uint(ctpBuf + ctpLen, MATROSKA_ID_CUETRACK, cue.trackNumber);
-            ctpLen += ebml_write_uint(ctpBuf + ctpLen, MATROSKA_ID_CUECLUSTERPOSITION, cue.clusterOffset);
+            ctpLen += ebml_write_uint(ctpBuf + ctpLen, kIdCueTrack, cue.trackNumber);
+            ctpLen += ebml_write_uint(ctpBuf + ctpLen, kIdCueClusterPosition, cue.clusterOffset);
             if (cue.relativePosition >= 0)
-                ctpLen += ebml_write_uint(ctpBuf + ctpLen, MATROSKA_ID_CUERELATIVEPOSITION,
+                ctpLen += ebml_write_uint(ctpBuf + ctpLen, kIdCueRelativePosition,
                                           static_cast<uint64_t>(cue.relativePosition));
             if (cue.durationMs >= 0)
-                ctpLen +=
-                    ebml_write_uint(ctpBuf + ctpLen, MATROSKA_ID_CUEDURATION, static_cast<uint64_t>(cue.durationMs));
+                ctpLen += ebml_write_uint(ctpBuf + ctpLen, kIdCueDuration, static_cast<uint64_t>(cue.durationMs));
             uint8_t ctpHeader[16];
-            const int ctpHeaderLen = ebml_write_master_open(ctpHeader, MATROSKA_ID_CUETRACKPOSITION, ctpLen);
+            const int ctpHeaderLen = ebml_write_master_open(ctpHeader, kIdCueTrackPositions, ctpLen);
             point.insert(point.end(), ctpHeader, ctpHeader + ctpHeaderLen);
             point.insert(point.end(), ctpBuf, ctpBuf + ctpLen);
         }
         uint8_t peBuf[16];
-        int peLen = ebml_write_id(peBuf, MATROSKA_ID_POINTENTRY);
+        int peLen = ebml_write_id(peBuf, kIdCuePoint);
         peLen += ebml_write_size(peBuf + peLen, point.size());
         allPoints.insert(allPoints.end(), peBuf, peBuf + peLen);
         allPoints.insert(allPoints.end(), point.begin(), point.end());
@@ -4877,7 +5097,7 @@ void MatroskaMuxer::writeCues()
 
     // Write Cues master element
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, MATROSKA_ID_CUES);
+    int hdrLen = ebml_write_id(header, kIdCues);
     hdrLen += ebml_write_size(header + hdrLen, allPoints.size() + CRC_ELEMENT_BYTES);
     writeToFile(header, hdrLen);
     beginCrc();
@@ -5059,24 +5279,24 @@ void MatroskaMuxer::writeStartCodeOnlyManifest(const std::string& scRule)
 
     std::vector<uint8_t> head(256 + strlen(MANIFEST_ATTACHMENT_NAME));
     int p = 0;
-    p += ebml_write_string(head.data() + p, MATROSKA_ID_FILEDESCRIPTION,
+    p += ebml_write_string(head.data() + p, kIdFileDescription,
                            "How the source framed the video, so a disc built from this file matches it.");
-    p += ebml_write_string(head.data() + p, MATROSKA_ID_FILENAME, MANIFEST_ATTACHMENT_NAME);
-    p += ebml_write_string(head.data() + p, MATROSKA_ID_FILEMIMETYPE, "text/plain");
-    p += ebml_write_uint(head.data() + p, MATROSKA_ID_FILEUID, (static_cast<uint64_t>(crc) << 32) | 3);
+    p += ebml_write_string(head.data() + p, kIdFileName, MANIFEST_ATTACHMENT_NAME);
+    p += ebml_write_string(head.data() + p, kIdFileMediaType, "text/plain");
+    p += ebml_write_uint(head.data() + p, kIdFileUID, (static_cast<uint64_t>(crc) << 32) | 3);
     head.resize(p);
 
     uint8_t dataHdr[16];
-    int dataHdrLen = ebml_write_id(dataHdr, MATROSKA_ID_FILEDATA);
+    int dataHdrLen = ebml_write_id(dataHdr, kIdFileData);
     dataHdrLen += ebml_write_size(dataHdr + dataHdrLen, manifest.size());
 
     const uint64_t fileSize = head.size() + dataHdrLen + manifest.size();
     uint8_t fileHdr[16];
-    const int fileHdrLen = ebml_write_master_open(fileHdr, MATROSKA_ID_ATTACHEDFILE, fileSize);
+    const int fileHdrLen = ebml_write_master_open(fileHdr, kIdAttachedFile, fileSize);
 
     m_attachmentsPos = m_file.pos() - m_segmentStartPos;
     uint8_t header[16];
-    const int hdrLen = ebml_write_master_open(header, MATROSKA_ID_ATTACHMENTS,
+    const int hdrLen = ebml_write_master_open(header, kIdAttachments,
                                               fileHdrLen + fileSize + sourceAttachmentBytes() + CRC_ELEMENT_BYTES);
     writeToFile(header, hdrLen);
     beginCrc();
@@ -5134,7 +5354,7 @@ void MatroskaMuxer::writeAttachments()
             m_attachmentsPos = m_file.pos() - m_segmentStartPos;
             uint8_t header[16];
             const int hdrLen =
-                ebml_write_master_open(header, MATROSKA_ID_ATTACHMENTS, sourceAttachmentBytes() + CRC_ELEMENT_BYTES);
+                ebml_write_master_open(header, kIdAttachments, sourceAttachmentBytes() + CRC_ELEMENT_BYTES);
             writeToFile(header, hdrLen);
             beginCrc();
             writeSourceAttachments();
@@ -5222,10 +5442,10 @@ void MatroskaMuxer::writeAttachments()
     {
         std::vector<uint8_t> buf(desc.size() + name.size() + mime.size() + 96);
         int p = 0;
-        p += ebml_write_string(buf.data() + p, MATROSKA_ID_FILEDESCRIPTION, desc);
-        p += ebml_write_string(buf.data() + p, MATROSKA_ID_FILENAME, name);
-        p += ebml_write_string(buf.data() + p, MATROSKA_ID_FILEMIMETYPE, mime);
-        p += ebml_write_uint(buf.data() + p, MATROSKA_ID_FILEUID, uid);
+        p += ebml_write_string(buf.data() + p, kIdFileDescription, desc);
+        p += ebml_write_string(buf.data() + p, kIdFileName, name);
+        p += ebml_write_string(buf.data() + p, kIdFileMediaType, mime);
+        p += ebml_write_uint(buf.data() + p, kIdFileUID, uid);
         buf.resize(p);
         return buf;
     };
@@ -5258,20 +5478,20 @@ void MatroskaMuxer::writeAttachments()
 
     for (auto& s : small)
     {
-        s.dataHdrLen = ebml_write_id(s.dataHdr, MATROSKA_ID_FILEDATA);
+        s.dataHdrLen = ebml_write_id(s.dataHdr, kIdFileData);
         s.dataHdrLen += ebml_write_size(s.dataHdr + s.dataHdrLen, s.data.size());
         s.fileSize = s.head.size() + s.dataHdrLen + s.data.size();
-        s.fileHdrLen = ebml_write_master_open(s.fileHdr, MATROSKA_ID_ATTACHEDFILE, s.fileSize);
+        s.fileHdrLen = ebml_write_master_open(s.fileHdr, kIdAttachedFile, s.fileSize);
     }
 
     uint8_t rpuDataHdr[16];
-    int rpuDataHdrLen = ebml_write_id(rpuDataHdr, MATROSKA_ID_FILEDATA);
+    int rpuDataHdrLen = ebml_write_id(rpuDataHdr, kIdFileData);
     rpuDataHdrLen += ebml_write_size(rpuDataHdr + rpuDataHdrLen, rpuBytes);
 
     const uint64_t rpuFileSize = rpuHead.size() + rpuDataHdrLen + rpuBytes;
 
     uint8_t rpuFileHdr[16];
-    const int rpuFileHdrLen = ebml_write_master_open(rpuFileHdr, MATROSKA_ID_ATTACHEDFILE, rpuFileSize);
+    const int rpuFileHdrLen = ebml_write_master_open(rpuFileHdr, kIdAttachedFile, rpuFileSize);
 
     uint64_t total = rpuFileHdrLen + rpuFileSize + sourceAttachmentBytes();
     for (const auto& s : small) total += s.fileHdrLen + s.fileSize;
@@ -5279,7 +5499,7 @@ void MatroskaMuxer::writeAttachments()
     m_attachmentsPos = m_file.pos() - m_segmentStartPos;
 
     uint8_t header[16];
-    const int hdrLen = ebml_write_master_open(header, MATROSKA_ID_ATTACHMENTS, total + CRC_ELEMENT_BYTES);
+    const int hdrLen = ebml_write_master_open(header, kIdAttachments, total + CRC_ELEMENT_BYTES);
     writeToFile(header, hdrLen);
     beginCrc();
 
@@ -5391,9 +5611,9 @@ std::vector<uint8_t> withoutTagBcp47(const uint8_t* p, const uint8_t* end)
         }
         const uint8_t* body = p;
         p += size;
-        if (id == MATROSKA_ID_TAGLANGBCP47)
+        if (id == kIdTagLanguageBCP47)
             continue;
-        if (id == MATROSKA_ID_TAG || id == MATROSKA_ID_SIMPLETAG)
+        if (id == kIdTag || id == kIdSimpleTag)
         {
             const std::vector<uint8_t> inner = withoutTagBcp47(body, p);
             uint8_t header[16];
@@ -5422,13 +5642,13 @@ void MatroskaMuxer::writeTags()
         for (const auto& t : tags)
         {
             uint8_t uidElement[16];
-            const int uidLen = ebml_write_uint(uidElement, MATROSKA_ID_TAGTARGETS_TRACKUID, it->second.trackUID);
+            const int uidLen = ebml_write_uint(uidElement, kIdTagTrackUID, it->second.trackUID);
             const uint64_t targetsBody = t.targetsRest.size() + uidLen;
             uint8_t targetsHeader[16];
-            const int targetsHeaderLen = ebml_write_master_open(targetsHeader, MATROSKA_ID_TAGTARGETS, targetsBody);
+            const int targetsHeaderLen = ebml_write_master_open(targetsHeader, kIdTargets, targetsBody);
             uint8_t tagHeader[16];
-            const int tagHeaderLen = ebml_write_master_open(tagHeader, MATROSKA_ID_TAG,
-                                                            targetsHeaderLen + targetsBody + t.simpleTags.size());
+            const int tagHeaderLen =
+                ebml_write_master_open(tagHeader, kIdTag, targetsHeaderLen + targetsBody + t.simpleTags.size());
             std::vector<uint8_t> raw(tagHeader, tagHeader + tagHeaderLen);
             raw.insert(raw.end(), targetsHeader, targetsHeader + targetsHeaderLen);
             raw.insert(raw.end(), t.targetsRest.begin(), t.targetsRest.end());
@@ -5448,7 +5668,7 @@ void MatroskaMuxer::writeTags()
     for (const auto& raw : trackTags) total += raw.size();
     m_tagsPos = m_file.pos() - m_segmentStartPos;
     uint8_t header[16];
-    const int hdrLen = ebml_write_master_open(header, MATROSKA_ID_TAGS, total + CRC_ELEMENT_BYTES);
+    const int hdrLen = ebml_write_master_open(header, kIdTags, total + CRC_ELEMENT_BYTES);
     writeToFile(header, hdrLen);
     beginCrc();
     for (const auto& raw : globalTags) writeToFile(raw);
@@ -5464,6 +5684,8 @@ void MatroskaMuxer::finishPart(const int64_t partEndPts)
     flushCluster();
     if (m_partNum > 0)
         writePartChapters(partEndPts);
+    else if (m_chaptersPlaced)
+        rewriteChapters();
 
     // Write Cues
     writeCues();
@@ -5539,7 +5761,7 @@ void MatroskaMuxer::finishPart(const int64_t partEndPts)
     {
         const auto at = m_channelsValueFilePos.find(streamIdx);
         const auto ac3 = dynamic_cast<AC3StreamReader*>(track.codecReader);
-        if (at == m_channelsValueFilePos.end() || !ac3 || track.matroskaCodecID != MATROSKA_CODEC_ID_AUDIO_EAC3 ||
+        if (at == m_channelsValueFilePos.end() || !ac3 || track.matroskaCodecID != kCodecA_EAC3 ||
             !ac3->hasExtChannels() || track.channels != ac3->getChannels())
             continue;
         const auto full = static_cast<uint8_t>(ac3->getChannels() + 2);
@@ -5551,7 +5773,7 @@ void MatroskaMuxer::finishPart(const int64_t partEndPts)
     {
         // back over the 2 byte ID and 1 byte size: a Void of the same 11 bytes, written as writeVoid writes one
         uint8_t voidBytes[3 + 8] = {0};
-        const int idLen = ebml_write_id(voidBytes, EBML_ID_VOID);
+        const int idLen = ebml_write_id(voidBytes, kIdVoid);
         ebml_write_size_fixed(voidBytes + idLen, static_cast<uint64_t>(3 + 8) - VOID_MIN_BYTES, 2);
         patchHeaderBody(m_infoBody, m_infoBodyFilePos, m_infoCrcFilePos,
                         static_cast<size_t>(m_durationValueFilePos - 3 - m_infoBodyFilePos), voidBytes,
@@ -5606,6 +5828,9 @@ bool MatroskaMuxer::splitDue(const int64_t pts)
         due = true;
         m_nextChapterSplit++;
     }
+    m_chaptersPassed = pts - m_muxStartPts + splitSlack();
+    if (due)
+        m_chaptersSplit = m_chaptersPassed;
     return due;
 }
 
@@ -5647,6 +5872,7 @@ void MatroskaMuxer::startNextPart(MkvTrackInfo& current, const int64_t origin)
         track.hasTextEnd = false;
     }
     m_firstTimecode = origin;
+    m_partFrom = origin;
     m_partOriginPending = true;
     m_partMinRelMs = INT64_MAX;
 
@@ -5663,13 +5889,27 @@ void MatroskaMuxer::writePartChapters(const int64_t partEndPts)
     const double partStart = static_cast<double>(m_firstTimecode - m_muxStartPts) / INTERNAL_PTS_FREQ;
     const double partEnd =
         partEndPts == INT64_MAX ? 1e300 : static_cast<double>(partEndPts - m_muxStartPts) / INTERNAL_PTS_FREQ;
+    // ** NO CHAPTER FALLS BETWEEN TWO PARTS. ** A part ends where the next one was opened, which with reordered
+    // pictures is up to a few pictures before the first one it shows, where its time begins. A chapter between the two
+    // was in neither part: it is at the start of the later one now.
+    const double partFrom =
+        m_partFrom == INT64_MAX
+            ? partStart
+            : (std::min)(partStart, static_cast<double>(m_partFrom - m_muxStartPts) / INTERNAL_PTS_FREQ);
+    // How near to its first picture a chapter still belongs to a part. A pause closed in this part can have changed
+    // that, and the chapter would be in both parts or in none: a part begins with what the one before it ended with.
+    const double endSlack = static_cast<double>(chapterSlack()) / 1e9;
+    const double startSlack = m_partFromSlack < 0 ? endSlack : static_cast<double>(m_partFromSlack) / 1e9;
     m_chapters.clear();
     m_chapterInfo.clear();
     for (size_t i = 0; i < m_allChapters.size(); ++i)
     {
-        if (m_allChapters[i] < partStart - 0.0005 || m_allChapters[i] >= partEnd - 0.0005)
+        if (m_allChapters[i] < partFrom - startSlack || m_allChapters[i] >= partEnd - endSlack)
             continue;
-        m_chapters.push_back((std::max)(0.0, m_allChapters[i] - partStart));
+        // (a chapter this near the first picture of the part is at it, but not a second one)
+        const double inPart = m_allChapters[i] - partStart;
+        const bool atStart = inPart < 0.0 || (!m_pauses.empty() && m_chapters.empty() && inPart < startSlack);
+        m_chapters.push_back(atStart ? 0.0 : inPart);
         AVChapter info = i < m_allChapterInfo.size() ? m_allChapterInfo[i] : AVChapter();
         if (info.end >= 0)  // counted from the part's start too, and not past the part's end
         {
@@ -5680,9 +5920,11 @@ void MatroskaMuxer::writePartChapters(const int64_t partEndPts)
     }
     m_writingPart = true;
     m_partStartSec = partStart;
+    m_partFromSec = partFrom;
     m_partEndSec = partEnd;
     writeChapters();
     m_writingPart = false;
+    m_partFromSlack = chapterSlack();
 }
 
 // ──────────────── SeekHead ───────────────────────────────────────────────────
@@ -5698,17 +5940,17 @@ std::vector<uint8_t> MatroskaMuxer::buildSeekHead() const
     };
 
     std::vector<SeekItem> items;
-    items.push_back({MATROSKA_ID_INFO, m_segmentInfoPos});
-    items.push_back({MATROSKA_ID_TRACKS, m_tracksPos});
+    items.push_back({kIdInfo, m_segmentInfoPos});
+    items.push_back({kIdTracks, m_tracksPos});
     // Every top-level element (RFC 9559, 6.3). The chapters, written before the clusters, were left out.
     if (m_chaptersPos > 0)
-        items.push_back({MATROSKA_ID_CHAPTERS, m_chaptersPos});
+        items.push_back({kIdChapters, m_chaptersPos});
     if (m_tagsPos > 0)
-        items.push_back({MATROSKA_ID_TAGS, m_tagsPos});
+        items.push_back({kIdTags, m_tagsPos});
     if (m_cuesPos > 0)
-        items.push_back({MATROSKA_ID_CUES, m_cuesPos});
+        items.push_back({kIdCues, m_cuesPos});
     if (m_attachmentsPos > 0)
-        items.push_back({MATROSKA_ID_ATTACHMENTS, m_attachmentsPos});
+        items.push_back({kIdAttachments, m_attachmentsPos});
 
     std::vector<uint8_t> allEntries;
 
@@ -5720,14 +5962,14 @@ std::vector<uint8_t> MatroskaMuxer::buildSeekHead() const
         // SeekID
         uint8_t idBytes[4];
         const int idLen = ebml_write_id(idBytes, item.id);
-        entryLen += ebml_write_binary(entryBuf + entryLen, MATROSKA_ID_SEEKID, idBytes, idLen);
+        entryLen += ebml_write_binary(entryBuf + entryLen, kIdSeekID, idBytes, idLen);
 
         // SeekPosition
-        entryLen += ebml_write_uint(entryBuf + entryLen, MATROSKA_ID_SEEKPOSITION, static_cast<uint64_t>(item.pos));
+        entryLen += ebml_write_uint(entryBuf + entryLen, kIdSeekPosition, static_cast<uint64_t>(item.pos));
 
         // SeekEntry master
         uint8_t header[8];
-        int hdrLen = ebml_write_id(header, MATROSKA_ID_SEEKENTRY);
+        int hdrLen = ebml_write_id(header, kIdSeek);
         hdrLen += ebml_write_size(header + hdrLen, entryLen);
         allEntries.insert(allEntries.end(), header, header + hdrLen);
         allEntries.insert(allEntries.end(), entryBuf, entryBuf + entryLen);
@@ -5737,7 +5979,7 @@ std::vector<uint8_t> MatroskaMuxer::buildSeekHead() const
     putCrcElement(crcElement,
                   static_cast<uint32_t>(crc32(0L, allEntries.data(), static_cast<uInt>(allEntries.size()))));
     uint8_t header[16];
-    int hdrLen = ebml_write_id(header, MATROSKA_ID_SEEKHEAD);
+    int hdrLen = ebml_write_id(header, kIdSeekHead);
     hdrLen += ebml_write_size(header + hdrLen, allEntries.size() + CRC_ELEMENT_BYTES);
 
     std::vector<uint8_t> out(header, header + hdrLen);

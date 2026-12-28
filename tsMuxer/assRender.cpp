@@ -77,14 +77,17 @@ Lib& lib()
 #ifdef _WIN32
     // From the folder of tsMuxeR.exe by its full path first, so that no ass-9.dll of the current folder is taken; the
     // libraries it needs are then found beside it as well. Then by name, from the system.
+    // The full path was asked for and given in the code page of the system, in 260 characters: in a folder with
+    // letters outside the code page it named no file, and only the load by name found the library. It is the path
+    // as Windows holds it now.
     HMODULE h = nullptr;
-    char exe[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    if (n > 0 && n < MAX_PATH)
+    std::vector<wchar_t> exe(32768);
+    const DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (n > 0 && n < exe.size())
     {
-        std::string dir(exe, n);
-        dir.resize(dir.find_last_of("\\/") + 1);
-        h = LoadLibraryA((dir + "ass-9.dll").c_str());
+        std::wstring dir(exe.data(), n);
+        dir.resize(dir.find_last_of(L"\\/") + 1);
+        h = LoadLibraryW((dir + L"ass-9.dll").c_str());
     }
     for (const char* name : {"ass-9.dll", "libass-9.dll", "libass.dll", "ass.dll"})
         if (h == nullptr)
@@ -337,8 +340,13 @@ AssDecoder::AssDecoder(const uint8_t* header, const int headerSize, const ass_re
     m->library = l.library_init();
     l.set_message_cb(m->library, onMessage, nullptr);
     l.set_extract_fonts(m->library, 1);  // fonts in the script's own [Fonts] section
+    // on Windows a long folder name in the form Windows reads at any length (windowsPath)
     if (!drawing.fontsDir.empty())
+#ifdef _WIN32
+        l.set_fonts_dir(m->library, windowsPath(drawing.fontsDir).c_str());
+#else
         l.set_fonts_dir(m->library, drawing.fontsDir.c_str());
+#endif
     for (const auto& f : fonts)
         l.add_font(m->library, f.name.c_str(), reinterpret_cast<const char*>(f.data.data()),
                    static_cast<int>(f.data.size()));

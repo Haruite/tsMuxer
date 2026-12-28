@@ -86,7 +86,9 @@ bool deleteFile(const string& fileName)
         dryRun::forget(fileName);
         return true;
     }
-    return unlink(fileName.c_str()) == 0;
+    const bool gone = unlink(fileName.c_str()) == 0;
+    writtenFiles::removed(fileName, gone);  // its number may go to another file next
+    return gone;
 }
 
 // What an entry of a directory listing is. A symbolic link reports itself as a link, and some file systems report
@@ -108,8 +110,10 @@ static bool isEntryOfKind(const string& fullName, const dirent* entry, const boo
     return wantDir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
 }
 
-bool findFiles(const string& path, const string& fileMask, vector<string>* fileList, bool savePaths)
+bool findFiles(const string& folder, const string& fileMask, vector<string>* fileList, bool savePaths)
 {
+    // The name of a file follows the folder as given, which may come without its last slash
+    const string path = folder.empty() || folder.back() == '/' ? folder : folder + "/";
     // Inside a disc image the names match as on Windows, not by case: a disc is made to be read on any system.
     if (discImage::split(path, nullptr, nullptr))
     {

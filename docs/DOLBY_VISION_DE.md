@@ -1,10 +1,10 @@
+[English](DOLBY_VISION.md) | [Deutsch](DOLBY_VISION_DE.md) | [日本語](DOLBY_VISION_JA.md)
+
 # Dolby Vision
 
 tsMuxeR kann eine Dual-Layer-Disc mit Dolby Vision in einer einzigen Matroska-Datei ablegen und
 die Disc aus dieser Datei wieder erstellen. Diese Seite erklärt, was die Optionen bewirken und was
 dabei erhalten bleibt und was nicht.
-
-Aktualisiert bis 3.0.0.
 
 ## Wie eine Dual-Layer-Disc mit Dolby Vision aufgebaut ist
 

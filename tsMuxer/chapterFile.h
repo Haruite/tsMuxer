@@ -17,11 +17,11 @@
 // The format is told apart by looking at the text rather than at the extension, because a .txt with
 // XML in it is a thing that happens.
 //
-//   the simple text format, which eac3to writes and MKVToolNix calls OGM:
+//   the simple text format, also known as OGM chapters:
 //       CHAPTER01=00:00:00.000
 //       CHAPTER01NAME=Opening
 //
-//   Matroska XML, which mkvextract chapters writes:
+//   Matroska XML:
 //       <Chapters><EditionEntry><ChapterAtom>
 //         <ChapterTimeStart>00:00:00.000000000</ChapterTimeStart>
 //         <ChapterDisplay><ChapterString>Opening</ChapterString>
@@ -35,8 +35,9 @@ std::vector<AVChapter> readChapterFile(const std::string& fileName);
 
 // Seconds from one chapter time, such as 01:02:03.456 (the hours and the minutes may be left out; an empty
 // time is 0, as it always was). A time that is not written in digits, is negative, or is past 100,000
-// hours is refused with a message that starts with where (a file and line, or an option name).
-double chapterTimeToSeconds(const std::string& text, const std::string& where);
+// hours is refused with a message that starts with where (a file and line, or an option name), under errCode:
+// ERR_SOURCE for a time of a chapter file, ERR_USAGE for one of the MUXOPT line.
+double chapterTimeToSeconds(const std::string& text, const std::string& where, int errCode);
 
 // Writes the Matroska XML form. Chosen for the written side because it is the one that carries names
 // and languages and the one other tools read back without being told anything.

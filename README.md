@@ -4,6 +4,8 @@
 
 > **This repository is the only home of this tsMuxeR.** The source, the issues and the release packages are here, on GitHub, and nowhere else. No website is run by or for this project. `tsmuxer.net`, and any other site that offers tsMuxeR downloads, checksums or guides, is not connected to this repository or its author. What such a site offers may be out of date, and the files it links to can be changed at any time. Download tsMuxeR only from the [Releases page](https://github.com/teaching-droid/tsMuxer/releases) of this repository, and compare each package with the `.sha256` file published beside it.
 
+tsMuxeR is free software under the Apache License 2.0. It is provided "AS IS", WITHOUT WARRANTY OF ANY KIND. See [LICENSE](https://github.com/teaching-droid/tsMuxer/blob/master/LICENSE).
+
 ## Vision
 
 This project is for tsMuxer - a transport stream muxer for remuxing/muxing elementary streams. This is very useful for transcoding and this project is used in other products such as Universal Media Server.
@@ -25,10 +27,10 @@ Some of the major features include:
 * Ability to extract DTS core from DTS-HD
 * Ability to extract AC-3 core from E-AC3 (DD+) and TrueHD
 * Ability to join files
-* Output/Author to compliant Blu-ray Disc or AVCHD
+* Output/Author a Blu-ray Disc or AVCHD, as a folder or a disc image, with a warning where a track or its picture is not a format of the disc (codecs a disc has no form for, such as Opus, AV1 and FLAC, are refused)
 * Matroska (MKV/MKA) output, with track names and flags, chapters and ordered editions, attachments and tags, and splitting by size, duration or chapters
 * WebM output, for VP8, VP9 and AV1 video, Opus and Vorbis audio, and text subtitles as WebVTT
-* Subtitles from Matroska in SRT, ASS, SSA, WebVTT, DVD (VobSub) and DVB form, DVD subtitles from a DVD, its VOB files or an .idx/.sub pair, ASS and SSA from a file of their own, and from MP4 as timed text or WebVTT, kept in their own form in a Matroska output, or turned into PGS for a disc. ASS and SSA are drawn with libass, with their styles, positions and animations and the fonts attached to the file (the Windows packages include libass; on Linux and Mac it is the system's). DVB subtitles from a TS recording become PGS as well
+* Subtitles from Matroska in SRT, ASS, SSA, WebVTT, DVD (VobSub) and DVB form, DVD subtitles from a DVD, its VOB files or an .idx/.sub pair, and ASS and SSA from a file of their own, kept in their own form in a Matroska output, and from MP4 as WebVTT (kept in its own form) or timed text (kept as SRT text), or all of them turned into PGS for a disc. A WebVTT file (.vtt) is read as text subtitles; its cue settings are not used. ASS and SSA are drawn with libass, with their styles, positions and animations and the fonts attached to the file (the Windows packages include libass; on Linux and Mac it is the system's). DVB subtitles from a TS recording become PGS as well
 * Blu-ray text subtitles (TextST): as pictures on a disc or in a TS, and as SRT or as they are in a Matroska file
 * ARIB captions of ISDB recordings, carried as they are into a Matroska file
 * A remux of a Matroska file into a Matroska file keeps the tags about each track, the data stored beside each frame (BlockAdditions, such as HDR10+ metadata), and every edition and chapter of a single file that is not played as an ordered edition
@@ -37,11 +39,13 @@ Some of the major features include:
 * MP4 and MOV input with what the file says about itself: track names, the title, chapters, the cover picture and the colour and HDR data go into a Matroska output
 * A report of a run and a sample of a source, made by tsMuxeR, to attach to a problem report: see [Reporting a problem](docs/REPORTING_A_PROBLEM.md)
 * A Linux AppImage that runs on most current distributions, with what an update tool needs to fetch the next release
-* A Docker image of the command line, for x86-64 Linux, a NAS for example: see [DOCKER.md](docs/DOCKER.md)
+* `--scan`: a trial run that writes nothing and says every warning and refusal of the real run, with the files it would write and their sizes
+* A list of jobs run one after the other: `--batch` on the command line, and a queue in the window that is kept on disk
+* Interactive Graphics (IG) streams read from `.mnu` files, for Blu-ray, TS and M2TS output
 
 Additions in this fork (see [DISC_AUTHORING.md](docs/DISC_AUTHORING.md) for details):
 
-* `--bdmv-to-iso`: wrap an existing unprotected BDMV folder into a burnable BD-ROM ISO byte-for-byte, keeping BD-J menus and all clip/playlist references intact
+* `--bdmv-to-iso`: wrap an existing BDMV folder into a burnable BD-ROM ISO byte-for-byte, keeping BD-J menus and all clip/playlist references intact; a folder whose stream files cannot be read is refused
 * `--layer-break-guard`: zero-fill the defect-prone sectors around each layer transition of BD-R/RE DL and BD-R XL media, so the movie plays across the break without a pause (checked on burnt discs in players)
 * `--layer-break-lbn`: set the layer break sector(s); takes a comma list for 100/128 GB BD-R XL (2 or 3 breaks)
 * `--disc-size` / `--allow-oversize`: abort (or warn) before muxing if the image will not fit the target disc
@@ -64,26 +68,9 @@ explains, with diagrams, how the guard protects the movie and why a block of zer
 middle of the disc image never damages the video (also available
 [auf Deutsch](docs/LAYER_BREAK_BUFFER_DE.md) and [日本語で](docs/LAYER_BREAK_BUFFER_JA.md)).
 
-## Ethics
+## Code of conduct
 
-This project operates under the W3C's
-[Code of Ethics and Professional Conduct](https://www.w3.org/Consortium/cepc):
-
-> W3C is a growing and global community where participants choose to work
-> together, and in that process experience differences in language, location,
-> nationality, and experience. In such a diverse environment, misunderstandings
-> and disagreements happen, which in most cases can be resolved informally. In
-> rare cases, however, behavior can intimidate, harass, or otherwise disrupt one
-> or more people in the community, which W3C will not tolerate.
->
-> A Code of Ethics and Professional Conduct is useful to define accepted and
-> acceptable behaviors and to promote high standards of professional
-> practice. It also provides a benchmark for self evaluation and acts as a
-> vehicle for better identity of the organization.
-
-We hope that our community group act according to these guidelines, and that
-participants hold each other to these high standards. If you have any questions
-or are worried that the code isn't being followed, please contact the owner of the repository.
+Everyone who takes part is asked to keep to the [Code of conduct](CODE_OF_CONDUCT.md).
 
 
 ## Language
@@ -103,17 +90,19 @@ standard 32-bit and 64-bit builds run on Windows 7 and newer. No separate build 
 
 ## Downloads
 
-Ready-made binaries are produced by the build workflows: open the Actions tab, pick the
-newest "Build for Windows 64-bit" (or 32-bit / Linux / Mac) run and download its artifact.
+Releases are on the [Releases page](https://github.com/teaching-droid/tsMuxer/releases);
+[INSTALLATION.md](docs/INSTALLATION.md) says which file is for which system.
 The Windows zip is a self-contained folder: `tsMuxeR.exe` (command line), `tsMuxerGUI.exe`,
-and the Qt and runtime DLLs they need. Unzip it and run; nothing needs installing. Tagged
-versions additionally appear on the Releases page.
+and the Qt and runtime DLLs they need. Unzip it and run; nothing needs installing.
+
+Builds between releases come from the build workflows: open the Actions tab, pick the
+newest "Build for Windows 64-bit" (or 32-bit / Linux / Mac) run on master and download its artifact.
 
 ## History
 
 This project was created by Roman Vasilenko, with the last public release 20th January 2014. It was open sourced on 23rd July 2019, to aid the future development.
 
-The copyright and licence notices are in [NOTICE](NOTICE), [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). Every source file changed in this fork says so in its first lines.
+The copyright and license notices are in [NOTICE](NOTICE), [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). Every source file changed in this fork says so in its first lines.
 
 ## Installation
 
@@ -128,8 +117,6 @@ Please see [USAGE.md](docs/USAGE.md) for usage instructions.
 The following is a list of changes that will need to be made to the original source code and project in general:
 
 * MPEG-4 ASP (Part 2) is read from MP4 and MOV into a Matroska output only; it cannot go into a TS, though the TS specification defines it
-* has issues with 24-bit DTS Express
-* issues with the 3D plane lists when there are mismatches between the MPLS and M2TS
 * AV1 in MPEG-TS plays only where the player or demuxer supports the AOM draft specification for it, which few do
 
 ## Contributing
@@ -182,7 +169,7 @@ Version numbering follows the [Semantic versioning](https://semver.org/) approac
 
 We're using the Apache 2.0 license for simplicity and flexibility. You are free to use it in your own project.
 
-Distributed builds bundle third-party software. In particular, the graphical interface links the Qt framework under the LGPLv3. Each package holds the notices and license texts of what it bundles: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for Windows, [packaging/notices/macOS.txt](packaging/notices/macOS.txt) for macOS, [packaging/notices/AppImage.txt](packaging/notices/AppImage.txt) for the AppImage and [packaging/notices/Docker.txt](packaging/notices/Docker.txt) for the Docker image, with the full license texts in the [licenses/](licenses/) folder.
+Distributed builds bundle third-party software. In particular, the graphical interface links the Qt framework under the LGPLv3. Each package holds the notices and license texts of what it bundles: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for Windows, [packaging/notices/macOS.txt](packaging/notices/macOS.txt) for macOS and [packaging/notices/AppImage.txt](packaging/notices/AppImage.txt) for the AppImage, with the full license texts in the [licenses/](licenses/) folder.
 
 ## Credits
 

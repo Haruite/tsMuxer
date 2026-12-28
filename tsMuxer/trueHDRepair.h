@@ -45,7 +45,7 @@ class TrueHDRepair
     std::vector<discAudio::Clip> m_clips;
     std::string m_ffmpeg;
     discAudio::Copies m_copies;
-    MLPCodec m_codec;
+    TrueHdHeader m_codec;
     size_t m_clip = 0;
     int64_t m_first = INT64_MIN;
     int64_t m_inputEnd = INT64_MIN;

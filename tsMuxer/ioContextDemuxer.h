@@ -1,9 +1,12 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #ifndef IO_CONTEXT_DEMUXER_H_
 #define IO_CONTEXT_DEMUXER_H_
 
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "abstractDemuxer.h"
@@ -34,9 +37,9 @@ class ParsedTrackPrivData
     virtual ~ParsedTrackPrivData() = default;
 
     virtual void setPrivData(uint8_t* buff, int size) {}
-    virtual void extractData(AVPacket* pkt, uint8_t* buff, int size) = 0;
+    virtual void extractData(MediaPacket* pkt, uint8_t* buff, int size) = 0;
     // What the converter still holds when its track ends, as one more packet: true when it filled pkt.
-    virtual bool finish(AVPacket* pkt) { return false; }
+    virtual bool finish(MediaPacket* pkt) { return false; }
     virtual unsigned newBufferSize(uint8_t* buff, unsigned size) { return 0; }
     // How the source framed its start codes, for the track types that rebuild Annex-B. Everything
     // else has no start codes to write and ignores it. See parseStartCodeRule in nalUnits.h.
@@ -58,67 +61,42 @@ enum class IOContextTrackType
     DATA = 0x40
 };
 
-double av_int2dbl(uint64_t v);
-float av_int2flt(uint32_t v);
-
+// A track of a file as its reader keeps it, whatever the container. It owns what it holds.
 struct Track
 {
-    Track() : num(0), uid(0), stream_index(0), codec_priv_size(0), flags(0)
+    // What it is
+    IOContextTrackType kind = IOContextTrackType::UNDEFINED;
+    int64_t number = 0;  // the number the blocks of the file name it by
+    uint64_t uid = 0;
+    bool isDefault = false;      // the file marks it as one to be played without being asked for
+    bool blocksDropped = false;  // nothing of it is read: the file does not say what it holds
+
+    // Its codec
+    std::optional<std::string> codecId;              // as the file names it; an empty name is not the same as none
+    std::vector<uint8_t> codecPrivate;               // the settings the file holds for the decoder
+    bool codecPrivateGiven = false;                  // the file has an element for them, if only an empty one
+    std::unique_ptr<ParsedTrackPrivData> converter;  // makes packets of its stored frames; none: they go as they are
+
+    // Its texts
+    std::string title;
+    std::string language;        // three letters, empty where the file gives none
+    std::string languageTag;     // the language as a tag (pt-BR, es-419, zh-Hant), empty where the file gives none
+    bool languageGiven = false;  // the file names the language itself, rather than leaving it to the default
+
+    // Its times
+    uint64_t frameNs = 0;   // how long a frame lasts, 0 where the file does not say
+    int64_t delayNs = 0;    // the samples of a block begin that much before its time
+    double timeFactor = 0;  // the times of its blocks are to be multiplied by it, 0 for none
+
+    // How its frames are packed: below 0 not at all, else the number of the method, and the bytes that belong to it
+    int32_t packing = -1;
+    std::vector<uint8_t> packingData;
+
+    [[nodiscard]] int codecPrivateSize() const { return static_cast<int>(codecPrivate.size()); }
+    [[nodiscard]] bool codecIdBegins(const std::string_view with) const
     {
-        name = codec_id = codec_name = nullptr;
-        parsed_priv_data = nullptr;
-        codec_priv = nullptr;
-        memset(language, 0, sizeof(language));
-        memset(languageBCP47, 0, sizeof(languageBCP47));
-        hasLanguageElement = false;
-        default_duration = 0;
-        codecDelayNs = 0;
-        timestampScale = 0;
-        encodingAlgo = 0;
-        type = IOContextTrackType::UNDEFINED;
+        return codecId && codecId->starts_with(with);
     }
-
-    ~Track()
-    {
-        delete[] name;
-        delete[] codec_id;
-        delete[] codec_name;
-        // codec_priv was left out of this list. Every mp4 with a glbl or an avcC atom leaked it,
-        // and it is allocated with new[] at all four sites that set it.
-        delete[] codec_priv;
-        delete parsed_priv_data;
-    }
-
-    IOContextTrackType type;
-    /* Unique track number and track ID. stream_index is the index that
-     * the calling app uses for this track. */
-    int64_t num;
-    uint64_t uid;
-    int stream_index;
-
-    char* name;
-    char language[4];
-    // The Matroska LanguageBCP47 element as it stands (pt-BR, es-419, zh-Hant), empty without one. Plain arrays and no
-    // std::string, because a Matroska track is zeroed memory that no constructor ever runs on.
-    // 40 characters held a tag such as de-CH, but a tag with its extensions and private parts can be longer, and one
-    // of 40 or more was dropped without a word.
-    char languageBCP47[256];
-    bool hasLanguageElement;  // the Language element was there, rather than its default
-
-    char* codec_id;
-    char* codec_name;
-
-    unsigned char* codec_priv;
-    int codec_priv_size;
-    ParsedTrackPrivData* parsed_priv_data;
-    uint64_t default_duration;
-    int64_t codecDelayNs;   // Matroska CodecDelay: the samples of a block begin that much before its time
-    double timestampScale;  // Matroska TrackTimestampScale; 0 when the track has none (as 1)
-
-    int32_t encodingAlgo;                   // compression algorithm
-    std::vector<uint8_t> encodingAlgoPriv;  // compression parameters
-    // MatroskaTrackFlags flags;
-    int flags;
 };
 
 class IOContextDemuxer : public AbstractDemuxer
@@ -155,18 +133,17 @@ class IOContextDemuxer : public AbstractDemuxer
     int64_t m_processedBytes;
     int64_t m_lastProcessedBytes;
 
-    void skip_bytes(uint64_t size);
-    unsigned get_buffer(uint8_t* binary, unsigned size);
-    bool url_fseek(int64_t offset);
-    int64_t get_be64();
-    unsigned int get_be32();
-    uint16_t get_be16();
-    int get_be24();
-    int get_byte();
+    void skipAhead(uint64_t size);
+    unsigned readInto(uint8_t* dest, unsigned size);
+    bool seekTo(int64_t offset);
+    int64_t readBE64();
+    unsigned int readBE32();
+    uint16_t readBE16();
+    int readBE24();
+    int readByte();
 
-    unsigned int get_le16();
-    unsigned int get_le24();
-    unsigned int get_le32();
+    unsigned int readLE16();
+    unsigned int readLE32();
 };
 
 #endif

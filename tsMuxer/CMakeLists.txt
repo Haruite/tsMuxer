@@ -15,15 +15,18 @@ add_executable (tsmuxer
   wavpackStreamReader.cpp
   wavpackFile.cpp
   mkvCopyStreamReader.cpp
+  wvttCopy.cpp
   videoCopyStreamReader.cpp
   bdSsifImport.cpp
   abstractDemuxer.cpp
   abstractMuxer.cpp
   ac3Codec.cpp
+  ac3ReducedRate.cpp
   ac3StreamReader.cpp
   assFile.cpp
   diagnosticReport.cpp
   streamReport.cpp
+  scanChecks.cpp
   sampleCutter.cpp
   batchRunner.cpp
   pgsForcedFilter.cpp
@@ -33,13 +36,14 @@ add_executable (tsmuxer
   bitStream.cpp
   bitmapSubtitles.cpp
   blurayHelper.cpp
+  burstUnpacker.cpp
   chapterFile.cpp
   bufferedFileReader.cpp
   bufferedFileWriter.cpp
   bufferedReader.cpp
   bufferedReaderManager.cpp
   combinedH264Demuxer.cpp
-  convertUTF.cpp
+  utfcodec.cpp
   discMeta.cpp
   discTitles.cpp
   doviLib.cpp
@@ -59,10 +63,12 @@ add_executable (tsmuxer
   iso_writer.cpp
   latm.cpp
   lpcmStreamReader.cpp
+  macLanguage.cpp
   main.cpp
   matroskaDemuxer.cpp
   matroskaMuxer.cpp
   matroskaParser.cpp
+  matroskaReader.cpp
   metaDemuxer.cpp
   mlpCodec.cpp
   mlpStreamReader.cpp
@@ -70,8 +76,10 @@ add_executable (tsmuxer
   audioRepair.cpp
   trueHDRepair.cpp
   trueHDAC3MergeReader.cpp
+  trueHdParts.cpp
   movDemuxer.cpp
   mp3Codec.cpp
+  mp4Esds.cpp
   h264PictureEnd.cpp
   hevcPictureEnd.cpp
   mpeg2PictureEnd.cpp
@@ -90,8 +98,10 @@ add_executable (tsmuxer
   playlistOutput.cpp
   programStreamDemuxer.cpp
   pgsStreamReader.cpp
+  igStreamReader.cpp
   simplePacketizerReader.cpp
   singleFileMuxer.cpp
+  soundFrames.cpp
   srtStreamReader.cpp
   textSubtitles.cpp
   textSubtitlesRender.cpp
@@ -102,6 +112,7 @@ add_executable (tsmuxer
   tsPacket.cpp
   utf8Converter.cpp
   vc1Parser.cpp
+  vc1SimpleMain.cpp
   vc1StreamReader.cpp
   vod_common.cpp
   vvc.cpp

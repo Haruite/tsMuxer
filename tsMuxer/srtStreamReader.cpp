@@ -12,10 +12,11 @@
 #include <sstream>
 #include <string>
 
-#include "convertUTF.h"
+#include "byteOrder.h"
 #include "fs/systemlog.h"
 #include "matroskaParser.h"
 #include "utf8Converter.h"
+#include "utfcodec.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
 
@@ -202,7 +203,7 @@ void SRTStreamReader::checkUtf8Guess(const uint8_t* line, const ptrdiff_t len)
     if (std::all_of(line, line + len, [](const uint8_t c) { return c < 0x80; }))
         return;
     m_utf8Guessed = false;
-    if (convertUTF::isLegalUTF8String(line, static_cast<size_t>(len)))
+    if (utfcodec::isUtf8(line, static_cast<size_t>(len)))
         return;
 #ifdef _WIN32
     m_srcFormat = UtfConverter::SourceFormat::sfANSI;
@@ -260,7 +261,7 @@ bool SRTStreamReader::detectSrcFormat(const uint8_t* dataStart, const size_t len
             THROW(ERR_SOURCE, what.str())
         }
     }
-    if (hasUtf8Bom || convertUTF::isLegalUTF8String(dataStart, checkLen))
+    if (hasUtf8Bom || utfcodec::isUtf8(dataStart, checkLen))
     {
         m_charSize = 1;
         m_srcFormat = UtfConverter::SourceFormat::sfUTF8;
@@ -278,16 +279,16 @@ bool SRTStreamReader::detectSrcFormat(const uint8_t* dataStart, const size_t len
         m_charSize = 4;
         prefixLen = 4;
         m_splitterOfs = 3;
-        m_long_N = my_htonl(0x0000000a);
-        m_long_R = my_htonl(0x0000000d);
+        m_long_N = 0x0000000a;
+        m_long_R = 0x0000000d;
     }
     else if (dataStart[0] == 0xFF && dataStart[1] == 0xFE && dataStart[2] == 0 && dataStart[3] == 0)
     {
         m_srcFormat = UtfConverter::SourceFormat::sfUTF32le;
         m_charSize = 4;
         prefixLen = 4;
-        m_long_N = my_htonl(0x0a000000);
-        m_long_R = my_htonl(0x0d000000);
+        m_long_N = 0x0a000000;
+        m_long_R = 0x0d000000;
     }
     else if (dataStart[0] == 0xFE && dataStart[1] == 0xFF)
     {
@@ -295,16 +296,16 @@ bool SRTStreamReader::detectSrcFormat(const uint8_t* dataStart, const size_t len
         m_charSize = 2;
         prefixLen = 2;
         m_splitterOfs = 1;
-        m_short_N = my_htons(0x000a);
-        m_short_R = my_htons(0x000d);
+        m_short_N = 0x000a;
+        m_short_R = 0x000d;
     }
     else if (dataStart[0] == 0xFF && dataStart[1] == 0xFE)
     {
         m_srcFormat = UtfConverter::SourceFormat::sfUTF16le;
         m_charSize = 2;
         prefixLen = 2;
-        m_short_N = my_htons(0x0a00);
-        m_short_R = my_htons(0x0d00);
+        m_short_N = 0x0a00;
+        m_short_R = 0x0d00;
     }
     else
     {
@@ -336,9 +337,9 @@ int SRTStreamReader::parseText(uint8_t* dataStart, const size_t len)
     const auto isChar = [this](const uint8_t* p, const bool lineFeed)
     {
         if (m_charSize == 2)
-            return loadUnaligned<uint16_t>(p) == (lineFeed ? m_short_N : m_short_R);
+            return loadBE16(p) == (lineFeed ? m_short_N : m_short_R);
         if (m_charSize == 4)
-            return loadUnaligned<uint32_t>(p) == (lineFeed ? m_long_N : m_long_R);
+            return loadBE32(p) == (lineFeed ? m_long_N : m_long_R);
         return *p == (lineFeed ? '\n' : '\r');
     };
     // A line ends with an LF, a CR LF, or a CR alone, which is how files from the classic Mac OS end their lines: such
@@ -421,7 +422,7 @@ bool SRTStreamReader::hasVisibleText(const std::string& text)
     return false;
 }
 
-int SRTStreamReader::flushPacket(AVPacket& avPacket)
+int SRTStreamReader::flushPacket(MediaPacket& avPacket)
 {
     reportSkippedLines();
     if (!m_keepText)
@@ -444,8 +445,8 @@ int SRTStreamReader::flushPacket(AVPacket& avPacket)
             continue;
         if (first)
         {
-            avPacket.pts = avPacket.dts = inMs * INTERNAL_PTS_PER_MS;
-            avPacket.duration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
+            avPacket.presentTime = avPacket.decodeTime = inMs * INTERNAL_PTS_PER_MS;
+            avPacket.shownDuration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
             first = false;
         }
         if (m_demuxMode)
@@ -458,9 +459,9 @@ int SRTStreamReader::flushPacket(AVPacket& avPacket)
     }
     if (!first)
     {
-        avPacket.data = m_textPacket.data();
-        avPacket.size = static_cast<int>(m_textPacket.size());
-        avPacket.flags = AVPacket::IS_IFRAME;
+        avPacket.payload = m_textPacket.data();
+        avPacket.payloadSize = static_cast<int>(m_textPacket.size());
+        avPacket.packetFlags = MediaPacket::IS_IFRAME;
     }
     // Nothing is left over here today: in Matroska output each subtitle has already gone out as its own
     // packet by the time the data ends. Should one ever remain, it is said, never lost in silence.
@@ -477,19 +478,23 @@ int SRTStreamReader::flushPacket(AVPacket& avPacket)
         LTRACE(LT_WARN, 2,
                "Warning: track " << m_streamIndex << ": " << m_invalidUtf8Cues
                                  << " subtitles in all held bytes that are not valid UTF-8.");
-    m_lengthlessCues = m_invalidUtf8Cues = 0;
+    if (m_pastClockCues > 1)
+        LTRACE(LT_WARN, 2,
+               "Warning: track " << m_streamIndex << ": " << m_pastClockCues
+                                 << " subtitles in all end later than the internal clock goes and were left out.");
+    m_lengthlessCues = m_invalidUtf8Cues = m_pastClockCues = 0;
     return 0;
 }
 
-void SRTStreamReader::startTextPacket(AVPacket& avPacket)
+void SRTStreamReader::startTextPacket(MediaPacket& avPacket)
 {
-    avPacket.codec = this;
-    avPacket.codecID = CODEC_S_SRT;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.flags = 0;
-    avPacket.duration = 0;
+    avPacket.producer = this;
+    avPacket.codecNumber = CODEC_S_SRT;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.packetFlags = 0;
+    avPacket.shownDuration = 0;
     m_textPacket.clear();
 }
 
@@ -581,9 +586,22 @@ void SRTStreamReader::appendSrtRecord(const std::string& text, const int64_t inM
     newLine();
 }
 
+// A stream is read a packet at a time, so the record left out is the last one made, which m_textPacket still holds
+void SRTStreamReader::recordLeftOut(const MediaPacket& packet)
+{
+    if (!m_keepText || !m_demuxMode || m_srtRecords == 0 || packet.payload != m_textPacket.data() ||
+        packet.payloadSize != static_cast<int>(m_textPacket.size()))
+        return;
+    const std::string number = std::to_string(m_srtRecords) + "\r\n";
+    const size_t from = m_srtRecords == 1 ? 3 : 0;  // the byte order mark of the first record
+    if (m_textPacket.size() >= from + number.size() &&
+        std::equal(number.begin(), number.end(), m_textPacket.begin() + static_cast<std::ptrdiff_t>(from)))
+        --m_srtRecords;
+}
+
 // One subtitle as text: its UTF-8 text with the lines joined by a line feed and every tag as written,
 // at its start, with its length as the duration. In a demux, the same subtitle as an SRT record.
-int SRTStreamReader::readTextPacket(AVPacket& avPacket)
+int SRTStreamReader::readTextPacket(MediaPacket& avPacket)
 {
     startTextPacket(avPacket);
     for (;;)
@@ -608,17 +626,17 @@ int SRTStreamReader::readTextPacket(AVPacket& avPacket)
             appendSrtRecord(cue.text, inMs, outMs);
         else
             m_textPacket.assign(cue.text.begin(), cue.text.end());
-        avPacket.data = m_textPacket.data();
-        avPacket.size = static_cast<int>(m_textPacket.size());
-        avPacket.pts = avPacket.dts = inMs * INTERNAL_PTS_PER_MS;
+        avPacket.payload = m_textPacket.data();
+        avPacket.payloadSize = static_cast<int>(m_textPacket.size());
+        avPacket.presentTime = avPacket.decodeTime = inMs * INTERNAL_PTS_PER_MS;
         // A subtitle without an end is shown until the next one: no duration
-        avPacket.duration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
-        avPacket.flags = AVPacket::IS_IFRAME;
+        avPacket.shownDuration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
+        avPacket.packetFlags = MediaPacket::IS_IFRAME;
         return 0;
     }
 }
 
-int SRTStreamReader::readPacket(AVPacket& avPacket)
+int SRTStreamReader::readPacket(MediaPacket& avPacket)
 {
     if (m_keepText)
         return readTextPacket(avPacket);
@@ -664,6 +682,11 @@ uint8_t* SRTStreamReader::renderNextMessage(uint32_t& renderedLen)
                     LTRACE(LT_WARN, 2,
                            "Warning: track " << m_streamIndex << ": " << m_shrunkCues
                                              << " subtitles in all did not fit the picture and were drawn smaller.");
+                if (m_unfitCues > 1)
+                    LTRACE(LT_WARN, 2,
+                           "Warning: track " << m_streamIndex << ": " << m_unfitCues
+                                             << " subtitles in all did not fit the picture at any size and were drawn "
+                                                "at the smallest size.");
                 if (m_unseenCues > 1)
                     LTRACE(LT_WARN, 2,
                            "Warning: track " << m_streamIndex << ": " << m_unseenCues
@@ -673,6 +696,11 @@ uint8_t* SRTStreamReader::renderNextMessage(uint32_t& renderedLen)
                     LTRACE(LT_WARN, 2,
                            "Warning: track " << m_streamIndex << ": " << m_invalidUtf8Cues
                                              << " subtitles in all held bytes that are not valid UTF-8.");
+                if (m_pastClockCues > 1)
+                    LTRACE(LT_WARN, 2,
+                           "Warning: track " << m_streamIndex << ": " << m_pastClockCues
+                                             << " subtitles in all end later than the internal clock goes and were "
+                                                "left out.");
                 m_unseenReported = true;
             }
             return nullptr;
@@ -967,6 +995,21 @@ void SRTStreamReader::addCue(const std::string& cueText, const double inTime, co
 {
     const std::string text = m_webVtt ? webVttToSrtText(cueText) : cueText;
     ++m_cuesRead;
+    // A time later than the internal clock goes (LATEST_SUBTITLE_MS, about 483 000 hours) runs over it: it would come
+    // out as another time
+    if (constexpr double latestS = static_cast<double>(LATEST_SUBTITLE_MS) / 1000.0;
+        inTime > latestS || outTime > latestS)
+    {
+        if (!m_pastClockReported)
+            LTRACE(LT_WARN, 2,
+                   "Warning: a subtitle of track " << m_streamIndex << " ends more than "
+                                                   << LATEST_SUBTITLE_MS / 3600000
+                                                   << " hours after the start, later than the internal clock goes. It "
+                                                      "is left out.");
+        m_pastClockReported = true;
+        ++m_pastClockCues;
+        return;
+    }
     // save-srt is asked for by its file name: the file itself is made with the first subtitle written
     if (!m_saveSrtName.empty() && !m_keepText)
         saveSrtCue(text, inTime, outTime, m_untilNext);
@@ -980,13 +1023,12 @@ void SRTStreamReader::addCue(const std::string& cueText, const double inTime, co
         return;
     }
 #ifndef _WIN32
-    // Drawn, a byte that is not valid UTF-8 is drawn as the replacement character (convertUTF::IterateUTF8Chars), as
+    // Drawn, a byte that is not valid UTF-8 is drawn as the replacement character (utfcodec::forEachCodePoint), as
     // kept as text it is written as one, and it is said as it is there. Without a word the marks were the only sign:
     // on Linux and macOS a file in a legacy code page is read as UTF-8, and a file that starts in plain ASCII is
     // taken for UTF-8 there to its end, so a subtitle in cp1252 or Shift-JIS is drawn with U+FFFD for its letters.
     // Windows draws such text in the active code page (toWide), so there is nothing to say there.
-    if (!convertUTF::isLegalUTF8String(reinterpret_cast<const uint8_t*>(text.data()), text.size()) &&
-        m_invalidUtf8Cues++ == 0)
+    if (!utfcodec::isUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()) && m_invalidUtf8Cues++ == 0)
         LTRACE(LT_WARN, 2,
                "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(inTime, ',')
                                  << " holds bytes that are not valid UTF-8, drawn as the replacement character "
@@ -1165,21 +1207,21 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
     // the same steps to the same size as before, with less than half the measuring.
     //
     // ** A SIZE THAT CANNOT FIT IS NOT MEASURED. ** A line is at least as tall as the line height of its largest piece,
-    // which is about the font size (DejaVu Sans on FreeType: 1.04 x), so at line-spacing=1 a piece larger than four
+    // which is about the font size (DejaVu Sans on FreeType: 1.04 x), so at any line spacing a piece larger than four
     // times the picture's height is more than three pictures tall: it never fits, and the search runs below that bound
     // alone, and never above 16,384, half the largest glyph FreeType draws. Measured, such a size cost a mux on Linux
     // and macOS its time or its end: FreeType draws each glyph to read its width, and at font-size=44000 a glyph is
     // about 30,000 by 20,000 pixels, so 12 subtitles took 22 s and 607 MB (320x240); above about 49,000 a glyph is
     // larger than FreeType draws at all, and the mux ended with "Can't render symbol code", as <font size="+20"> on
     // font-size=65 did at 1080p. The search finds the same sizes as before, from sizes no larger than the bound: the 12
-    // subtitles take 0.05 s and 72 MB, with the same pictures. One result changes: a line-spacing below about 0.24
-    // counts a line as less tall than the picture although its glyphs are as tall as ever, so a short text such as "i"
-    // above the bound used to fit, and was drawn at its size, cut off by the picture; it is drawn at the bound now
-    // (font-size=5000 at 1080p and line-spacing=0.2: at 4320). A size of 0 or less is measured as before.
+    // subtitles take 0.05 s and 72 MB, with the same pictures. Every line counts at least as tall as itself (textFits),
+    // so no size above the bound fits at any line spacing. A size of 0 or less is measured as before.
     const std::vector<int> full = render->fittedSizes(piece.text);  // the sizes as written: m_fitScale is 1.0 here
     const int largest = full.empty() ? 0 : *std::max_element(full.begin(), full.end());
     const int bound = (std::min)(4 * render->m_height, 16384);
     const bool tooLarge = largest > bound && bound > 0;
+    bool unfit = false;   // no size fits: drawn at the smallest size (said below, where something is drawn)
+    double shrunk = 0.0;  // the scale a subtitle that does not fit is drawn at (said below, where something is drawn)
     if (hasVisibleText(piece.text) && (tooLarge || !render->textFits(piece.text)))
     {
         double lo = 0.0;
@@ -1221,19 +1263,33 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
         }
         render->m_fitScale = lo;
         m_lastFitScale = lo;
-        if (lo > 0.0 && m_shrunkCues++ == 0)
-            LTRACE(LT_WARN, 2,
-                   "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(piece.inTime, ',')
-                                     << " does not fit the picture, which usually means its font size is too large "
-                                        "for it. It is drawn smaller, at the largest size that fits ("
-                                     << (lround(lo * 100) == 0 ? std::string("less than 1")
-                                                               : std::to_string(lround(lo * 100)))
-                                     << "% of its size).");
+        unfit = lo == 0.0;
+        shrunk = lo;
     }
     uint8_t* rez = m_srtRender->doConvert(piece.text, animation, piece.inTime, piece.outTime, renderedLen, piece.hide);
     render->m_fitScale = 1.0;
     if (rez)
     {
+        // ** A SUBTITLE DRAWN SMALLER IS SAID WHERE IT IS DRAWN. ** It was said, and counted, before it was drawn, so
+        // one that then drew nothing was said to be drawn smaller and to be left out both, and counted in both totals.
+        if (shrunk > 0.0 && m_shrunkCues++ == 0)
+            LTRACE(LT_WARN, 2,
+                   "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(piece.inTime, ',')
+                                     << " does not fit the picture, which usually means its font size is too large "
+                                        "for it. It is drawn smaller, at the largest size that fits ("
+                                     << (lround(shrunk * 100) == 0 ? std::string("less than 1")
+                                                                   : std::to_string(lround(shrunk * 100)))
+                                     << "% of its size).");
+        // ** A SUBTITLE THAT FITS AT NO SIZE IS SAID. ** Where even the smallest sizes do not fit (a line wider than
+        // the picture at size 1, or lines that, with the spacing between them, are taller than the picture), the search
+        // ends at 0 and the subtitle was drawn at the smallest size without a word. It is drawn so still, and said; one
+        // that draws nothing at all is said to be left out instead (below).
+        if (unfit && m_unfitCues++ == 0)
+            LTRACE(LT_WARN, 2,
+                   "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(piece.inTime, ',')
+                                     << " does not fit the picture at any size, which usually means a line of it is "
+                                        "too long, or it has too many lines or too large a line spacing for it. It "
+                                        "is drawn at the smallest size.");
         m_screenShown = !piece.hide;
         return passOn(rez, renderedLen, &piece);
     }
@@ -1254,6 +1310,20 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
     return nullptr;
 }
 
+// The time by which a display set of PGS data (as doConvert writes it) is decoded: the latest time of its segments,
+// each its decoding time, or its presentation time where it has none of its own. data[from, to) is the set, and dts
+// its first decoding time as m_displaySets gives it.
+static int64_t setDecodedBy(uint8_t* data, const uint32_t from, const uint32_t to, const int64_t dts)
+{
+    int32_t after = 0;  // how long after dts, on the 32 bits of the data's time stamps
+    for (uint32_t pos = from; pos + 13 <= to; pos += 13 + loadBE16(data + pos + 11))
+    {
+        const uint32_t t = loadBE32(data + pos + 6) != 0 ? loadBE32(data + pos + 6) : loadBE32(data + pos + 2);
+        after = (std::max)(after, static_cast<int32_t>(t - static_cast<uint32_t>(dts)));
+    }
+    return dts + after;
+}
+
 // ** THE CLEAR OF A SUBTITLE IS DECODED NO LATER THAN THE NEXT ONE. ** A subtitle is decoded for as long as the whole
 // screen takes to clear, and more, before it is shown: 65 ms on a picture of 1920x1080. Where the one before ended
 // less than that before it, the clear of the one before, decoded just before that end, came after it in decoding
@@ -1264,13 +1334,13 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
 // file, the next cue; from a container, the next block of the track (addNextCueStart).
 uint8_t* SRTStreamReader::passOn(uint8_t* data, uint32_t& len, const Piece* piece)
 {
+    const auto& sets = m_srtRender->m_displaySets;
     std::vector<uint8_t> tail;
     if (piece && piece->hide && piece->nextIn >= 0 &&
         m_srtRender->alignToGrid(piece->nextIn) > m_srtRender->alignToGrid(piece->outTime))
     {
         const int64_t earliestNext =
             llround(m_srtRender->alignToGrid(piece->nextIn) * 90000.0) - m_srtRender->longestDecodeLead();
-        const auto& sets = m_srtRender->m_displaySets;
         for (size_t i = 1; i < sets.size(); ++i)
             if (sets[i].second > earliestNext && sets[i].first < len)
             {
@@ -1278,6 +1348,30 @@ uint8_t* SRTStreamReader::passOn(uint8_t* data, uint32_t& len, const Piece* piec
                 len = sets[i].first;
                 break;
             }
+    }
+    // ** THE LAST SUBTITLE OF A FILE OF A JOIN IS DECODED IN TIME FOR THE NEXT FILE. ** The first subtitle of the next
+    // file is not known while this one is drawn, but where that file plays is (addJoint), and none of its subtitles
+    // starts before it. The display sets of a subtitle that could be decoded after the earliest time the next file's
+    // first one can be, its clear and the last steps of a fade, are decoded at that time at the latest, and not before
+    // the display set ahead of them is decoded: at a joint of MP4 files the clear of the file's last subtitle came
+    // after the next file's first subtitle in decoding order, the decoding times going back by up to 65 ms. Nothing is
+    // held, so nothing is handed on late where no subtitle follows.
+    else if (piece && piece->hide && piece->nextIn < 0 && !m_joints.empty())
+    {
+        if (const auto joint = m_joints.lower_bound(llround(piece->outTime * 1000.0)); joint != m_joints.end())
+        {
+            const int64_t earliestNext =
+                llround(m_srtRender->alignToGrid(static_cast<double>(*joint) / 1000.0) * 90000.0) -
+                m_srtRender->longestDecodeLead();
+            for (size_t i = 1; i < sets.size(); ++i)
+                if (sets[i].second > earliestNext && sets[i].first < len)
+                {
+                    const int64_t ahead = setDecodedBy(data, sets[i - 1].first, sets[i].first, sets[i - 1].second);
+                    text_subtitles::TextToPGSConverter::capDecodingTimes(data + sets[i].first, len - sets[i].first,
+                                                                         (std::max)(earliestNext, ahead));
+                    break;
+                }
+        }
     }
     if (!m_heldTail.empty())
     {

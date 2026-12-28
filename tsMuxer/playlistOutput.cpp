@@ -93,7 +93,7 @@ bool begins(const vector<uint8_t>& bytes, const char* sig, size_t size)
 }
 
 // ADTS and MPEG audio may pack multiple frames into a PES or split one across PES.
-struct FramedAudio : MP3Codec
+struct FramedAudio : MpegAudioHeaderParser
 {
     AACCodec aac;
     vector<uint8_t> pending;
@@ -109,15 +109,15 @@ struct FramedAudio : MP3Codec
         while (pending.size() - pos >= (adts ? AAC_HEADER_LEN : 4))
         {
             auto* x = pending.data() + pos;
-            const int n = adts ? AACCodec::getFrameSize(x) : mp3DecodeFrame(x, pending.data() + pending.size());
+            const int n = adts ? AACCodec::getFrameSize(x) : parseFrame(x, pending.data() + pending.size());
             if (n < (adts ? AAC_HEADER_LEN : 4))
                 THROW(ERR_SOURCE, "Invalid audio frame header at byte " << packet.byte)
             if (static_cast<size_t>(n) > pending.size() - pos)
                 break;
             if (adts && (!aac.decodeFrame(x, x + n) || aac.m_layer))
                 THROW(ERR_SOURCE, "Invalid ADTS frame at byte " << packet.byte)
-            const int rate = adts ? aac.m_sample_rate : m_sample_rate;
-            const int count = adts ? aac.m_samples : m_samples;
+            const int rate = adts ? aac.m_sample_rate : m_mpaSampleRate;
+            const int count = adts ? aac.m_samples : m_mpaFrameSamples;
             if (pos >= carry && anchor >= 0)
             {
                 next = anchor;
@@ -126,7 +126,7 @@ struct FramedAudio : MP3Codec
             }
             if (next < 0 || !rate || !count)
                 THROW(ERR_SOURCE, "Missing audio clock at byte " << packet.byte)
-            emit(x, n, next, count, rate, adts ? aac.m_channels : m_nb_channels);
+            emit(x, n, next, count, rate, adts ? aac.m_channels : m_mpaChannels);
             const auto ticks = [rate](int64_t value) { return (value * 90000 + rate / 2) / rate; };
             next += ticks(samples + count) - ticks(samples);
             samples += count;
@@ -168,7 +168,7 @@ struct Output::State
     std::unique_ptr<TrueHDRepair> repair;
     std::unique_ptr<discAudio::Repair> sound;
     int64_t reportedMissing = 0;
-    MLPCodec mlp;
+    TrueHdHeader mlp;
     MemoryBlock repaired;
     vector<uint8_t> scratch, style;
     std::unique_ptr<MatroskaCopyStreamReader> copy;
@@ -329,23 +329,23 @@ struct Output::State
             mks->intAddStream(span.file, "S_TEXT/UTF8", 1, params, copy.get());
             mks->openDstFile();
         }
-        AVPacket packet;
-        packet.stream_index = 1;
+        MediaPacket packet;
+        packet.trackNo = 1;
         const int64_t local = from + span.offset() - part.spans.front().start + shift;
         if (local + until - from <= 0)
             return;
-        packet.pts = packet.dts = (std::max<int64_t>)(0, local) * SCALE;
-        packet.duration = (until - from + (std::min<int64_t>)(0, local)) * SCALE;
+        packet.presentTime = packet.decodeTime = (std::max<int64_t>)(0, local) * SCALE;
+        packet.shownDuration = (until - from + (std::min<int64_t>)(0, local)) * SCALE;
         // MatroskaCopyStreamReader prefixes every block with a big-endian
         // BlockAdditions length. TextST has no additions.
         scratch.resize(4 + n);
         std::fill_n(scratch.data(), 4, 0);
         memcpy(scratch.data() + 4, data, n);
-        packet.data = scratch.data();
-        packet.size = n + 4;
-        packet.flags = AVPacket::IS_IFRAME;
-        packet.codec = copy.get();
-        packet.codecID = copy->getCodecInfo().codecID;
+        packet.payload = scratch.data();
+        packet.payloadSize = n + 4;
+        packet.packetFlags = MediaPacket::IS_IFRAME;
+        packet.producer = copy.get();
+        packet.codecNumber = copy->getCodecInfo().codecID;
         if (!mks->muxPacket(packet))
             THROW(ERR_OUTPUT, "Cannot write TextST to " << path)
         if (!part.frames)
@@ -353,9 +353,9 @@ struct Output::State
             bdmv::Sha256 hash;
             hash.add(style.data(), style.size());
             part.styleHash = hash.digest();
-            part.cueStart = packet.pts / SCALE;
+            part.cueStart = packet.presentTime / SCALE;
         }
-        part.cueEnd = (std::max)(part.cueEnd, (packet.pts + packet.duration) / SCALE);
+        part.cueEnd = (std::max)(part.cueEnd, (packet.presentTime + packet.shownDuration) / SCALE);
         mark(from + span.offset());
     }
 
@@ -376,7 +376,7 @@ struct Output::State
         if (!part.frames)
         {
             uint8_t header[128]{};
-            AVPacket pkt;
+            MediaPacket pkt;
             const int len = static_cast<BaseAbstractStreamReader*>(pcm.get())->writeAdditionData(
                 header, header + sizeof(header), pkt, nullptr);
             write(header, len);
@@ -395,22 +395,22 @@ struct Output::State
         {
             if (size - off < 4)
                 THROW(ERR_SOURCE, "Short TrueHD access unit")
-            const int n = MLPCodec::getFrameSize(data + off);
+            const int n = TrueHdHeader::unitLength(data + off);
             if (n < 8 || static_cast<size_t>(n) > size - off)
                 THROW(ERR_SOURCE, "Invalid TrueHD access unit length")
-            if (n >= MLP_FULL_HEADER_LEN && !memcmp(data + off + 4, "\xf8\x72\x6f\xba", 4))
+            if (n >= TRUEHD_FULL_HEADER_SIZE && !memcmp(data + off + 4, "\xf8\x72\x6f\xba", 4))
             {
                 auto* unit = const_cast<uint8_t*>(data + off);
-                if (!mlp.decodeFrame(unit, unit + n))
+                if (!mlp.checkUnit(unit, unit + n))
                     THROW(ERR_SOURCE, "Invalid TrueHD major sync")
-                part.channels = mlp.m_channels;
-                if (mlp.m_substreams == 4 || part.profile.empty())
-                    part.profile = mlp.m_substreams == 4 ? "TrueHD Atmos" : "TrueHD";
+                part.channels = mlp.channels;
+                if (mlp.substreamCount == 4 || part.profile.empty())
+                    part.profile = mlp.substreamCount == 4 ? "TrueHD Atmos" : "TrueHD";
             }
-            if (mlp.m_samplerate)
+            if (mlp.sampleRate)
             {
                 write(data + off, n);
-                mark(time, mlp.m_samples, mlp.m_samplerate);
+                mark(time, mlp.samplesPerUnit, mlp.sampleRate);
             }
             else
                 part.dropped += n;
@@ -845,12 +845,12 @@ struct Output::State
                 write(p.bytes.data(), p.bytes.size());
                 if (!core)
                 {
-                    if (p.bytes.size() >= MLP_FULL_HEADER_LEN && !memcmp(p.bytes.data() + 4, "\xf8\x72\x6f\xba", 4))
+                    if (p.bytes.size() >= TRUEHD_FULL_HEADER_SIZE && !memcmp(p.bytes.data() + 4, "\xf8\x72\x6f\xba", 4))
                     {
                         scratch = p.bytes;
-                        mlp.decodeFrame(scratch.data(), scratch.data() + scratch.size());
+                        mlp.checkUnit(scratch.data(), scratch.data() + scratch.size());
                     }
-                    mark(t, mlp.m_samples, mlp.m_samplerate);
+                    mark(t, mlp.samplesPerUnit, mlp.sampleRate);
                 }
             }
         }
@@ -934,7 +934,7 @@ struct Output::State
             if (!mks->doFlush() || !mks->close())
                 THROW(ERR_OUTPUT, "Cannot finish " << path)
             File result;
-            if (!result.open(path.c_str(), File::ofRead) || !result.size(&part.bytes))
+            if (!result.open(path.c_str(), File::ofRead | File::ofDryRead) || !result.size(&part.bytes))
                 THROW(ERR_OUTPUT, "Cannot verify " << path)
             return;
         }

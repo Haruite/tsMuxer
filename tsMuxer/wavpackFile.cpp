@@ -3,6 +3,7 @@
 #include "wavpackFile.h"
 
 #include <fs/discImage.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -10,7 +11,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -179,16 +179,15 @@ bool prepareWavpackFile(const std::string& fileName)
     const std::filesystem::path path = sourcePath(name);
     std::error_code ec;
     const auto fileSize = static_cast<int64_t>(std::filesystem::file_size(path, ec));
-    std::ifstream file(path, std::ios::binary);
-    if (ec || !file)
+    if (ec || !std::ifstream(path, std::ios::binary))
         return false;  // said by whatever opens it, as for any file that cannot be opened
     if (fileSize > MAX_WAVPACK_BYTES)
         THROW(ERR_SOURCE, "The WavPack file " << name << " is " << fileSize / (1024 * 1024)
                                               << " MiB. tsMuxeR reads a WavPack file into memory, up to "
                                               << MAX_WAVPACK_BYTES / (1024 * 1024) << " MiB.")
-    std::vector<uint8_t> data(static_cast<size_t>(fileSize));
-    file.read(reinterpret_cast<char*>(data.data()), fileSize);
-    data.resize(static_cast<size_t>(file.gcount()));
+    std::vector<uint8_t> data;
+    if (!readSource(name, data))
+        return false;
 
     // the blocks, a frame each run from an initial to a final block
     std::vector<Frame> frames;
@@ -292,10 +291,8 @@ bool prepareWavpackFile(const std::string& fileName)
     if (firstFlags & HYBRID_FLAG)
     {
         std::string correction = name + (name.compare(name.size() - 2, 2, "WV") == 0 ? "C" : "c");
-        std::ifstream cfile(sourcePath(correction), std::ios::binary);
-        if (cfile)
+        if (std::vector<uint8_t> cdata; readSource(correction, cdata))
         {
-            std::vector<uint8_t> cdata((std::istreambuf_iterator<char>(cfile)), std::istreambuf_iterator<char>());
             const auto cframes = readCorrection(cdata);
             size_t c = 0;
             int64_t matched = 0;

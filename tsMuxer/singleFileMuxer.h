@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #ifndef SINGLE_FILE_MUXER_H_
 #define SINGLE_FILE_MUXER_H_
@@ -22,12 +22,20 @@ class SingleFileMuxer final : public AbstractMuxer
    public:
     SingleFileMuxer(MuxerManager* owner);
     ~SingleFileMuxer() override;
-    bool muxPacket(AVPacket& avPacket) override;
+    bool muxPacket(MediaPacket& avPacket) override;
     void intAddStream(const std::string& streamName, const std::string& codecName, int streamIndex,
                       const std::map<std::string, std::string>& params, AbstractStreamReader* codecReader) override;
     bool doFlush() override;
     bool close() override;
     void openDstFile() override;
+
+    // The demux of a --cut-start: the time of the first picture written, or of the cut where no picture is (atPicture
+    // false). The name of a sound file says where its sound starts against it.
+    void setCutStart(const int64_t time, const bool atPicture)
+    {
+        m_cut = atPicture ? Cut::AtPicture : Cut::AtTime;
+        m_cutStart = time;
+    }
 
    protected:
     void parseMuxOpt(const std::string& opts) override;
@@ -55,6 +63,9 @@ class SingleFileMuxer final : public AbstractMuxer
             CoreOnly       // the core on its own, .ac3
         };
         Part m_part_of = Part::Everything;
+        bool m_sound = false;
+        bool m_begun = false;     // a packet was written,
+        int64_t m_firstTime = 0;  // and the time of the first one
         [[nodiscard]] bool takes(const bool isCorePacket) const
         {
             return m_part_of == Part::Everything || (m_part_of == Part::CoreOnly) == isCorePacket;
@@ -73,6 +84,14 @@ class SingleFileMuxer final : public AbstractMuxer
         ~StreamInfo() { delete[] m_buffer; }
     };
     int m_lastIndex;
+    enum class Cut
+    {
+        None,
+        AtTime,
+        AtPicture
+    };
+    Cut m_cut = Cut::None;  // setCutStart
+    int64_t m_cutStart = 0;
     // ** THE FORCED PICTURES OF A PGS TRACK AS A FILE OF THEIR OWN ** (pgsForcedFilter.h): <name>.forced.sup beside
     // <name>.sup, for a track that has forced pictures and others. The file is made when its first picture is
     // written, so a track without forced pictures, or of forced pictures alone, leaves none.
@@ -102,15 +121,22 @@ class SingleFileMuxer final : public AbstractMuxer
         bool failed = false;
     };
     std::map<int, ForcedVobSub> m_forcedVobSub;  // by stream index
-    void writeForcedVobSub(int streamIndex, const AVPacket& avPacket);
+    void writeForcedVobSub(int streamIndex, const MediaPacket& avPacket);
     std::map<std::string, int> m_trackNameTmp;
+    std::vector<std::string> m_partNames;  // the finished parts of split .wav files
+    // Whether a file of this job has that name already, in any folder: those of `except` do not count
+    [[nodiscard]] bool nameTaken(const std::string& name, const StreamInfo* except = nullptr) const;
+    // The name a file of the demux has in the end, where the files are written into a temporary folder first
+    [[nodiscard]] std::string finalName(const std::string& name) const;
+    // The next part of a split .wav file: the number goes up past the names of other tracks and of the sources
+    std::string nextPartName(StreamInfo* streamInfo);
     // std::map<int, std::string> m_fileNames;
     // std::map<int, File> m_file;
     // One track can write more than one file, so each index owns a list. Nearly every track has
     // exactly one entry in its list and behaves as it always did.
     std::map<int, std::vector<StreamInfo*>> m_streamInfo;
     void writeOutBuffer(StreamInfo* streamInfo);
-    bool muxPacketTo(StreamInfo* streamInfo, AVPacket& avPacket);
+    bool muxPacketTo(StreamInfo* streamInfo, MediaPacket& avPacket);
 };
 
 class SingleFileMuxerFactory final : public AbstractMuxerFactory

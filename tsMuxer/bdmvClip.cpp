@@ -752,6 +752,9 @@ void write(const Job& job, const string& directory)
         report.list("mapping").addObject().nullValue("sourcePid").number("outputPid", a->track.pid)
             .text("file", a->track.file).number("shift", a->track.shift);
     rewrite(job, info, probe, plan, base, report);
+    // A scan keeps lengths, not the output packets needed for the verification report.
+    if (dryRun::enabled())
+        return;
     Info written(base + ".clpi");
     if (written.start != info.start || written.end != info.end || written.streams != plan.streams)
         THROW(ERR_OUTPUT, "CLPI timing or program information changed during write")

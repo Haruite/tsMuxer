@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 
 #include "matroskaParser.h"
@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <set>
 
 #include <fs/systemlog.h>
 
 #include "bitStream.h"
+#include "byteOrder.h"
 #include "hevc.h"
 #include "nalUnits.h"
 #include "textSubtitles.h"
@@ -25,8 +27,6 @@ using namespace wave_format;
 ParsedH264TrackData::ParsedH264TrackData(uint8_t* buff, const int size) : ParsedTrackPrivData(buff, size), m_nalSize(0)
 {
     m_firstExtract = true;
-    if (buff == nullptr)
-        return;
     BitStreamReader bitReader{};
     try
     {
@@ -119,6 +119,12 @@ bool ParsedH264TrackData::nextNal(const uint8_t* curPos, const uint8_t* end, uin
     return static_cast<int64_t>(elSize) <= (end - curPos) - m_nalSize;
 }
 
+bool ParsedH264TrackData::firstUnitFits(const uint8_t* buff, const int size) const
+{
+    uint32_t elSize = 0;
+    return m_nalSize < 2 || m_nalSize > 4 || nextNal(buff, buff + size, elSize);
+}
+
 bool ParsedH264TrackData::spsppsExists(uint8_t* buff, const int size)
 {
     const uint8_t* curPos = buff;
@@ -138,7 +144,7 @@ bool ParsedH264TrackData::spsppsExists(uint8_t* buff, const int size)
     return spsFound && ppsFound;
 }
 
-void ParsedH264TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedH264TrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     if (m_nalSize < 2 || m_nalSize > 4)
         THROW(ERR_SOURCE, "Unsupported nal unit size " << static_cast<int>(m_nalSize))
@@ -148,11 +154,18 @@ void ParsedH264TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int si
     const uint8_t* end = buff + size;
     int elements = 0;
 
+    // A first block that carries its own parameter sets gets none of the CodecPrivate's, but the CodecPrivate may hold
+    // more than parameter sets: units of it the block lacks (privUnitsMissingFrom) are written after its own sets
+    std::vector<const std::vector<uint8_t>*> privUnits;
     if (m_firstExtract && spsppsExists(buff, size))
+    {
         m_firstExtract = false;
+        privUnits = privUnitsMissingFrom(buff, size);
+    }
 
     if (m_firstExtract)
         newBufSize += static_cast<int>(getSPSPPSLen());
+    for (const auto* u : privUnits) newBufSize += static_cast<int>(u->size()) + 4;
 
     // The sizing walk and the copy walk below stop at the same NAL unit, so the copy can never write more
     // than was measured here. A NAL unit whose length runs past the end of the block is left out, with
@@ -181,28 +194,42 @@ void ParsedH264TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int si
     // source's own framing was three, one byte per NAL goes unused and the packet is sized below
     // from what was actually produced.
     newBufSize += elements * (4 - m_nalSize);
-    pkt->data = new uint8_t[newBufSize];
+    pkt->payload = new uint8_t[newBufSize];
 
-    uint8_t* dst = pkt->data;
+    uint8_t* dst = pkt->payload;
     if (m_firstExtract)
     {
         dst += writeSPSPPS(dst);
     }
+    const auto writePrivUnits = [&]()
+    {
+        for (const auto* u : privUnits)
+        {
+            writeNalHeader(dst, nalTypeOf(u->data(), static_cast<int>(u->size())));
+            memcpy(dst, u->data(), u->size());
+            dst += u->size();
+        }
+        privUnits.clear();
+    };
     curPos = buff;
     for (int n = 0; n < elements && nextNal(curPos, end, elSize); ++n)
     {
-        writeNalHeader(dst, nalTypeOf(curPos + m_nalSize, static_cast<int>(elSize)));
+        const int nalType = nalTypeOf(curPos + m_nalSize, static_cast<int>(elSize));
+        if (!privUnits.empty() && !isSetOrDelimiter(nalType))
+            writePrivUnits();
+        writeNalHeader(dst, nalType);
         assert(elSize == 0 || (curPos[m_nalSize] & 0x80) == 0);
         memcpy(dst, curPos + m_nalSize, elSize);
         curPos += m_nalSize + elSize;
         dst += elSize;
     }
-    pkt->size = static_cast<int>(dst - pkt->data);
+    writePrivUnits();
+    pkt->payloadSize = static_cast<int>(dst - pkt->payload);
     m_firstExtract = false;
 }
 
 // ----------- H.265 -----------------
-ParsedH265TrackData::ParsedH265TrackData(const uint8_t* buff, const int size) : ParsedH264TrackData(nullptr, 0)
+ParsedH265TrackData::ParsedH265TrackData(const uint8_t* buff, const int size)
 {
     m_spsPpsList = hevc_extract_priv_data(buff, size, &m_nalSize);
 }
@@ -235,8 +262,42 @@ bool ParsedH265TrackData::spsppsExists(uint8_t* buff, const int size)
     return vpsFound && spsFound && ppsFound;
 }
 
+// ** THE HDR10 VALUES OF THE CODECPRIVATE ARE KEPT. ** An hvcC may carry prefix SEI besides the parameter sets, such as
+// the mastering display and light level (137, 144) of a file whose blocks carry them nowhere. Where the first block had
+// its own VPS, SPS and PPS, the whole CodecPrivate was left out, and those values with it: no output had them, a disc
+// not at any IRAP and a Matroska file not in its Colour element. A prefix SEI unit of it is written after the block's
+// own sets where the block has none of its first message's type, so a block that repeats them in-band is unchanged.
+std::vector<const std::vector<uint8_t>*> ParsedH265TrackData::privUnitsMissingFrom(const uint8_t* buff,
+                                                                                   const int size) const
+{
+    std::set<uint8_t> blockTypes;
+    const uint8_t* curPos = buff;
+    const uint8_t* end = buff + size;
+    uint32_t elSize = 0;
+    while (nextNal(curPos, end, elSize))
+    {
+        const uint8_t* nal = curPos + m_nalSize;
+        if (elSize >= 3 && nalTypeOf(nal, static_cast<int>(elSize)) == static_cast<int>(HevcUnit::NalType::SEI_PREFIX))
+            blockTypes.insert(nal[2]);
+        curPos += m_nalSize + elSize;
+    }
+    std::vector<const std::vector<uint8_t>*> rez;
+    for (const auto& u : m_spsPpsList)
+        if (u.size() >= 3 &&
+            nalTypeOf(u.data(), static_cast<int>(u.size())) == static_cast<int>(HevcUnit::NalType::SEI_PREFIX) &&
+            blockTypes.count(u[2]) == 0)
+            rez.push_back(&u);
+    return rez;
+}
+
+bool ParsedH265TrackData::isSetOrDelimiter(const int nalType) const
+{
+    return nalType == static_cast<int>(HevcUnit::NalType::VPS) || nalType == static_cast<int>(HevcUnit::NalType::SPS) ||
+           nalType == static_cast<int>(HevcUnit::NalType::PPS) || nalType == static_cast<int>(HevcUnit::NalType::AUD);
+}
+
 // ----------- H.266 -----------------
-ParsedH266TrackData::ParsedH266TrackData(const uint8_t* buff, const int size) : ParsedH264TrackData(nullptr, 0)
+ParsedH266TrackData::ParsedH266TrackData(const uint8_t* buff, const int size)
 {
     m_spsPpsList = vvc_extract_priv_data(buff, size, &m_nalSize);
 }
@@ -281,7 +342,7 @@ ParsedAV1TrackData::ParsedAV1TrackData(const uint8_t* buff, const int size) : m_
     m_configOBUs = av1_extract_priv_data(buff, size);
 }
 
-void ParsedAV1TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedAV1TrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     // Convert AV1 OBUs from MKV's low-overhead format (obu_has_size_field=1,
     // LEB128 sizes) to start-code-prefixed format for internal processing.
@@ -295,29 +356,22 @@ void ParsedAV1TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int siz
     const uint8_t* end = buff + size;
     size_t totalSize = 0;
 
-    // Add config OBU sizes if first extract
+    // The config OBUs that go in front of the first block (av1_config_obus_for)
+    std::vector<uint8_t> config;
     if (m_firstExtract)
-    {
-        for (const auto& obu : m_configOBUs) totalSize += obu.size();
-    }
+        config = av1_config_obus_for(m_configOBUs, buff, end);
+    totalSize += config.size();
 
     // Estimate size for converted OBUs (start code + header + emulation overhead)
     // +4 for the TD boundary marker
     totalSize += size * 2 + 16 + 4;
 
-    pkt->data = new uint8_t[totalSize];
-    uint8_t* dst = pkt->data;
+    pkt->payload = new uint8_t[totalSize];
+    uint8_t* dst = pkt->payload;
 
     // Insert config OBUs before first frame
-    if (m_firstExtract)
-    {
-        for (const auto& obu : m_configOBUs)
-        {
-            memcpy(dst, obu.data(), obu.size());
-            dst += obu.size();
-        }
-        m_firstExtract = false;
-    }
+    dst = std::copy(config.begin(), config.end(), dst);
+    m_firstExtract = false;
 
     // Temporal Delimiter OBU as block boundary marker (start-code + header byte 0x10)
     *dst++ = 0x00;
@@ -367,7 +421,7 @@ void ParsedAV1TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int siz
         if (obuPayloadSize > 0)
         {
             const int encoded =
-                av1_add_emulation_prevention(payload, payload + obuPayloadSize, dst, totalSize - (dst - pkt->data));
+                av1_add_emulation_prevention(payload, payload + obuPayloadSize, dst, totalSize - (dst - pkt->payload));
             if (encoded > 0)
                 dst += encoded;
             else
@@ -381,7 +435,7 @@ void ParsedAV1TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int siz
         src = payload + obuPayloadSize;
     }
 
-    pkt->size = static_cast<int>(dst - pkt->data);
+    pkt->payloadSize = static_cast<int>(dst - pkt->payload);
 }
 
 // ------------ VC-1 ---------------
@@ -418,24 +472,24 @@ ParsedVC1TrackData::ParsedVC1TrackData(uint8_t* buff, const int size, const bool
     m_firstPacket = true;
 }
 
-void ParsedVC1TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedVC1TrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     if (size < 0)
     {
-        pkt->data = nullptr;
-        pkt->size = 0;
+        pkt->payload = nullptr;
+        pkt->payloadSize = 0;
         return;
     }
 
     // Allocation accounts for: size + seqHeader (if first packet) + 4-byte frame header (if needed).
     // The dst pointer advances by exactly seqHeader.size() and/or 4 before copying the remaining
     // size bytes, so the total write fits the allocation precisely.
-    pkt->size = size + (m_firstPacket ? static_cast<int>(m_seqHeader.size()) : 0);
+    pkt->payloadSize = size + (m_firstPacket ? static_cast<int>(m_seqHeader.size()) : 0);
     const bool addFrameHdr = !(size >= 4 && buff[0] == 0 && buff[1] == 0 && buff[2] == 1);
     if (addFrameHdr)
-        pkt->size += 4;
-    pkt->data = new uint8_t[pkt->size];
-    uint8_t* dst = pkt->data;
+        pkt->payloadSize += 4;
+    pkt->payload = new uint8_t[pkt->payloadSize];
+    uint8_t* dst = pkt->payload;
     if (m_firstPacket && !m_seqHeader.empty())
     {
         memcpy(dst, m_seqHeader.data(), m_seqHeader.size());
@@ -453,6 +507,26 @@ void ParsedVC1TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int siz
 }
 
 // ------------ AAC --------------
+
+namespace
+{
+// The bits of a frame, from the highest of its first byte on; past its end they read as 0, and ok() says so
+struct FrameBits
+{
+    const uint8_t* data;
+    int64_t size;  // in bits
+    int64_t pos = 0;
+    uint32_t get(const int n)
+    {
+        uint32_t value = 0;
+        for (int i = 0; i < n; ++i, ++pos)
+            value = value << 1 | (pos < size ? data[pos >> 3] >> (7 - (pos & 7)) & 1 : 0);
+        return value;
+    }
+    void skip(const int64_t n) { pos += n; }
+    [[nodiscard]] bool ok() const { return pos <= size; }
+};
+}  // namespace
 
 ParsedAACTrackData::ParsedAACTrackData(uint8_t* buff, const int size, const int sampleRate, const int channels)
     : ParsedTrackPrivData(buff, size)
@@ -474,42 +548,156 @@ ParsedAACTrackData::ParsedAACTrackData(uint8_t* buff, const int size, const int 
         return;
     }
     m_aacRaw.readConfig(buff, size);
+    FrameBits config{buff, static_cast<int64_t>(size) * 8};
+    const auto objectType = [&config]
+    {
+        const int type = static_cast<int>(config.get(5));
+        return type == 31 ? 32 + static_cast<int>(config.get(6)) : type;
+    };
+    int object = objectType();
+    // the sampling frequency of the core (of AAC; for HE-AAC the output rate follows), by its index or written out
+    static constexpr int RATES[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                      22050, 16000, 12000, 11025, 8000,  7350};
+    const uint32_t rateIndex = config.get(4);
+    const int rate = rateIndex == 15 ? static_cast<int>(config.get(24)) : rateIndex < 13 ? RATES[rateIndex] : 0;
+    const int channelConfig = static_cast<int>(config.get(4));
+    if (object == 5 || object == 29)  // HE-AAC: the output rate, then the core
+    {
+        if (config.get(4) == 15)
+            config.skip(24);
+        object = objectType();
+    }
+    // a frame holds 1024 samples, or 960 where the GASpecificConfig says so (frameLengthFlag)
+    const bool generalAudio = object >= 1 && object <= 7 && object != 5;
+    const int samples = generalAudio && config.get(1) ? 960 : 1024;
+    if (config.ok())
+    {
+        m_frameObject = object;
+        m_frameChannels = channelConfig;
+        if (generalAudio && rate > 0)
+            m_frameNs = (INT64_C(1000000000) * samples + rate / 2) / rate;
+    }
 }
 
-void ParsedAACTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+// ** A FRAME OF ANOTHER TRACK IS NOT TAKEN FOR AAC. ** A block whose damaged track number named an AAC track was
+// handed on as an AAC frame, and the sound got the bytes of the picture or of other sound. A frame of AAC Main, LC
+// or LTP of a channel configuration of 1 to 7 begins, after any data and fill elements, with a single channel or a
+// channel pair (whichever layout the stream switches to), holds at most 6144 bytes, and its first channel stream has
+// no more scale factor bands than any sampling frequency has, no prediction in LC, and a stereo mask that is not the
+// reserved one; or it is an empty frame. A frame that is none of these is not one of the track. Coupling and program
+// config elements are not followed further, nor is any other configuration. The size holds for a frame of any
+// first element: a block of a picture that began as a coupling or program config element was taken for AAC.
+int ParsedAACTrackData::frameFits(const uint8_t* buff, const int size) const
+{
+    static constexpr uint32_t MAX_LONG_BANDS = 51;  // of the sampling frequency with the most
+    if ((m_frameObject != 1 && m_frameObject != 2 && m_frameObject != 4) || m_frameChannels < 1 ||
+        m_frameChannels > 7 || size <= 0)
+        return -1;
+    if (size > 6144)  // more than 8 channels hold more
+        return 0;
+    FrameBits bits{buff, static_cast<int64_t>(size) * 8};
+    while (true)
+    {
+        const uint32_t element = bits.get(3);
+        if (!bits.ok())
+            return 0;
+        if (element == 4)  // data stream element
+        {
+            bits.skip(4);
+            const bool align = bits.get(1);
+            int64_t count = bits.get(8);
+            if (count == 255)
+                count += bits.get(8);
+            if (align)
+                bits.pos = (bits.pos + 7) & ~int64_t{7};
+            bits.skip(8 * count);
+            if (!bits.ok())
+                return 0;
+            continue;
+        }
+        if (element == 6)  // fill element
+        {
+            int64_t count = bits.get(4);
+            if (count == 15)
+                count += static_cast<int64_t>(bits.get(8)) - 1;
+            bits.skip(8 * count);
+            if (!bits.ok())
+                return 0;
+            continue;
+        }
+        if (element == 2 || element == 5)  // coupling channel, program config
+            return 1;
+        if (element == 7)  // the end at once: an empty frame, then only padding
+            return std::all_of(buff + 1, buff + size, [](const uint8_t b) { return b == 0; }) ? 1 : 0;
+        if (element == 3)  // a low frequency channel first
+            return 0;
+        bits.skip(4);  // element_instance_tag
+        const bool common = element == 1 && bits.get(1);
+        if (!common)
+            bits.skip(8);  // global_gain
+        bits.skip(1);      // ics_reserved_bit
+        const uint32_t sequence = bits.get(2);
+        bits.skip(1);  // window_shape
+        bool predictor = false;
+        if (sequence == 2)  // eight short windows: max_sfb and the grouping
+            bits.skip(4 + 7);
+        else
+        {
+            if (bits.get(6) > MAX_LONG_BANDS)
+                return 0;
+            predictor = bits.get(1);
+            if (predictor && m_frameObject == 2)
+                return 0;
+        }
+        if (common && !predictor && bits.get(2) == 3)  // ms_mask_present 3 is reserved
+            return 0;
+        return bits.ok() ? 1 : 0;
+    }
+}
+
+// The length field of an ADTS header has 13 bits and counts the header: a longer frame cannot be told in it, and
+// the frames after it are not found.
+bool ParsedAACTrackData::fitsAdtsFrame(const int size) const
+{
+    return static_cast<int64_t>(size) + AAC_HEADER_LEN + static_cast<int64_t>(m_aacRaw.inBandPce().size()) <= 0x1FFF;
+}
+
+void ParsedAACTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     // A layout given by a program config element goes into every frame: an ADTS header cannot name it.
     const auto& pce = m_aacRaw.inBandPce();
     const int headerLen = AAC_HEADER_LEN + static_cast<int>(pce.size());
-    pkt->size = size + headerLen;
-    pkt->data = new uint8_t[pkt->size];
-    m_aacRaw.buildADTSHeader(pkt->data, size + headerLen);
+    pkt->payloadSize = size + headerLen;
+    // the header writer works in words of 4 bytes, which it reads and writes back: a header over (almost) no data
+    // must have them inside the buffer
+    pkt->payload = new uint8_t[(std::max)(pkt->payloadSize, AAC_HEADER_LEN + 4)];
+    m_aacRaw.buildADTSHeader(pkt->payload, size + headerLen);
     if (!pce.empty())
-        memcpy(pkt->data + AAC_HEADER_LEN, pce.data(), pce.size());
-    memcpy(pkt->data + headerLen, buff, size);
+        memcpy(pkt->payload + AAC_HEADER_LEN, pce.data(), pce.size());
+    memcpy(pkt->payload + headerLen, buff, size);
 }
 
 // ------------ LPCM --------------
 ParsedLPCMTrackData::ParsedLPCMTrackData(MatroskaTrack* track)
-    : ParsedTrackPrivData(track->codec_priv, track->codec_priv_size)
+    : ParsedTrackPrivData(track->codecPrivate.data(), track->codecPrivateSize())
 {
-    m_convertBytes = strEndWith(track->codec_id, "/BIG");
-    const auto audiotrack = reinterpret_cast<MatroskaAudioTrack*>(track);
+    m_convertBytes = strEndWith(*track->codecId, "/BIG");
+    const auto audiotrack = static_cast<const MkvTrack*>(track);
     m_channels = audiotrack->channels;
-    m_bitdepth = audiotrack->bitdepth;
+    m_bitdepth = audiotrack->bitsPerSample;
 
-    buildWaveHeader(m_waveBuffer, audiotrack->samplerate, m_channels, m_channels >= 6, m_bitdepth,
-                    !strcmp(track->codec_id, MATROSKA_CODEC_ID_AUDIO_PCM_FLOAT));
+    buildWaveHeader(m_waveBuffer, audiotrack->outputRate, m_channels, m_channels >= 6, m_bitdepth,
+                    track->codecId == kCodecA_PCM_FLOAT_IEEE);
 
-    if (track->codec_priv_size == sizeof(WAVEFORMATPCMEX))
-        memcpy(m_waveBuffer.data() + 20, track->codec_priv, track->codec_priv_size);
+    if (track->codecPrivateSize() == sizeof(WAVEFORMATPCMEX))
+        memcpy(m_waveBuffer.data() + 20, track->codecPrivate.data(), track->codecPrivateSize());
 }
 
-void ParsedLPCMTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedLPCMTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
-    pkt->size = size + static_cast<int>(m_waveBuffer.size());
-    pkt->data = new uint8_t[pkt->size];
-    uint8_t* dst = pkt->data;
+    pkt->payloadSize = size + static_cast<int>(m_waveBuffer.size());
+    pkt->payload = new uint8_t[pkt->payloadSize];
+    uint8_t* dst = pkt->payload;
     if (!m_waveBuffer.isEmpty())
     {
         memcpy(dst, m_waveBuffer.data(), m_waveBuffer.size());
@@ -530,17 +718,17 @@ ParsedAC3TrackData::ParsedAC3TrackData(uint8_t* buff, const int size) : ParsedTr
     m_shortHeaderMode = false;
 }
 
-void ParsedAC3TrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedAC3TrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     if (m_firstPacket && size > 2)
     {
-        if (AV_RB16(buff) != 0x0b77)
+        if (loadBE16(buff) != 0x0b77)
             m_shortHeaderMode = true;
     }
     m_firstPacket = false;
-    pkt->size = size + (m_shortHeaderMode ? 2 : 0);
-    pkt->data = new uint8_t[pkt->size];
-    uint8_t* dst = pkt->data;
+    pkt->payloadSize = size + (m_shortHeaderMode ? 2 : 0);
+    pkt->payload = new uint8_t[pkt->payloadSize];
+    uint8_t* dst = pkt->payload;
     if (m_shortHeaderMode)
     {
         *dst++ = 0x0b;
@@ -722,7 +910,7 @@ ParsedSRTTrackData::ParsedSRTTrackData(uint8_t* buff, const int size, const Form
     m_packetCnt = 0;
 }
 
-void ParsedSRTTrackData::extractData(AVPacket* pkt, uint8_t* buff, int size)
+void ParsedSRTTrackData::extractData(MediaPacket* pkt, uint8_t* buff, int size)
 {
     // ASS, SSA and WebVTT reach the SRT reader as SRT text, which tsMuxeR renders to PGS or keeps as text. They were
     // not read at all: a Matroska file with such a track listed it as a stream of unknown type.
@@ -749,21 +937,21 @@ void ParsedSRTTrackData::extractData(AVPacket* pkt, uint8_t* buff, int size)
         prefix = "\xEF\xBB\xBF";  // UTF-8 header
     prefix += int32ToStr(++m_packetCnt);
     prefix += "\n";
-    prefix += floatToTime(static_cast<double>(pkt->pts) / INTERNAL_PTS_FREQ, ',');
+    prefix += floatToTime(static_cast<double>(pkt->presentTime) / INTERNAL_PTS_FREQ, ',');
     prefix += " --> ";
     // A SimpleBlock carries no duration, and a track without a DefaultDuration then shows each
     // block until the next one (RFC 9559). The end used to be written from the "no timestamp"
     // value, a time hours away. No end is written instead, which the SRT reader takes as until the
     // next subtitle.
-    if (pkt->duration != AV_NOPTS_VALUE_INTERNAL)
-        prefix += floatToTime(static_cast<double>(pkt->pts + pkt->duration) / INTERNAL_PTS_FREQ, ',');
+    if (pkt->shownDuration != TIME_UNSET)
+        prefix += floatToTime(static_cast<double>(pkt->presentTime + pkt->shownDuration) / INTERNAL_PTS_FREQ, ',');
     prefix += '\n';
     const std::string postfix = "\n\n";
-    pkt->size = static_cast<int>(size + prefix.length() + postfix.length());
-    pkt->data = new uint8_t[pkt->size];
-    memcpy(pkt->data, prefix.c_str(), prefix.length());
-    memcpy(pkt->data + prefix.length(), buff, size);
-    memcpy(pkt->data + prefix.length() + size, postfix.c_str(), postfix.length());
+    pkt->payloadSize = static_cast<int>(size + prefix.length() + postfix.length());
+    pkt->payload = new uint8_t[pkt->payloadSize];
+    memcpy(pkt->payload, prefix.c_str(), prefix.length());
+    memcpy(pkt->payload + prefix.length(), buff, size);
+    memcpy(pkt->payload + prefix.length() + size, postfix.c_str(), postfix.length());
 }
 
 // ------------ FLAC ---------------
@@ -775,7 +963,7 @@ ParsedFLACTrackData::ParsedFLACTrackData(uint8_t* buff, const int size)
         m_codecPrivate.assign(buff, buff + size);
 }
 
-void ParsedFLACTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedFLACTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     if (m_firstPacket && !m_codecPrivate.empty())
     {
@@ -783,34 +971,34 @@ void ParsedFLACTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int si
         // so the stream reader can parse it via findFrame().
         m_firstPacket = false;
         const int privSize = static_cast<int>(m_codecPrivate.size());
-        pkt->size = privSize + size;
-        pkt->data = new uint8_t[pkt->size];
-        memcpy(pkt->data, m_codecPrivate.data(), privSize);
-        memcpy(pkt->data + privSize, buff, size);
+        pkt->payloadSize = privSize + size;
+        pkt->payload = new uint8_t[pkt->payloadSize];
+        memcpy(pkt->payload, m_codecPrivate.data(), privSize);
+        memcpy(pkt->payload + privSize, buff, size);
     }
     else
     {
         // Subsequent frames: pass through unchanged.
-        pkt->size = size;
-        pkt->data = new uint8_t[size];
-        memcpy(pkt->data, buff, size);
+        pkt->payloadSize = size;
+        pkt->payload = new uint8_t[size];
+        memcpy(pkt->payload, buff, size);
     }
 }
 
 // ------------ VP8 and VP9 ---------------
-void ParsedVpxTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedVpxTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     // Escaping adds at most one byte for every two.
     const size_t room = static_cast<size_t>(size) + size / 2 + 8;
-    pkt->data = new uint8_t[room];
-    pkt->data[0] = 0;
-    pkt->data[1] = 0;
-    pkt->data[2] = 1;
-    int encoded = size > 0 ? NALUnit::encodeNAL(buff, buff + size, pkt->data + 3, room - 4) : 0;
+    pkt->payload = new uint8_t[room];
+    pkt->payload[0] = 0;
+    pkt->payload[1] = 0;
+    pkt->payload[2] = 1;
+    int encoded = size > 0 ? NALUnit::encodeNAL(buff, buff + size, pkt->payload + 3, room - 4) : 0;
     if (encoded < 0)
         encoded = 0;
-    pkt->data[3 + encoded] = 0x80;
-    pkt->size = encoded + 4;
+    pkt->payload[3 + encoded] = 0x80;
+    pkt->payloadSize = encoded + 4;
 }
 
 // ------------ Vorbis and ALAC ---------------
@@ -821,12 +1009,12 @@ ParsedMarkedTrackData::ParsedMarkedTrackData(const char* mark, const uint8_t* bu
         m_codecPrivate.assign(buff, buff + size);
 }
 
-void ParsedMarkedTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedMarkedTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     const int head = m_firstPacket && !m_codecPrivate.empty() ? 12 + static_cast<int>(m_codecPrivate.size()) : 0;
-    pkt->size = head + 4 + size;
-    pkt->data = new uint8_t[pkt->size];
-    uint8_t* dst = pkt->data;
+    pkt->payloadSize = head + 4 + size;
+    pkt->payload = new uint8_t[pkt->payloadSize];
+    uint8_t* dst = pkt->payload;
     const auto be32 = [&dst](const uint32_t v)
     {
         for (int i = 3; i >= 0; --i) *dst++ = static_cast<uint8_t>(v >> (8 * i));
@@ -845,19 +1033,19 @@ void ParsedMarkedTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int 
 }
 
 // ------------ a track copied as it is ---------------
-void ParsedCopyTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedCopyTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
-    pkt->size = 4 + 8 + 8 + 1 + 4 + static_cast<int>(m_additions.size()) + 4 + size;
-    pkt->data = new uint8_t[pkt->size];
-    uint8_t* dst = pkt->data;
+    pkt->payloadSize = 4 + 8 + 8 + 1 + 4 + static_cast<int>(m_additions.size()) + 4 + size;
+    pkt->payload = new uint8_t[pkt->payloadSize];
+    uint8_t* dst = pkt->payload;
     const auto be = [&dst](const uint64_t v, const int bytes)
     {
         for (int i = bytes - 1; i >= 0; --i) *dst++ = static_cast<uint8_t>(v >> (8 * i));
     };
     memcpy(dst, "MKCP", 4);
     dst += 4;
-    be(static_cast<uint64_t>(pkt->pts), 8);
-    be(static_cast<uint64_t>(pkt->duration == AV_NOPTS_VALUE_INTERNAL ? -1 : pkt->duration), 8);
+    be(static_cast<uint64_t>(pkt->presentTime), 8);
+    be(static_cast<uint64_t>(pkt->shownDuration == TIME_UNSET ? -1 : pkt->shownDuration), 8);
     *dst++ = 1;  // subtitle blocks are each a point a player can start from
     be(m_additions.size(), 4);
     if (!m_additions.empty())
@@ -877,7 +1065,112 @@ ParsedOpusTrackData::ParsedOpusTrackData(uint8_t* buff, const int size)
         m_codecPrivate.assign(buff, buff + size);
 }
 
-void ParsedOpusTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+namespace
+{
+// A frame length of an Opus packet, in one or two bytes; false where the packet ends before it
+bool opusLength(const uint8_t*& p, const uint8_t* end, int& length)
+{
+    if (p >= end || (*p >= 252 && end - p < 2))
+        return false;
+    length = *p < 252 ? *p : p[1] * 4 + *p;
+    p += *p < 252 ? 1 : 2;
+    return true;
+}
+
+// The end of the Opus packet that begins at p, nullptr where it is not a well-formed one; delimited: a packet in the
+// self-delimiting framing, which a packet of several streams has for all of them but the last
+const uint8_t* opusPacketEnd(const uint8_t* p, const uint8_t* end, const bool delimited)
+{
+    static constexpr int MAX_FRAME = 1275;
+    if (p >= end)
+        return nullptr;
+    // the length of a frame of each configuration, in half milliseconds
+    static constexpr uint8_t halfMs[32] = {20, 40, 80, 120, 20, 40, 80, 120, 20, 40, 80, 120, 20, 40, 20, 40,
+                                           5,  10, 20, 40,  5,  10, 20, 40,  5,  10, 20, 40,  5,  10, 20, 40};
+    const int code = *p & 3;
+    const int frameHalfMs = halfMs[*p >> 3];
+    ++p;
+    int length = 0;
+    int second = 0;
+    switch (code)
+    {
+    case 0:  // one frame
+        if (delimited)
+            return opusLength(p, end, length) && length <= end - p ? p + length : nullptr;
+        return end - p <= MAX_FRAME ? end : nullptr;
+    case 1:  // two frames of one size
+        if (delimited)
+            return opusLength(p, end, length) && 2 * static_cast<int64_t>(length) <= end - p ? p + 2 * length : nullptr;
+        return (end - p) % 2 == 0 && (end - p) / 2 <= MAX_FRAME ? end : nullptr;
+    case 2:  // two frames, the size of the first one given
+        if (!opusLength(p, end, length))
+            return nullptr;
+        if (delimited)
+            return opusLength(p, end, second) && static_cast<int64_t>(length) + second <= end - p ? p + length + second
+                                                                                                  : nullptr;
+        return length <= end - p && end - p - length <= MAX_FRAME ? end : nullptr;
+    default:  // a number of frames, of one size (CBR) or of their own sizes (VBR), and padding
+    {
+        if (p >= end)
+            return nullptr;
+        const int frames = *p & 0x3F;
+        const bool vbr = *p & 0x80;
+        const bool padded = *p & 0x40;
+        ++p;
+        if (frames == 0 || frames * frameHalfMs > 240)  // at most 120 ms
+            return nullptr;
+        int64_t padding = 0;
+        for (bool more = padded; more;)
+        {
+            if (p >= end)
+                return nullptr;
+            more = *p == 255;
+            padding += more ? 254 : *p;
+            ++p;
+        }
+        int64_t total = 0;
+        for (int i = 0; vbr && i < frames - 1; ++i)
+        {
+            if (!opusLength(p, end, length) || length > MAX_FRAME)
+                return nullptr;
+            total += length;
+        }
+        if (delimited)
+        {
+            if (!opusLength(p, end, length) || length > MAX_FRAME)
+                return nullptr;
+            total = vbr ? total + length : static_cast<int64_t>(length) * frames;
+            return total + padding <= end - p ? p + total + padding : nullptr;
+        }
+        const int64_t rest = end - p - padding;
+        if (rest < 0)
+            return nullptr;
+        if (vbr)
+            return total <= rest && rest - total <= MAX_FRAME ? end : nullptr;
+        return rest % frames == 0 && rest / frames <= MAX_FRAME ? end : nullptr;
+    }
+    }
+}
+}  // namespace
+
+// ** A BLOCK OF ANOTHER TRACK IS NOT TAKEN FOR OPUS. ** A block whose damaged track number named an Opus track was
+// handed on as an Opus packet. A packet of the track is one well-formed Opus packet for each of its streams (the
+// OpusHead says how many), all but the last in the self-delimiting framing: its frames no longer than 1275 bytes,
+// their sizes as the frame count code gives them, at most 120 ms of sound. A block that is not is not one of the track.
+int ParsedOpusTrackData::packetFits(const uint8_t* buff, const int size) const
+{
+    if (m_codecPrivate.size() < 19 || memcmp(m_codecPrivate.data(), "OpusHead", 8) != 0 || size <= 0)
+        return -1;
+    const int streams = m_codecPrivate[18] != 0 && m_codecPrivate.size() >= 21 ? m_codecPrivate[19] : 1;
+    if (streams < 1)
+        return -1;
+    const uint8_t* end = buff + size;
+    const uint8_t* p = buff;
+    for (int i = 0; i < streams - 1 && p; ++i) p = opusPacketEnd(p, end, true);
+    return p && opusPacketEnd(p, end, false) == end ? 1 : 0;
+}
+
+void ParsedOpusTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     // Each Opus packet is prefixed with a 4-byte big-endian length so that
     // OpusStreamReader can find frame boundaries (Opus has no sync codes).
@@ -891,11 +1184,11 @@ void ParsedOpusTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int si
     const int privSize = m_firstPacket && !m_codecPrivate.empty() ? static_cast<int>(m_codecPrivate.size()) : 0;
     // First packet: prepend raw OpusHead so the stream reader can parse it.
     m_firstPacket = m_firstPacket && privSize == 0;
-    pkt->size = privSize + prefix + size;
-    pkt->data = new uint8_t[pkt->size];
+    pkt->payloadSize = privSize + prefix + size;
+    pkt->payload = new uint8_t[pkt->payloadSize];
     if (privSize > 0)
-        memcpy(pkt->data, m_codecPrivate.data(), privSize);
-    uint8_t* at = pkt->data + privSize;
+        memcpy(pkt->payload, m_codecPrivate.data(), privSize);
+    uint8_t* at = pkt->payload + privSize;
     at[0] = static_cast<uint8_t>(((size >> 24) & 0x7F) | (padded ? 0x80 : 0));
     at[1] = static_cast<uint8_t>((size >> 16) & 0xFF);
     at[2] = static_cast<uint8_t>((size >> 8) & 0xFF);
@@ -914,22 +1207,22 @@ void ParsedOpusTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int si
 
 // ------------ PG ---------------
 // The display sets that one block of a bitmap subtitle track becomes, the end of the picture before among them.
-static void setPacketData(AVPacket* pkt, const std::vector<uint8_t>& data)
+static void setPacketData(MediaPacket* pkt, const std::vector<uint8_t>& data)
 {
-    pkt->size = static_cast<int>(data.size());
-    pkt->data = data.empty() ? nullptr : new uint8_t[data.size()];
+    pkt->payloadSize = static_cast<int>(data.size());
+    pkt->payload = data.empty() ? nullptr : new uint8_t[data.size()];
     if (!data.empty())
-        memcpy(pkt->data, data.data(), data.size());
+        memcpy(pkt->payload, data.data(), data.size());
 }
 
-void ParsedBitmapSubTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedBitmapSubTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     std::vector<uint8_t> out;
-    m_decoder->decode(buff, size, pkt->pts, pkt->duration == AV_NOPTS_VALUE_INTERNAL ? -1 : pkt->duration, out);
+    m_decoder->decode(buff, size, pkt->presentTime, pkt->shownDuration == TIME_UNSET ? -1 : pkt->shownDuration, out);
     setPacketData(pkt, out);
 }
 
-bool ParsedBitmapSubTrackData::finish(AVPacket* pkt)
+bool ParsedBitmapSubTrackData::finish(MediaPacket* pkt)
 {
     std::vector<uint8_t> out;
     m_decoder->finish(out);
@@ -937,7 +1230,7 @@ bool ParsedBitmapSubTrackData::finish(AVPacket* pkt)
     return !out.empty();
 }
 
-void ParsedPGTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size)
+void ParsedPGTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
 {
     static constexpr int PG_HEADER_SIZE = 10;
 
@@ -949,15 +1242,15 @@ void ParsedPGTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size
     int blocks = 0;
     while (curPtr <= end - 3)
     {
-        const int blockSize = AV_RB16(curPtr + 1) + 3;
+        const int blockSize = loadBE16(curPtr + 1) + 3;
         curPtr += blockSize;
         blocks++;
     }
     // assert(curPtr == end);
     if (curPtr != end)
     {
-        pkt->size = 0;
-        pkt->data = nullptr;
+        pkt->payloadSize = 0;
+        pkt->payload = nullptr;
         return;  // ignore invalid packet
     }
 
@@ -973,24 +1266,24 @@ void ParsedPGTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size
     using text_subtitles::PIXEL_DECODING_RATE;
     const auto ticks = [](const double pixels, const double rate)
     { return static_cast<int64_t>(90000.0 * pixels / rate + 0.999); };
-    int64_t shown = internalClockToPts(pkt->pts);
+    int64_t shown = internalClockToPts(pkt->presentTime);
     int64_t planeInit = 0;
     int64_t windowsTransfer = 0;
     std::vector<int64_t> objectDecode;  // per ODS segment: the time to decode its picture, 0 for a continuation
-    for (const uint8_t* p = buff; p <= end - 3; p += AV_RB16(p + 1) + 3)
+    for (const uint8_t* p = buff; p <= end - 3; p += loadBE16(p + 1) + 3)
     {
-        const int len = AV_RB16(p + 1);
+        const int len = loadBE16(p + 1);
         const uint8_t* s = p + 3;
         if (p[0] == 0x16 && len >= 8 && (s[7] & 0x80))  // PCS, epoch start: the whole plane is cleared
-            planeInit = ticks(static_cast<double>(AV_RB16(s)) * AV_RB16(s + 2), PIXEL_COMPOSITION_RATE);
+            planeInit = ticks(static_cast<double>(loadBE16(s)) * loadBE16(s + 2), PIXEL_COMPOSITION_RATE);
         else if (p[0] == 0x17 && len >= 1)  // WDS: id, x, y, width, height of each window
             for (int w = 0; w < s[0] && 1 + 9 * (w + 1) <= len; ++w)
-                windowsTransfer += ticks(static_cast<double>(AV_RB16(s + 1 + 9 * w + 5)) * AV_RB16(s + 1 + 9 * w + 7),
+                windowsTransfer += ticks(static_cast<double>(loadBE16(s + 1 + 9 * w + 5)) * loadBE16(s + 1 + 9 * w + 7),
                                          PIXEL_COMPOSITION_RATE);
         else if (p[0] == 0x15)  // ODS: the first part of an object gives its size
             objectDecode.push_back(
                 len >= 11 && (s[3] & 0x80)
-                    ? ticks(static_cast<double>(AV_RB16(s + 7)) * AV_RB16(s + 9), PIXEL_DECODING_RATE)
+                    ? ticks(static_cast<double>(loadBE16(s + 7)) * loadBE16(s + 9), PIXEL_DECODING_RATE)
                     : 0);
     }
     // A Matroska time is in milliseconds, so a set shown on a frame came out up to half a millisecond beside it, and
@@ -1014,15 +1307,15 @@ void ParsedPGTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size
     const int64_t start = (std::max)(
         (std::min)(shown, (std::max)({m_lastEnd, shown - planeInit - windowsTransfer, int64_t{1}})), int64_t{0});
 
-    pkt->size = size + PG_HEADER_SIZE * blocks;
-    pkt->data = new uint8_t[pkt->size];
+    pkt->payloadSize = size + PG_HEADER_SIZE * blocks;
+    pkt->payload = new uint8_t[pkt->payloadSize];
     curPtr = buff;
-    uint8_t* dst = pkt->data;
+    uint8_t* dst = pkt->payload;
     int64_t decoded = start;  // where the last picture decoded so far is ready
     size_t ods = 0;
     while (curPtr <= end - 3)
     {
-        const int blockSize = AV_RB16(curPtr + 1) + 3;
+        const int blockSize = loadBE16(curPtr + 1) + 3;
 
         int64_t pts = shown;
         int64_t dts = start;
@@ -1048,13 +1341,12 @@ void ParsedPGTrackData::extractData(AVPacket* pkt, uint8_t* buff, const int size
 
         dst[0] = 'P';
         dst[1] = 'G';
-        const auto ptsDts = UnalignedPtr<uint32_t>(dst + 2);
-        ptsDts[0] = my_htonl(static_cast<uint32_t>(pts));
-        ptsDts[1] = my_htonl(static_cast<uint32_t>(dts));
+        storeBE32(dst + 2, static_cast<uint32_t>(pts));
+        storeBE32(dst + 6, static_cast<uint32_t>(dts));
         dst += PG_HEADER_SIZE;
         memcpy(dst, curPtr, blockSize);
         curPtr += blockSize;
         dst += blockSize;
     }
-    assert(dst == pkt->data + pkt->size);
+    assert(dst == pkt->payload + pkt->payloadSize);
 }

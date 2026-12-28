@@ -8,12 +8,16 @@
 #include <fs/systemlog.h>
 
 #include <numeric>
+#include <set>
 #include <sstream>
 
+#include "bufferedFileReader.h"
+#include "crc32.h"
 #include "dvdTitles.h"
 #include "encryptedInput.h"
 #include "mpegVideo.h"
 #include "pesPacket.h"
+#include "tsDemuxer.h"
 #include "tsPacket.h"
 #include "wave.h"
 
@@ -70,11 +74,11 @@ static int mpeg1PacketHeader(const uint8_t* buff, const uint8_t* end, int64_t& p
     if (const int h = has(fieldLen); h < 1)
         return h;
     if (fieldLen > 1)
-        pts = get_pts(buff + pos);
+        pts = readTimeField(buff + pos);
     // the decoding time of a picture that is reordered: a B picture's PTS is lower than the one before it, which a
     // test of the decoding times took for a new part of the file at every group of pictures
     if (dts)
-        *dts = fieldLen == 10 ? get_pts(buff + pos + 5) : pts;
+        *dts = fieldLen == 10 ? readTimeField(buff + pos + 5) : pts;
     return pos + fieldLen;
 }
 
@@ -86,13 +90,16 @@ static int64_t packetPts(uint8_t* buff, const uint8_t* end)
     if (mpeg1Len != 0)
         return pts;
     const auto pesPacket = reinterpret_cast<PESPacket*>(buff);
+    if (end - buff < PESPacket::HEADER_SIZE + PESPacket::PTS_SIZE)
+        return -1;
     return (pesPacket->flagsLo & 0x80) == 0x80 ? pesPacket->getPts() : -1;
 }
 
 ProgramStreamDemuxer::ProgramStreamDemuxer(const BufferedReaderManager& readManager)
     : m_tmpBuffer{}, m_readManager(readManager), m_dataProcessed(0)
 {
-    memset(m_psm_es_type, 0, sizeof(m_psm_es_type));
+    memset(m_streamTypes, 0, sizeof(m_streamTypes));
+    memset(m_streamTypeSure, 0, sizeof(m_streamTypeSure));
     memset(m_lpcpHeaderAdded, 0, sizeof(m_lpcpHeaderAdded));
     m_bufferedReader = m_readManager.getReader(m_streamName.c_str());
     m_readerID = m_bufferedReader->createReader(MAX_PES_HEADER_SIZE);
@@ -106,6 +113,8 @@ ProgramStreamDemuxer::ProgramStreamDemuxer(const BufferedReaderManager& readMana
 
 void ProgramStreamDemuxer::setFileIterator(FileNameIterator* itr)
 {
+    if (const auto* list = dynamic_cast<const FileListIterator*>(itr))
+        m_joinFiles = list->getFiles();
     const auto br = dynamic_cast<BufferedReader*>(m_bufferedReader);
     if (br)
         br->setFileIterator(itr, m_readerID);
@@ -122,6 +131,7 @@ int64_t ProgramStreamDemuxer::getDemuxedSize() { return m_dataProcessed; }
 void ProgramStreamDemuxer::openFile(const std::string& streamName)
 {
     m_streamName = streamName;
+    m_joinFile = 0;
     m_vobSubPair = isVobSubPair(unquoteStr(streamName));
     readClose();
     // BufferedFileReader* fileReader = dynamic_cast <BufferedFileReader*> (m_bufferedReader);
@@ -129,45 +139,54 @@ void ProgramStreamDemuxer::openFile(const std::string& streamName)
         THROW(ERR_FILE_NOT_FOUND, "Can't open stream " << m_streamName)
     checkEncryptedInput(m_streamName, false);  // a VOB still encrypted (encryptedInput.h)
     m_dataProcessed = 0;
+    m_readOffset = 0;
+    m_packAt = -1;
 }
 
-int ProgramStreamDemuxer::mpegps_psm_parse(const uint8_t* buff, const uint8_t* end)
+// A program stream map from its start code on. -1: not all of it, and one byte more, is in the buffer yet. Else the
+// bytes the map takes; each entry of its elementary stream map sets the stream type of its stream id. Nothing at or
+// past the end of the map is read, and a right CRC is no entry. A type from a map whose CRC is right and that is valid
+// now is kept against one from any other map. A map that does not name a stream takes nothing from it: some name only a
+// part of the streams.
+int ProgramStreamDemuxer::readStreamMap(const uint8_t* map, const uint8_t* bufEnd)
 {
-    if (end - buff < 7)
+    constexpr int maxMapLength = MAX_PES_HEADER_SIZE - 6;
+    const ptrdiff_t have = bufEnd - map;
+    if (have < 7)
         return -1;
-    const uint8_t* curBuff = buff + 4;
-    // int map_stream_id = *curBuff++;
-    const int psm_length = (*curBuff << 8) + curBuff[1];
-    // A map cut by the end of a read is kept, with its 6-byte header, in m_tmpBuffer until the rest arrives, so the
-    // whole map has to fit there. The limit used to be the room itself, without the header, and the kept part of a
-    // map at the limit was then up to 6 bytes longer than the room.
-    if (psm_length > MAX_PES_HEADER_SIZE - 6)
-    {
-        THROW(ERR_SOURCE, "Can't parse Program Stream Map. Too large size " << psm_length << ". Max allowed size "
-                                                                            << MAX_PES_HEADER_SIZE - 6 << " bytes.")
-    }
-    if (end - buff < psm_length + 7)
+    const int mapLength = map[4] << 8 | map[5];
+    if (mapLength > maxMapLength)
+        THROW(ERR_SOURCE, "Can't parse Program Stream Map. Too large size " << mapLength << ". Max allowed size "
+                                                                            << maxMapLength << " bytes.")
+    if (have < mapLength + 7)
         return -1;
+    const int mapSize = 6 + mapLength;
 
-    curBuff += 4;
-    const int ps_info_length = (*curBuff << 8) + curBuff[1];
-    curBuff += ps_info_length + 2;
-    int es_map_length = (*curBuff << 8) + curBuff[1];
-    curBuff += 2;
-    /* at least one es available? */
-    while (es_map_length >= 4)
+    if (mapSize < 10)
+        return mapSize;
+    const int infoLength = map[8] << 8 | map[9];
+    int pos = 10 + infoLength;  // the elementary stream map length
+    if (pos + 2 > mapSize)
+        return mapSize;
+    int left = map[pos] << 8 | map[pos + 1];
+    pos += 2;
+    const bool whole = calculateCRC32(map, static_cast<uint64_t>(mapSize)) == 0;
+    const bool sure = whole && (map[6] & 0x80) != 0;  // current_next_indicator
+    const int entriesEnd = whole ? mapSize - 4 : mapSize;
+    while (left >= 4 && pos + 4 <= entriesEnd)
     {
-        const unsigned char type = *curBuff++;
-        const unsigned char es_id = *curBuff++;
-        /* remember mapping from stream id to stream type */
-        m_psm_es_type[es_id] = type;
-        /* skip program_stream_info */
-        const int es_info_length = *curBuff << 8 | curBuff[1];
-        curBuff += 2;
-        curBuff += es_info_length;
-        es_map_length -= 4 + es_info_length;
+        const uint8_t streamType = map[pos];
+        const uint8_t streamId = map[pos + 1];
+        const int entrySize = 4 + (map[pos + 2] << 8 | map[pos + 3]);
+        if (sure || !m_streamTypeSure[streamId])
+        {
+            m_streamTypes[streamId] = streamType;
+            m_streamTypeSure[streamId] = sure;
+        }
+        left -= entrySize;
+        pos += entrySize;
     }
-    return 6 + psm_length;
+    return mapSize;
 }
 
 // The samples of one group of DVD LPCM as a WAV holds them, little endian (s.out bytes from s.in). 16 bit: one sample,
@@ -236,64 +255,72 @@ int ProgramStreamDemuxer::appendLpcm(const int idx, StreamData& out, const uint8
     return appended;
 }
 
-int ProgramStreamDemuxer::processPES(uint8_t* buff, uint8_t* end, const int headerLen, const bool mpeg1,
-                                     int& afterPesHeader)
+// The track a PES packet's payload goes to, 0 for none; afterHeader gets the bytes after the header that are not
+// payload. A stream id extension makes the track (stream id << 8) + the extension byte. Private stream 1 without a
+// stream type from a map is split by its sub-stream byte, which is the track then. Nothing at or past bufEnd is read.
+int ProgramStreamDemuxer::pesTrackId(uint8_t* pkt, uint8_t* bufEnd, const int hdrLength, const bool isMpeg1,
+                                     int& afterHeader)
 {
-    afterPesHeader = 0;
-
-    const auto pesPacket = reinterpret_cast<PESPacket*>(buff);
-    int startcode = buff[3];
-
-    // find matching stream
-    if (!((startcode >= 0xc0 && startcode <= 0xef) /* audio or video */ || (startcode == PES_PRIVATE_DATA1) ||
-          (startcode == PES_VC1_ID)))
+    afterHeader = 0;
+    const int streamId = pkt[3];
+    if (!(streamId >= 0xc0 && streamId <= 0xef) && streamId != PES_PRIVATE_DATA1 && streamId != PES_VC1_ID)
         return 0;
 
-    uint8_t* curBuf = buff + 9;
-    if ((pesPacket->flagsLo & 0xc0) == 0xc0)  // PTS and DTS
-        curBuf += 10;
-    else if ((pesPacket->flagsLo & 0xc0) == 0x80)  // PTS only
-        curBuf += 5;
-    if (pesPacket->flagsLo & 0x20)  // ESCR_flag
-        curBuf += 6;
-    if (pesPacket->flagsLo & 0x10)  // ES_rate_flag
-        curBuf += 3;
-    if (pesPacket->flagsLo & 0x08)  // DSM_trick_mode_flag
-        curBuf++;
-    if (pesPacket->flagsLo & 0x04)  // additional_copy_info_flag
-        curBuf++;
-    if (pesPacket->flagsLo & 0x02)  // PES_CRC_flag
-        curBuf += 2;
-    if (!mpeg1 && (pesPacket->flagsLo & 0x01))  // PES_extension_flag, which an MPEG-1 packet header has not
+    if (!isMpeg1 && (pkt[7] & 0x01) != 0)
     {
-        const uint8_t extFlag = *curBuf++;
-        if (extFlag & 0x80)  // PES_private_data_flag
-            curBuf += 16;
-        if (extFlag & 0x40)  // pack_header_field_flag
+        // to the header's own end; a VC-1 packet has no track without its extension, so there a header length that is
+        // too short hides it not
+        const ptrdiff_t have =
+            streamId == PES_VC1_ID ? bufEnd - pkt : (std::min)(bufEnd - pkt, static_cast<ptrdiff_t>(9 + pkt[8]));
+        const uint8_t flags = pkt[7];
+        ptrdiff_t pos = 9;
+        const int ptsDts = flags >> 6;
+        if (ptsDts == 2)
+            pos += 5;
+        else if (ptsDts == 3)
+            pos += 10;
+        if (flags & 0x20)  // ESCR
+            pos += 6;
+        if (flags & 0x10)  // ES rate
+            pos += 3;
+        if (flags & 0x08)  // trick mode
+            pos += 1;
+        if (flags & 0x04)  // additional copy info
+            pos += 1;
+        if (flags & 0x02)  // previous PES CRC
+            pos += 2;
+        if (pos < have)
         {
-            const int pack_field_length = *curBuf++;
-            curBuf += pack_field_length;
-        }
-        if (extFlag & 0x20)  // program_packet_sequence_counter_flag
-            curBuf += 2;
-        if (extFlag & 0x10)  // P-STD_buffer_flag
-            curBuf += 2;
-        if (extFlag & 0x01)  // PES_extension_flag_2
-        {
-            const int ext2_len = *curBuf++ & 0x7f;  // PES_extension_field_length
-            if (ext2_len > 0)
-                startcode = startcode << 8 | *curBuf;
+            const uint8_t extFlags = pkt[pos++];
+            if (extFlags & 0x80)  // private data
+                pos += 16;
+            bool fieldsHere = true;
+            if (extFlags & 0x40)  // pack header field
+            {
+                if (pos < have)
+                    pos += 1 + pkt[pos];
+                else
+                    fieldsHere = false;
+            }
+            if (extFlags & 0x20)  // packet sequence counter
+                pos += 2;
+            if (extFlags & 0x10)  // P-STD buffer
+                pos += 2;
+            if (fieldsHere && (extFlags & 0x01) != 0 && pos + 1 < have && (pkt[pos] & 0x7f) > 0)
+                return streamId << 8 | pkt[pos + 1];
         }
     }
-    curBuf = buff + headerLen;
-    if (startcode == PES_PRIVATE_DATA1 && m_psm_es_type[startcode] == 0)
+
+    if (streamId == PES_PRIVATE_DATA1 && m_streamTypes[PES_PRIVATE_DATA1] == 0)
     {
-        afterPesHeader++;
-        startcode = *curBuf++;
-        if (startcode >= 0xb0 && startcode <= 0xbf)
-        {  // MLP/TrueHD audio has a 4-byte header, keep header
-        }
-        else if (startcode >= 0xa0 && startcode <= 0xaf)
+        if (bufEnd - pkt <= hdrLength)
+            return 0;
+        const int startcode = pkt[hdrLength];  // the sub-stream byte
+        uint8_t* curBuf = pkt + hdrLength + 1;
+        if (startcode >= 0xa0 && startcode <= 0xaf && bufEnd - curBuf < 6)  // the LPCM header is 6 bytes long
+            return 0;
+        afterHeader = 1;
+        if (startcode >= 0xa0 && startcode <= 0xaf)
         {  // PCM
 
             MemoryBlock& waveHeader = m_lpcmWaveHeader[startcode - 0xa0];
@@ -328,16 +355,13 @@ int ProgramStreamDemuxer::processPES(uint8_t* buff, uint8_t* end, const int head
             else
                 m_lpcmFrameAt = -1;
 
-            afterPesHeader += 6;
+            afterHeader += 6;
         }
-        else if (startcode >= 0x80 && startcode <= 0xcf)
-        {
-            // audio: skip header
-            afterPesHeader += 3;
-        }
+        else if ((startcode >= 0x80 && startcode <= 0x9f) || (startcode >= 0xc0 && startcode <= 0xcf))
+            afterHeader += 3;  // frame count and first access unit pointer
+        return startcode;
     }
-
-    return startcode;
+    return streamId;
 }
 
 void ProgramStreamDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
@@ -430,7 +454,7 @@ void ProgramStreamDemuxer::noteStart(const int pid, const bool hasPts, const int
         }
         return;
     }
-    const int type = m_psm_es_type[pid & 0xff];
+    const int type = m_streamTypes[pid & 0xff];
     if (hasPts && type != static_cast<int>(StreamType::VIDEO_H265) && !m_startHevc)
         m_startVideoMin = (std::min)(m_startVideoMin, wrapped(pts - m_startVideoBase));
 }
@@ -448,7 +472,7 @@ void ProgramStreamDemuxer::scanStart(const int pid, const uint8_t* data, const i
         m_startEnded = true;
         return;
     }
-    const int type = m_psm_es_type[pid & 0xff];
+    const int type = m_streamTypes[pid & 0xff];
     const bool vc1 = pid > 0xff || (pid >= 0x55 && pid <= 0x5f);
     for (int i = 0; i < len && !m_startSequenceSeen; ++i)
     {
@@ -521,10 +545,10 @@ bool ProgramStreamDemuxer::isVideoPID(const uint32_t pid) const
 {
     return (pid >= 0x55 && pid <= 0x5f) ||  // vc1
            (pid >= 0xe0 && pid <= 0xef) ||  // mpeg video
-           m_psm_es_type[pid & 0xff] == static_cast<int>(StreamType::VIDEO_H264) ||
-           m_psm_es_type[pid & 0xff] == static_cast<int>(StreamType::VIDEO_MVC) ||
-           m_psm_es_type[pid & 0xff] == static_cast<int>(StreamType::VIDEO_H265) ||
-           m_psm_es_type[pid & 0xff] == static_cast<int>(StreamType::VIDEO_H266);
+           m_streamTypes[pid & 0xff] == static_cast<int>(StreamType::VIDEO_H264) ||
+           m_streamTypes[pid & 0xff] == static_cast<int>(StreamType::VIDEO_MVC) ||
+           m_streamTypes[pid & 0xff] == static_cast<int>(StreamType::VIDEO_H265) ||
+           m_streamTypes[pid & 0xff] == static_cast<int>(StreamType::VIDEO_H266);
 }
 
 int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize)
@@ -533,7 +557,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     m_subPictureSaved = 0;
     uint32_t readedBytes = 0;
     int readRez = 0;
-    uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez);  // blocked read mode
+    bool nextFile = false;
+    uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez, &nextFile);  // blocked read mode
     if (readRez == BufferedFileReader::DATA_NOT_READY)
     {
         m_lastReadRez = readRez;
@@ -547,9 +572,17 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     }
     if (readedBytes > 0)
         m_bufferedReader->notify(m_readerID, readedBytes);
+    // the next file of a join begins; the reader steps over an empty one
+    if (nextFile && readedBytes > 0)
+        do ++m_joinFile;
+        while (m_joinFile + 1 < m_joinFiles.size() && TSDemuxer::isEmptyJoinFile(unquoteStr(m_joinFiles[m_joinFile])));
+    // where the data begins in the file, the bytes kept from the read before in front
+    const int64_t dataAt = m_readOffset - m_tmpBufferLen;
+    m_readOffset += readedBytes;
 
     m_lastReadRez = readRez;
     data += MAX_PES_HEADER_SIZE;
+    const uint8_t* const dataRead = data;  // what lies before it was kept from the read before
     assert(m_tmpBufferLen <= MAX_PES_HEADER_SIZE);
     if (m_tmpBufferLen > 0)
     {
@@ -564,7 +597,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
 
     if (m_lastPesLen > 0)
     {
-        const int copyLen = FFMIN(readedBytes, m_lastPesLen);
+        const int copyLen = smallerOf(readedBytes, m_lastPesLen);
         if (m_startCutPid >= 0)
         {
             scanStart(m_startCutPid, curBuf, copyLen);
@@ -609,7 +642,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     }
 
     const uint8_t* prevBuf = curBuf;
-    curBuf = MPEGHeader::findNextMarker(curBuf, end);
+    curBuf = MpegUnitHeader::nextStartCode(curBuf, end);
     discardSize += curBuf - prevBuf;
 
     while (curBuf <= end - 9)
@@ -617,8 +650,9 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
         const uint8_t* const packetStart = curBuf;
         const auto pesPacket = reinterpret_cast<PESPacket*>(curBuf);
         int startcode = curBuf[3];
-        if ((startcode >= 0xc0 && startcode <= 0xef) || (startcode == PES_PRIVATE_DATA1) || (startcode == PES_VC1_ID) ||
-            (startcode == PES_PRIVATE_DATA2))
+        if (startcode == 0xba)  // a pack header: the place an .idx file gives a unit by
+            m_packAt = dataAt + (curBuf - data);
+        if ((startcode >= 0xc0 && startcode <= 0xef) || startcode == PES_PRIVATE_DATA1 || startcode == PES_VC1_ID)
         {
             int64_t mpeg1Pts;
             int64_t mpeg1Dts;
@@ -633,8 +667,27 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                                       : 4;
             if (mpeg1HeaderLen < 0 || curBuf + headerLen + subHeader > end)
                 break;
-            int afterPesHeader = 0;
-            startcode = processPES(curBuf, end, headerLen, mpeg1HeaderLen > 0, afterPesHeader);
+            // ** A PACKET SHORTER THAN ITS OWN HEADER IS LEFT OUT. ** One such packet of a damaged file ended the whole
+            // job with "Invalid copyLen", and the header of an LPCM track was read from the packet after it.
+            const int packetLen = pesPacket->getPacketLength();
+            const bool lpcm = subHeader == 7 && m_streamTypes[PES_PRIVATE_DATA1] == 0;
+            const bool dvdSub = startcode == PES_PRIVATE_DATA1 && m_streamTypes[PES_PRIVATE_DATA1] == 0;
+            const int sub = dvdSub ? curBuf[headerLen] : 0;
+            const bool audioSub = (sub >= 0x80 && sub <= 0x9f) || (sub >= 0xc0 && sub <= 0xcf);
+            if (packetLen > 0 && packetLen < headerLen + (lpcm ? 7 : audioSub ? 4 : dvdSub ? 1 : 0))
+            {
+                // (one that ends with its header holds nothing, and is whole)
+                if (packetLen != headerLen)
+                    noteShortPacket(curBuf < dataRead ? m_keptFile : m_joinFile);
+                discardSize += (std::min)(static_cast<int64_t>(packetLen), static_cast<int64_t>(end - curBuf));
+                curBuf += (std::min)(static_cast<ptrdiff_t>(packetLen), end - curBuf);
+                prevBuf = curBuf;
+                curBuf = MpegUnitHeader::nextStartCode(curBuf, end);
+                discardSize += curBuf - prevBuf;
+                continue;
+            }
+            int afterHeader = 0;
+            startcode = pesTrackId(curBuf, end, headerLen, mpeg1HeaderLen > 0, afterHeader);
             const bool hasPts = mpeg1HeaderLen > 0 ? mpeg1Pts >= 0 : (pesPacket->flagsLo & 0x80) == 0x80;
             m_lastPesVideo = false;
             if (startcode == 0xe0)  // the video of a DVD: the time line of its subtitles
@@ -647,8 +700,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                                        : (pesPacket->flagsLo & 0xc0) == 0xc0 ? pesPacket->getDts()
                                                                              : pts);
                 }
-                const uint8_t* p = curBuf + headerLen + afterPesHeader;
-                const int len = pesPacket->getPacketLength() - headerLen - afterPesHeader;
+                const uint8_t* p = curBuf + headerLen + afterHeader;
+                const int len = pesPacket->getPacketLength() - headerLen - afterHeader;
                 const int have = static_cast<int>((std::min)(static_cast<int64_t>(len), static_cast<int64_t>(end - p)));
                 if (have > 0)
                 {
@@ -658,8 +711,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                 m_lastPesVideo = have < len;
             }
             {
-                const uint8_t* payloadStart = curBuf + headerLen + afterPesHeader;
-                const int64_t length = pesPacket->getPacketLength() - headerLen - afterPesHeader;
+                const uint8_t* payloadStart = curBuf + headerLen + afterHeader;
+                const int64_t length = pesPacket->getPacketLength() - headerLen - afterHeader;
                 const int64_t ptsOf = !hasPts ? -1 : mpeg1HeaderLen > 0 ? mpeg1Pts : pesPacket->getPts();
                 const int64_t dtsOf = !hasPts                               ? -1
                                       : mpeg1HeaderLen > 0                  ? mpeg1Dts
@@ -674,9 +727,9 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
             const bool subPicture = startcode >= 0x20 && startcode <= 0x3f;
             if (subPicture && acceptedPIDs.find(startcode) != acceptedPIDs.end())
             {
-                const uint8_t* payloadData = curBuf + headerLen + afterPesHeader;
-                const int pesPayloadLen = pesPacket->getPacketLength() - headerLen - afterPesHeader;
-                const int copyLen = FFMIN(pesPayloadLen, (int)(end - payloadData));
+                const uint8_t* payloadData = curBuf + headerLen + afterHeader;
+                const int pesPayloadLen = pesPacket->getPacketLength() - headerLen - afterHeader;
+                const int copyLen = smallerOf(pesPayloadLen, (int)(end - payloadData));
                 if (copyLen < 0)
                     THROW(ERR_SOURCE, "Invalid copyLen")
                 addSubPicture(startcode, payloadData, copyLen,
@@ -699,6 +752,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                 if (hasPts)
                 {
                     const int64_t curPts = mpeg1HeaderLen > 0 ? mpeg1Pts : pesPacket->getPts();
+                    if (isVideoPID(startcode))
+                        noteSourceTime(startcode, curPts * 100000 / 9, 100000 / 9, static_cast<size_t>(m_parts));
                     if (m_firstPTS == -1 || curPts < m_firstPTS)
                         m_firstPTS = curPts;
                     if (isVideoPID(startcode) && (m_firstVideoPTS == -1 || curPts < m_firstVideoPTS))
@@ -716,9 +771,9 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                     m_lpcpHeaderAdded[idx] = true;
                 }
 
-                const uint8_t* payloadData = curBuf + headerLen + afterPesHeader;
-                const int pesPayloadLen = pesPacket->getPacketLength() - headerLen - afterPesHeader;
-                const int copyLen = FFMIN(pesPayloadLen, (int)(end - payloadData));
+                const uint8_t* payloadData = curBuf + headerLen + afterHeader;
+                const int pesPayloadLen = pesPacket->getPacketLength() - headerLen - afterHeader;
+                const int copyLen = smallerOf(pesPayloadLen, (int)(end - payloadData));
                 if (copyLen < 0)
                 {
                     THROW(ERR_SOURCE, "Invalid copyLen")
@@ -751,25 +806,29 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                 discardSize += tmpLen;
             }
         }
-        else if (startcode == PES_PROGRAM_STREAM_MAP)
+        else if (startcode == PES_PROGRAM_STREAM_MAP || startcode == PES_PRIVATE_DATA2)
         {
+            // ** PRIVATE STREAM 2 HAS NO PES HEADER. ** One of its bytes was taken for the length of one, and where
+            // that reached past the end of the file, the packets after it were left out, with no message.
             m_startCutPid = -1;
-            const int psmLen = mpegps_psm_parse(curBuf, end);
-            if (psmLen == -1)
+            m_lastPesVideo = false;
+            const int length =
+                startcode == PES_PRIVATE_DATA2 ? pesPacket->getPacketLength() : readStreamMap(curBuf, end);
+            if (length == -1)
                 break;
-            if (psmLen > end - curBuf)
+            if (length > end - curBuf)
             {
                 discardSize += end - curBuf;
                 m_lastPID = 0;
-                m_lastPesLen = psmLen - static_cast<int>(end - curBuf);
+                m_lastPesLen = length - static_cast<int>(end - curBuf);
                 return 0;
             }
-            discardSize += psmLen;
-            curBuf += psmLen;
+            discardSize += length;
+            curBuf += length;
         }
         else
         {
-            const int64_t rest = FFMIN(end - curBuf, 4);
+            const int64_t rest = smallerOf(end - curBuf, 4);
             curBuf += rest;
             discardSize += rest;
         }
@@ -780,21 +839,44 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
             discardSize += 4;
         }
         prevBuf = curBuf;
-        curBuf = MPEGHeader::findNextMarker(curBuf, end);
+        curBuf = MpegUnitHeader::nextStartCode(curBuf, end);
         discardSize += curBuf - prevBuf;
     }
+    // ** THE FIRST BYTES OF A START CODE ARE KEPT TOO. ** The search for the next start code takes one or two 0 at the
+    // end of a read for no part of one: where a packet began on the last two bytes of a read, it was lost, with no
+    // message.
+    if (curBuf == end)
+        for (int i = 0; i < 2 && curBuf > prevBuf && curBuf[-1] == 0; ++i)
+        {
+            --curBuf;
+            --discardSize;
+        }
     // What is left is a header cut by the end of the read; it is kept until the rest arrives. Nothing longer than the
     // room for it can be kept, and nothing that fits a program stream is.
     if (end - curBuf > MAX_PES_HEADER_SIZE)
         THROW(ERR_SOURCE, "Can't parse the program stream: a header cut by the end of a read is "
                               << end - curBuf << " bytes long, more than the " << MAX_PES_HEADER_SIZE
                               << " bytes kept for one.")
+    if (curBuf >= dataRead)
+        m_keptFile = m_joinFile;
     m_tmpBufferLen = static_cast<uint32_t>(end - curBuf);
     if (m_tmpBufferLen > 0)
         memmove(m_tmpBuffer, curBuf, end - curBuf);
     if (readRez == BufferedReader::DATA_EOF)
         flushSubPictures(demuxedData, acceptedPIDs, discardSize);
     return 0;
+}
+
+void ProgramStreamDemuxer::noteShortPacket(const size_t file) const
+{
+    static std::set<std::string> said;  // a job opens a file more than once
+    const std::string name = file < m_joinFiles.size() ? unquoteStr(m_joinFiles[file]) : m_streamName;
+    if (!traceWarnings::silent && said.insert(name).second)
+        LTRACE(
+            LT_WARN, 2,
+            "Warning: " << name
+                        << " has a packet that is shorter than its own header, so it is damaged there. The packet is "
+                           "left out, and so is any later one that is shorter than its header.");
 }
 
 void ProgramStreamDemuxer::noteVideoTime(const int64_t pts, const int64_t dts)
@@ -908,6 +990,7 @@ void ProgramStreamDemuxer::addSubPicture(const int stream, const uint8_t* data, 
     {
         sp.unit.clear();
         sp.pts = pts;
+        sp.unitAt = m_packAt;
     }
     else if (sp.unit.empty() && sp.pts < 0)
         return;
@@ -921,8 +1004,29 @@ void ProgramStreamDemuxer::addSubPicture(const int stream, const uint8_t* data, 
     {
         if (!sp.timesRead)
         {
-            sp.times = vobSubTimes(unquoteStr(m_streamName), stream - 0x20);
+            std::vector<int64_t> filepos;
+            sp.times = vobSubTimes(unquoteStr(m_streamName), stream - 0x20, &filepos);
+            for (size_t k = 0; k < filepos.size(); ++k)
+                if (filepos[k] >= 0)
+                    sp.timeAt.emplace(filepos[k], k);
             sp.timesRead = true;
+        }
+        // ** A UNIT TAKES THE TIME OF ITS OWN LINE OF THE .IDX FILE. ** The times were given to the units in their
+        // order: where a unit of the .sub file was lost or damaged, every subtitle after it took the time of the one
+        // before, without a word. Each line of the .idx file gives the place of its unit in the .sub file as well, and
+        // a unit now takes the time of the line of its own place; the lines of units that are not there are passed
+        // over, said once. Where the lines give no place, or not that of the unit, the order counts as before.
+        if (const auto own = sp.timeAt.find(sp.unitAt); own != sp.timeAt.end() && own->second != sp.done)
+        {
+            if (!m_vobSubLostSaid && own->second > sp.done)
+            {
+                LTRACE(LT_WARN, 2,
+                       "Warning: subtitles of track " << stream << " that the .idx file of " << m_streamName
+                                                      << " lists are not in the .sub file; the ones after them keep "
+                                                         "their own times.");
+                m_vobSubLostSaid = true;
+            }
+            sp.done = own->second;
         }
         if (sp.done == sp.times.size() && !sp.timesRanOut)
         {
@@ -1027,29 +1131,93 @@ void ProgramStreamDemuxer::flushSubPictures(DemuxedData& demuxedData, const PIDS
     m_subPictureSaved = 0;
 }
 
+// ** A TIME STAMP IS TAKEN ONLY FROM A PACKET THE STREAM LEADS TO. ** The length of a file is the span from its first
+// time stamp to its last, and both were looked for behind every 00 00 01 of the bytes read. Sound or subtitle data
+// that holds these bytes by chance was read as a packet with a time stamp, and a title of a few minutes was listed
+// with a length of many hours. A packet counts now when the unit before it (a pack header, a system header or a
+// packet, each with its length) ends where it starts; the first one, and the one after bytes that belong to no unit,
+// counts when it ends at the start code of another unit or with the file.
+namespace
+{
+// The start code of the unit after the one at cur, when the one at cur ends at it (zero bytes may lie between, two
+// sectors of them at most); end when it ends with the file (fileEnd: end is where the file ends); nullptr when cur is
+// no such unit.
+uint8_t* nextUnit(uint8_t* cur, uint8_t* end, const bool fileEnd)
+{
+    constexpr int64_t MAX_ZEROS = 4096;
+    const int64_t avail = end - cur;
+    int64_t len;
+    if (cur[3] == 0xb9)  // the end code of the stream
+        len = 4;
+    else if (cur[3] == 0xba)  // a pack header, of a program stream or of an MPEG-1 system stream
+    {
+        if (avail >= 14 && (cur[4] & 0xc0) == 0x40)
+            len = 14 + (cur[13] & 7);
+        else if (avail >= 5 && (cur[4] & 0xf0) == 0x20)
+            len = 12;
+        else
+            return nullptr;
+    }
+    else if (cur[3] > 0xba && avail >= 6)  // a system header or a packet
+        len = 6 + (cur[4] << 8 | cur[5]);
+    else
+        return nullptr;
+    if (len > avail)
+        return nullptr;
+    uint8_t* next = cur + len;
+    const uint8_t* const zerosEnd = end - next > MAX_ZEROS ? next + MAX_ZEROS : end;
+    while (next < zerosEnd && *next == 0) ++next;
+    if (next == end)
+        return fileEnd ? end : nullptr;
+    if (*next == 1 && next - (cur + len) >= 2 && end - next > 1 && next[1] >= 0xb9)
+        return next - 2;
+    return nullptr;
+}
+
+// The first and the last time stamp of the packets in [buf, end), -1 without one. A packet that starts in the last
+// room bytes is not read. A packet of private stream 2 (the navigation data of a DVD) is not asked: it has no header
+// with a time stamp, only data, and its data bytes at that place were read as one.
+void packetTimes(uint8_t* buf, uint8_t* end, const bool fileEnd, const int room, int64_t& first, int64_t& last)
+{
+    first = last = -1;
+    bool reached = false;  // the unit before ends at cur
+    uint8_t* cur = MpegUnitHeader::nextStartCode(buf, end);
+    while (end - cur >= room)
+    {
+        uint8_t* const next = nextUnit(cur, end, fileEnd);
+        const uint8_t startcode = cur[3];
+        if ((reached || next) &&
+            ((startcode >= 0xc0 && startcode <= 0xef) || startcode == PES_PRIVATE_DATA1 || startcode == PES_VC1_ID))
+        {
+            if (const int64_t pts = packetPts(cur, end); pts >= 0)
+            {
+                if (first < 0)
+                    first = pts;
+                last = pts;
+            }
+        }
+        reached = next != nullptr;
+        cur = next ? next : MpegUnitHeader::nextStartCode(cur + 4, end);
+    }
+}
+}  // namespace
+
 int64_t getLastPCR(const File& file, const int bufferSize, const int64_t fileSize)
 {
-    file.seek(FFMAX(0, fileSize - bufferSize), File::SeekMethod::smBegin);
+    // The mux reads the end itself where it comes to it: here a refused read only leaves the length unknown
+    const failedReads::Aside look;
+    const int64_t readAt = largerOf(0, fileSize - bufferSize);
+    file.seek(readAt, File::SeekMethod::smBegin);
     const auto tmpBuffer = new uint8_t[bufferSize];
     const int len = file.read(tmpBuffer, bufferSize);
     if (len < 1)
-        return -2;
-    uint8_t* curPtr = tmpBuffer;
-    uint8_t* bufEnd = tmpBuffer + len;
-    int64_t lastPcrVal = -1;
-
-    curPtr = MPEGHeader::findNextMarker(curPtr, bufEnd);
-    while (curPtr <= bufEnd - 9 - 8)
     {
-        const uint8_t startcode = curPtr[3];
-        if ((startcode >= 0xc0 && startcode <= 0xef) || (startcode == PES_PRIVATE_DATA1) || (startcode == PES_VC1_ID) ||
-            (startcode == PES_PRIVATE_DATA2))
-        {
-            if (const int64_t pts = packetPts(curPtr, bufEnd); pts >= 0)
-                lastPcrVal = pts;
-        }
-        curPtr = MPEGHeader::findNextMarker(curPtr + 4, bufEnd);
+        delete[] tmpBuffer;  // it was left behind when nothing could be read
+        return -2;
     }
+    int64_t firstPcrVal;
+    int64_t lastPcrVal;
+    packetTimes(tmpBuffer, tmpBuffer + len, readAt + len == fileSize, 9 + 8, firstPcrVal, lastPcrVal);
     delete[] tmpBuffer;
     return lastPcrVal;
 }
@@ -1074,24 +1242,11 @@ int64_t getPSDuration(const char* fileName)
             delete[] tmpBuffer;
             return 0;
         }
-        uint8_t* curPtr = tmpBuffer;
-        int64_t firstPcrVal = 0;
-        uint8_t* bufEnd = tmpBuffer + len;
-        curPtr = MPEGHeader::findNextMarker(curPtr, bufEnd);
-        while (curPtr <= bufEnd - 9)
-        {
-            const uint8_t startcode = curPtr[3];
-            if ((startcode >= 0xc0 && startcode <= 0xef) || (startcode == PES_PRIVATE_DATA1) ||
-                (startcode == PES_VC1_ID) || (startcode == PES_PRIVATE_DATA2))
-            {
-                if (const int64_t pts = packetPts(curPtr, bufEnd); pts >= 0)
-                {
-                    firstPcrVal = pts;
-                    break;
-                }
-            }
-            curPtr = MPEGHeader::findNextMarker(curPtr + 4, bufEnd);
-        }
+        int64_t firstPcrVal;
+        int64_t lastOfStart;
+        packetTimes(tmpBuffer, tmpBuffer + len, len == fileSize, 9, firstPcrVal, lastOfStart);
+        if (firstPcrVal < 0)
+            firstPcrVal = 0;
         delete[] tmpBuffer;
 
         // pcr from end of file
@@ -1106,7 +1261,21 @@ int64_t getPSDuration(const char* fileName)
 
         file.close();
 
-        return lastPcrVal >= 0 ? lastPcrVal - firstPcrVal : 0;
+        // ** A CLOCK THAT ENDS LOWER THAN IT BEGINS GIVES NO NEGATIVE LENGTH. ** Two recordings put one after the
+        // other, the second with the lower times, gave "Duration: 00:-1:-36.-518" and a negative durationSeconds, and a
+        // clock that wraps inside the file -26 hours. As in a transport stream (getTSDuration): a clock that wraps goes
+        // from the top of its 33 bits to the bottom and has 2^33 added; one that only ends lower has jumped back, and
+        // the file has no length to state.
+        if (lastPcrVal < 0)
+            return 0;
+        int64_t span = lastPcrVal - firstPcrVal;
+        if (span < 0)
+        {
+            if (firstPcrVal < 1ll << 32 || lastPcrVal >= 1ll << 32)
+                return 0;
+            span += 1ll << 33;
+        }
+        return span;
     }
     catch (...)
     {

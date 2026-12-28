@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 
+#include "byteOrder.h"
 #include "tsMuxer.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
@@ -240,6 +241,8 @@ std::string HevcUnitWithProfile::getProfileString() const
         rez += string("Main10");
     else if (profile_idc == 3)
         rez += string("MainStillPicture");
+    else if (profile_idc == 4)  // 4:2:2, 4:4:4 and 12 bit: it was listed as "Unknown"
+        rez += string("Range extensions");
     else if (profile_idc == 0)
         rez += string("Not defined");
     else
@@ -506,6 +509,7 @@ int HevcSpsUnit::vui_parameters()
         extractUEGolombCode();  // def_disp_win_bottom_offset ue(v)
     }
 
+    timing_flag_bit_pos = m_reader.getBitsCount();
     if (m_reader.getBit())  // vui_timing_info_present_flag
     {
         num_units_in_tick_bit_pos = m_reader.getBitsCount();
@@ -601,7 +605,7 @@ int HevcSpsUnit::scaling_list_data()
             }
             else
             {
-                const int coefNum = FFMIN(64, (1 << (4 + (sizeId << 1))));
+                const int coefNum = smallerOf(64, (1 << (4 + (sizeId << 1))));
                 if (sizeId > 1)
                 {
                     const int scaling_list_dc_coef = extractSEGolombCode() + 8;
@@ -625,6 +629,13 @@ int HevcSpsUnit::deserialize()
     const int rez = HevcUnit::deserialize();
     if (rez)
         return rez;
+    vui_flag_bit_pos = -1;
+    timing_flag_bit_pos = -1;
+    // Each SPS read into this unit is judged by its own timing: one without it kept the timing of the SPS before (its
+    // rate, and where it lay), and a stream of a part with timing and a part without stated no rate for the second
+    num_units_in_tick = 0;
+    time_scale = 0;
+    num_units_in_tick_bit_pos = -1;
     try
     {
         vps_id = m_reader.getBits<uint8_t>(4);
@@ -678,6 +689,7 @@ int HevcSpsUnit::deserialize()
             const unsigned sps_max_num_reorder_pics = extractUEGolombCode();
             if (sps_max_num_reorder_pics > sps_max_dec_pic_buffering_minus1)
                 return 1;
+            max_num_reorder_pics = static_cast<int>(sps_max_num_reorder_pics);
             const unsigned sps_max_latency_increase_plus1 = extractUEGolombCode();
             if (sps_max_latency_increase_plus1 == UINT_MAX)
                 return 1;
@@ -749,7 +761,8 @@ int HevcSpsUnit::deserialize()
                 m_reader.skipBits(log2_max_pic_order_cnt_lsb + 1);  // lt_ref_pic_poc_lsb_sps[i]
             }
         }
-        m_reader.skipBits(2);   // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+        m_reader.skipBits(2);  // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+        vui_flag_bit_pos = m_reader.getBitsCount();
         if (m_reader.getBit())  // vui_parameters_present_flag
         {
             if (vui_parameters())
@@ -790,6 +803,44 @@ bool HevcSpsUnit::setFPS(const double fps)
     if (!updateBits(num_units_in_tick_bit_pos + 32, 32, time_scale))
         return false;
 
+    return true;
+}
+
+bool HevcSpsUnit::addTimingInfo(const double fps)
+{
+    if (fps <= 0.0 || !m_nalBuffer || vui_flag_bit_pos < 0)
+        return false;
+    const auto bitAt = [&](const int pos) { return (m_nalBuffer[pos / 8] >> (7 - pos % 8)) & 1; };
+    // the units setFPS writes
+    const auto scale = static_cast<unsigned>(lround(fps) * 1000000);
+    const auto tick = static_cast<unsigned>(lround(scale / fps));
+    std::vector<std::pair<int, unsigned>> fields;
+    int bitPos;
+    if (bitAt(vui_flag_bit_pos))
+    {
+        if (timing_flag_bit_pos < 0 || bitAt(timing_flag_bit_pos))
+            return false;
+        // no POC proportional to timing, no HRD
+        bitPos = timing_flag_bit_pos;
+        fields = {{1, 1}, {32, tick}, {32, scale}, {2, 0}};
+    }
+    else
+    {
+        // a VUI with the timing only: no aspect ratio, overscan, video signal, chroma location, neutral chroma, field
+        // sequence, frame field info or default display window before it; no POC proportional to timing, HRD or
+        // bitstream restriction after it
+        bitPos = vui_flag_bit_pos;
+        fields = {{1, 1}, {8, 0}, {1, 1}, {32, tick}, {32, scale}, {3, 0}};
+    }
+    const std::vector<uint8_t> data = NALUnit::spliceBits(m_nalBuffer, m_nalBufferLen, bitPos, 1, fields);
+    if (data.empty())
+        return false;
+    delete[] m_nalBuffer;
+    m_nalBuffer = new uint8_t[data.size()];
+    memcpy(m_nalBuffer, data.data(), data.size());
+    m_nalBufferLen = static_cast<int>(data.size());
+    if (deserialize() != 0 || num_units_in_tick_bit_pos < 0)
+        return false;
     return true;
 }
 
@@ -922,14 +973,21 @@ int HevcHdrUnit::deserialize()
                 }
             }
             else if (payloadType == 4 && payloadSize >= 8 && !isHDR10plus)
-            {                           // HDR10Plus Metadata
-                m_reader.skipBits(8);   // country_code
-                m_reader.skipBits(32);  // terminal_provider
+            {  // HDR10Plus Metadata
+                const auto country_code = m_reader.getBits<uint8_t>(8);
+                const unsigned terminal_provider_code = m_reader.getBits(16);
+                const unsigned terminal_provider_oriented_code = m_reader.getBits(16);
                 const auto application_identifier = m_reader.getBits<uint8_t>(8);
                 const auto application_version = m_reader.getBits<uint8_t>(8);
                 const auto num_windows = m_reader.getBits<uint8_t>(2);
                 m_reader.skipBits(6);
-                if (application_identifier == 4 && application_version == 1 && num_windows == 1)
+                // ** HDR10+ OF VERSION 0, OR WITH TWO OR THREE WINDOWS, IS HDR10+ TOO. ** A stream whose messages have
+                // application_version 0, or more than one window, was listed and muxed as plain HDR10: only version 1
+                // with one window was taken. Versions 0 and 1 with one to three windows are taken now. The country and
+                // provider codes in front of them were not looked at: they are tested too (B5, 003C, 0001), so that a
+                // message of another kind with the same numbers behind them is not taken for HDR10+.
+                if (country_code == 0xb5 && terminal_provider_code == 0x3c && terminal_provider_oriented_code == 1 &&
+                    application_identifier == 4 && application_version <= 1 && num_windows != 0)
                 {
                     isHDR10plus = true;
                     V3_flags |= HDR10PLUS;
@@ -1088,7 +1146,7 @@ vector<vector<uint8_t>> hevc_extract_priv_data(const uint8_t* buff, int size, ui
             break;
         }
         src++;  // type
-        int cnt = AV_RB16(src);
+        int cnt = loadBE16(src);
         src += 2;
 
         if (cnt < 0 || cnt > 256)

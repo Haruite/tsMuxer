@@ -41,8 +41,20 @@ bool readBlock(const File& file, const int64_t offset, uint8_t* buffer, const ui
     return file.seek(offset) == offset && file.read(buffer, size) == static_cast<int>(size);
 }
 
+// Whether three packets in a row begin with their sync byte, at any place past the 16 bytes an encrypted unit keeps
+// readable: the packets of a clear unit that lost bytes do, those before the loss at their place and those after it
+// moved by it
+bool packetsInRow(const std::vector<uint8_t>& unit)
+{
+    constexpr size_t PACKET = 192;
+    for (size_t at = 16; at + 2 * PACKET < unit.size(); ++at)
+        if (unit[at] == 0x47 && unit[at + PACKET] == 0x47 && unit[at + 2 * PACKET] == 0x47)
+            return true;
+    return false;
+}
+
 // .m2ts: aligned units of 6144 bytes; encrypted when the first packet starts with its sync byte, a later one does not,
-// and the copy permission bits of the first header are set
+// no packets in a row do at another place, and the copy permission bits of the first header are set
 Sampled sampleM2ts(const File& file, const int64_t size)
 {
     constexpr uint32_t UNIT = 6144;
@@ -55,7 +67,7 @@ Sampled sampleM2ts(const File& file, const int64_t size)
         ++s.tested;
         bool allSync = true;
         for (uint32_t k = 1; k < 32 && allSync; ++k) allSync = unit[4 + 192 * k] == 0x47;
-        if (!allSync && (unit[0] & 0xC0) != 0)
+        if (!allSync && (unit[0] & 0xC0) != 0 && !packetsInRow(unit))
             ++s.encrypted;
     }
     return s;
@@ -95,7 +107,29 @@ Sampled sampleProgramStream(const File& file, const int64_t size)
     }
     return s;
 }
+
+// The units of a file read and how many of them are encrypted; opened = false when it cannot be opened
+Sampled sampleFile(const std::string& name, const bool m2ts, bool* opened)
+{
+    File file;
+    *opened = file.open(name.c_str(), File::ofRead | File::ofOpenExisting);
+    if (!*opened)
+        return {};
+    const int64_t size = file.size();
+    const Sampled s = m2ts ? sampleM2ts(file, size) : sampleProgramStream(file, size);
+    file.close();
+    return s;
+}
+
+// The file is refused when most of the units read are encrypted
+bool mostlyEncrypted(const Sampled& s) { return s.encrypted > 0 && s.encrypted * 2 >= s.tested; }
 }  // namespace
+
+bool isEncryptedInput(const std::string& fileName, const bool m2ts)
+{
+    bool opened = false;
+    return mostlyEncrypted(sampleFile(fileName, m2ts, &opened));
+}
 
 // ** THE VERDICT ON A FILE IS KEPT, NOT ONLY THAT IT WAS TESTED. ** A file is tested once a job, and the name was
 // noted before the test could stop the job. A quiet look at a file before its mux (the check of the codec of each file
@@ -118,7 +152,7 @@ void checkEncryptedInput(const std::string& fileName, const bool m2ts)
         {
             if (!known->second.error.empty())
                 THROW(ERR_SOURCE, known->second.error)
-            if (!known->second.warning.empty() && !known->second.warned && !traceWarnings::silent)
+            if (!known->second.warning.empty() && !known->second.warned && !traceWarnings::quiet())
             {
                 known->second.warned = true;
                 LTRACE(LT_WARN, 2, known->second.warning);
@@ -128,14 +162,12 @@ void checkEncryptedInput(const std::string& fileName, const bool m2ts)
     }
     Verdict verdict;
     const std::string name = unquoteStr(fileName);
-    File file;
-    if (file.open(name.c_str(), File::ofRead | File::ofOpenExisting))  // else the reader says why it cannot be opened
+    bool opened = false;
+    const Sampled s = sampleFile(name, m2ts, &opened);
+    if (opened)  // else the reader says why it cannot be opened
     {
-        const int64_t size = file.size();
-        const Sampled s = m2ts ? sampleM2ts(file, size) : sampleProgramStream(file, size);
-        file.close();
         const std::string what = m2ts ? " units of 6144 bytes tested" : " sectors tested";
-        if (s.encrypted > 0 && s.encrypted * 2 >= s.tested)
+        if (mostlyEncrypted(s))
         {
             std::ostringstream text;
             text << "\"" << name << "\" is still encrypted: " << s.encrypted << " of the " << s.tested << what

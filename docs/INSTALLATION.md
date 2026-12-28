@@ -5,17 +5,14 @@ The following executables are created to be portable, so you can just save and e
 Download a release from the [releases](https://github.com/teaching-droid/tsMuxer/releases) page.
 Each package has a `.sha256` file beside it, to check the download with. Builds between releases are
 on the [Actions](https://github.com/teaching-droid/tsMuxer/actions) tab, as the artifacts of the
-newest run of each build.
+newest run of each build on master.
 
 | System | Package |
 |--------|---------|
 | Windows, 64-bit | `tsMuxeR-<version>-windows-x64.zip` |
 | Windows, 32-bit | `tsMuxeR-<version>-windows-x86.zip` |
-| Windows, 64-bit, two stand-alone programs | `tsMuxeR-<version>-windows-x64-standalone.zip` |
-| Windows, 32-bit, two stand-alone programs | `tsMuxeR-<version>-windows-x86-standalone.zip` |
 | Linux, any current distribution | `tsMuxeR-<version>-x86_64.AppImage` |
 | Linux, with Qt 6.7 or newer installed | `tsMuxeR-<version>-linux-x64.zip` |
-| Linux, x86-64, the command line in Docker | `ghcr.io/teaching-droid/tsmuxer:<version>` (see [DOCKER.md](DOCKER.md)) |
 | macOS, Apple silicon | `tsMuxeR-<version>-macos-arm64.zip` |
 | macOS, Intel | `tsMuxeR-<version>-macos-x86_64.zip` |
 
@@ -26,10 +23,6 @@ are no dependencies. The Windows binaries are built with Qt 6.8 and the
 [qt6windows7](https://github.com/crystalidea/qt6windows7) patches, so the standard builds run on
 Windows 7 and newer. libass, which draws ASS and SSA subtitles with their styles, is in the package
 too.
-
-The stand-alone package holds `tsMuxeR.exe` and `tsMuxerGUI.exe` alone, each a single file that needs
-no library beside it, for a place where one file is wanted. libass is a set of files of its own and
-is not in it: ASS and SSA subtitles are drawn there in the simpler way, without their styles.
 
 ### If your antivirus flags it
 
@@ -88,17 +81,14 @@ it from the distribution (`libass9` on Debian and Ubuntu, `libass` on Fedora and
 ## MacOS
 
 The ZIP file for MacOS can just be unzipped. The window, `tsMuxerGUI.app`, holds the Qt frameworks
-it needs, and `tsMuxeR` is the command line program; nothing else needs installing.
+it needs, and `tsMuxeR` is the command line program; nothing else needs installing. macOS 11 or
+newer is needed.
 
 ### The first time you open it
 
 macOS will say the developer cannot be verified. Right-click the app and choose Open, and it will
 start and be remembered. The app is signed, but with an ad-hoc signature rather than a paid Apple
 developer certificate, and only notarisation removes that prompt.
-
-If it says the app is **damaged** rather than unverified, the download is from 2.18.9 or earlier.
-Every arm64 build before 2.18.10 was packaged without a signature and with the symbolic links in
-its frameworks flattened, which macOS rejects outright.
 
 ### Drawing ASS and SSA subtitles
 

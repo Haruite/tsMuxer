@@ -3,11 +3,11 @@
 #include "assFile.h"
 
 #include <fs/discImage.h>
+#include <fs/nameAlias.h>
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -88,10 +88,12 @@ bool prepareAssFile(const std::string& fileName)
         if (prepared().count(name))
             return true;
     }
-    std::ifstream file(sourcePath(name), std::ios::binary);
-    if (!file)
+    std::string text;
+    bool cutShort = false;
+    if (!readSource(name, text, &cutShort))
         return false;  // said by whatever opens it, as for any file that cannot be opened
-    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (cutShort)      // (the line the read ended in is no whole one, and would refuse the lines before it)
+        text.resize(text.find_last_of("\r\n") + 1);
     if (text.size() >= 2 && ((static_cast<uint8_t>(text[0]) == 0xFF && static_cast<uint8_t>(text[1]) == 0xFE) ||
                              (static_cast<uint8_t>(text[0]) == 0xFE && static_cast<uint8_t>(text[1]) == 0xFF)))
         THROW(ERR_SOURCE, "The subtitle script " << name

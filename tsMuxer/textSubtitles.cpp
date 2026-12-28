@@ -1,10 +1,11 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #include "textSubtitles.h"
 
 #ifdef _WIN32
 // #include <winerror.h>
 
+#include "byteOrder.h"
 #include "osdep/textSubtitlesRenderWin32.h"
 #ifdef WIN32_DEBUG_FREETYPE
 #include "osdep/textSubtitlesRenderFT.h"
@@ -246,20 +247,20 @@ RGBQUAD TextToPGSConverter::YUVAToRGBA(const YUVQuad& yuv, const bool bt709)
     if (bt709)
     {
         int c = lround(298.082 * yuv.Y + 540.775 * yuv.Cb - 73860.497) >> 8;
-        rez.rgbBlue = static_cast<uint8_t>(FFMAX(FFMIN(c, 255L), 0));
+        rez.rgbBlue = static_cast<uint8_t>(largerOf(smallerOf(c, 255L), 0));
         c = lround(298.082 * yuv.Y - 136.425 * yuv.Cr - 54.592 * yuv.Cb + 19808.788) >> 8;
-        rez.rgbGreen = static_cast<uint8_t>(FFMAX(FFMIN(c, 255L), 0));
+        rez.rgbGreen = static_cast<uint8_t>(largerOf(smallerOf(c, 255L), 0));
         c = lround(298.082 * yuv.Y + 458.942 * yuv.Cr - 63385.855) >> 8;
-        rez.rgbRed = static_cast<uint8_t>(FFMAX(FFMIN(c, 255L), 0));
+        rez.rgbRed = static_cast<uint8_t>(largerOf(smallerOf(c, 255L), 0));
         rez.rgbReserved = yuv.alpha;
         return rez;
     }
     int tmp = lround(298.082 * yuv.Y + 516.412 * yuv.Cb - 70742.016) >> 8;
-    rez.rgbBlue = static_cast<uint8_t>(FFMAX(FFMIN(tmp, 255L), 0));
+    rez.rgbBlue = static_cast<uint8_t>(largerOf(smallerOf(tmp, 255L), 0));
     tmp = lround(298.082 * yuv.Y - 208.120 * yuv.Cr - 100.291 * yuv.Cb + 34835.456) >> 8;
-    rez.rgbGreen = static_cast<uint8_t>(FFMAX(FFMIN(tmp, 255L), 0));
+    rez.rgbGreen = static_cast<uint8_t>(largerOf(smallerOf(tmp, 255L), 0));
     tmp = lround(298.082 * yuv.Y + 408.583 * yuv.Cr - 56939.776) >> 8;
-    rez.rgbRed = static_cast<uint8_t>(FFMAX(FFMIN(tmp, 255L), 0));
+    rez.rgbRed = static_cast<uint8_t>(largerOf(smallerOf(tmp, 255L), 0));
     rez.rgbReserved = yuv.alpha;
     return rez;
 }
@@ -355,8 +356,8 @@ void TextToPGSConverter::packDrawnBox(const uint32_t* picture, const uint32_t co
             continue;
         int last = m_videoWidth - 1;
         while (maskedColor(line[last], colorMask) == 0) --last;
-        left = FFMIN(left, first);
-        right = FFMAX(right, last);
+        left = smallerOf(left, first);
+        right = largerOf(right, last);
         if (top < 0)
             top = y;
         bottom = y;
@@ -366,8 +367,8 @@ void TextToPGSConverter::packDrawnBox(const uint32_t* picture, const uint32_t co
         return;  // nothing is drawn: m_rleLen stays 0
     if (right - left + 1 < 8)
     {
-        right = FFMIN(m_videoWidth - 1, left + 7);
-        left = FFMAX(0, right - 7);
+        right = smallerOf(m_videoWidth - 1, left + 7);
+        left = largerOf(0, right - 7);
     }
     const int width = right - left + 1;
 
@@ -426,8 +427,8 @@ void TextToPGSConverter::padLines(const int above, const int below)
 uint16_t TextToPGSConverter::padToLeastHeight(const int drawnTop)
 {
     const int drawnHeight = m_rleLen ? renderedHeight() : 0;
-    const int padHeight = FFMAX(0, 8 - drawnHeight);
-    const int padAbove = FFMIN(padHeight, drawnTop);
+    const int padHeight = largerOf(0, 8 - drawnHeight);
+    const int padAbove = smallerOf(padHeight, drawnTop);
     padLines(padAbove, padHeight - padAbove);
     return static_cast<uint16_t>(drawnTop - padAbove);
 }
@@ -451,7 +452,7 @@ TextToPGSConverter::Palette TextToPGSConverter::buildPalette(const float opacity
     if (opacity == 1.0)
         return m_paletteByColor;
     Palette result = m_paletteByColor;
-    for (auto& [fst, snd] : result) snd.alpha = static_cast<uint8_t>(FFMIN(255L, lround(snd.alpha * opacity)));
+    for (auto& [fst, snd] : result) snd.alpha = static_cast<uint8_t>(smallerOf(255L, lround(snd.alpha * opacity)));
     return result;
 }
 
@@ -475,7 +476,7 @@ int64_t TextToPGSConverter::windowDrawTime(const double pixels)
 int64_t TextToPGSConverter::longestDecodeLead() const
 {
     const double picture = static_cast<double>(m_videoWidth) * m_videoHeight;
-    return FFMAX(windowDrawTime(picture), objectDecodeTime(picture)) + windowDrawTime(picture);
+    return largerOf(windowDrawTime(picture), objectDecodeTime(picture)) + windowDrawTime(picture);
 }
 
 // The segments of PGS data as writePGHeader writes them: "PG", the presentation time, the decoding time (0 where it is
@@ -484,8 +485,8 @@ int64_t TextToPGSConverter::firstDecodingTime(uint8_t* data, const uint32_t len)
 {
     if (len < 10)
         return 0;
-    const uint32_t dts = AV_RB32(data + 6);
-    return dts != 0 ? dts : AV_RB32(data + 2);
+    const uint32_t dts = loadBE32(data + 6);
+    return dts != 0 ? dts : loadBE32(data + 2);
 }
 
 void TextToPGSConverter::capDecodingTimes(uint8_t* data, const uint32_t len, const int64_t latestDts)
@@ -493,11 +494,11 @@ void TextToPGSConverter::capDecodingTimes(uint8_t* data, const uint32_t len, con
     const auto latest = static_cast<uint32_t>(latestDts);
     uint32_t from = 0;  // the decoding time of the display set the segment belongs to
     uint32_t to = 0;
-    for (uint32_t pos = 0; pos + 13 <= len; pos += 13 + AV_RB16(data + pos + 11))
+    for (uint32_t pos = 0; pos + 13 <= len; pos += 13 + loadBE16(data + pos + 11))
     {
         uint8_t* seg = data + pos;
-        const uint32_t pts = AV_RB32(seg + 2);
-        const uint32_t dts = AV_RB32(seg + 6) != 0 ? AV_RB32(seg + 6) : pts;
+        const uint32_t pts = loadBE32(seg + 2);
+        const uint32_t dts = loadBE32(seg + 6) != 0 ? loadBE32(seg + 6) : pts;
         if (seg[10] == PCS_DEF_SEGMENT)
         {
             from = dts;
@@ -507,8 +508,8 @@ void TextToPGSConverter::capDecodingTimes(uint8_t* data, const uint32_t len, con
             continue;
         const uint32_t newPts = pts == from ? to : pts;
         const uint32_t newDts = dts == from ? to : dts;
-        AV_WB32(seg + 2, newPts);
-        AV_WB32(seg + 6, newDts != newPts ? newDts : 0);
+        storeBE32(seg + 2, newPts);
+        storeBE32(seg + 6, newDts != newPts ? newDts : 0);
     }
 }
 
@@ -519,7 +520,7 @@ uint8_t* TextToPGSConverter::doClear(const double atTimeSec, uint32_t& dstBufSiz
     uint8_t* curPos = m_pgsBuffer;
     palette_update_flag = false;
     const int64_t pts = llround(alignToGrid(atTimeSec) * 90000.0);
-    const int64_t dts = FFMIN(pts - m_lastWindowDrawTime - 1, latestDts);
+    const int64_t dts = smallerOf(pts - m_lastWindowDrawTime - 1, latestDts);
     m_displaySets.assign(1, {0, dts});
     curPos += composePresentationSegment(curPos, CompositionMode::Finish, pts, dts, m_lastWindowLeft, m_lastWindowTop,
                                          true, false);
@@ -562,11 +563,11 @@ uint8_t* TextToPGSConverter::doConvert(const std::string& text, const TextAnimat
     // for its middle (subtitleAlignment)
     const int lowest = m_textRender->m_height - drawnHeight;
     const int row = (subtitleAlignment(text) - 1) / 3;
-    const int drawnTop = row == 2   ? FFMAX(0, FFMIN(m_bottomOffset, lowest))
-                         : row == 1 ? FFMAX(0, lowest / 2)
-                                    : FFMAX(0, FFMIN(lowest - m_bottomOffset, lowest));
+    const int drawnTop = row == 2   ? largerOf(0, smallerOf(m_bottomOffset, lowest))
+                         : row == 1 ? largerOf(0, lowest / 2)
+                                    : largerOf(0, smallerOf(lowest - m_bottomOffset, lowest));
     const uint16_t objectWindowTop = padToLeastHeight(drawnTop);
-    const auto objectWindowHeight = static_cast<uint16_t>(FFMAX(8, drawnHeight));
+    const auto objectWindowHeight = static_cast<uint16_t>(largerOf(8, drawnHeight));
     const uint16_t objectWindowLeft = m_objectLeft;
     const uint16_t objectWindowWidth = m_objectWidth;
 
@@ -590,8 +591,8 @@ uint8_t* TextToPGSConverter::doConvert(const std::string& text, const TextAnimat
         const int64_t wantOut = hide ? fadeOutFrames - 1 : 0;
         if (shown > 0 && wantIn + wantOut > shown)
         {
-            const int inSteps = wantIn > 0 ? FFMAX(1, static_cast<int>(shown * wantIn / (wantIn + wantOut))) : 0;
-            const int outSteps = wantOut > 0 ? FFMAX(0, shown - inSteps) : 0;
+            const int inSteps = wantIn > 0 ? largerOf(1, static_cast<int>(shown * wantIn / (wantIn + wantOut))) : 0;
+            const int outSteps = wantOut > 0 ? largerOf(0, shown - inSteps) : 0;
             if (wantIn > inSteps)
                 fadeInFrames = inSteps + 1;
             if (wantOut > outSteps)
@@ -614,7 +615,7 @@ uint8_t* TextToPGSConverter::doConvert(const std::string& text, const TextAnimat
     const int64_t decodeTime = objectDecodeTime(objectPixels);
     const int64_t drawTime = windowDrawTime(objectPixels);
     const int64_t decodeDuration =
-        FFMAX(windowDrawTime(static_cast<double>(m_videoWidth) * m_videoHeight), decodeTime) + drawTime;
+        largerOf(windowDrawTime(static_cast<double>(m_videoWidth) * m_videoHeight), decodeTime) + drawTime;
     m_lastWindowLeft = objectWindowLeft;
     m_lastWindowTop = objectWindowTop;
     m_lastWindowWidth = objectWindowWidth;
@@ -687,16 +688,17 @@ uint8_t* TextToPGSConverter::doConvert(const std::string& text, const TextAnimat
         const int framesShown = lastAnimateTime + FLOAT_EPS >= updateTime
                                     ? static_cast<int>((lastAnimateTime - updateTime) / fpsPts + 1.5)
                                     : 0;
-        const int wantIn = FFMIN(fadeInFrames - 1, framesShown);
-        const int wantOut = hide ? FFMIN(fadeOutFrames - 1, framesShown) : 0;
+        const int wantIn = smallerOf(fadeInFrames - 1, framesShown);
+        const int wantOut = hide ? smallerOf(fadeOutFrames - 1, framesShown) : 0;
         if (wantIn + wantOut > budget)
         {
             if (!m_fadeCutSaid)
                 LTRACE(LT_WARN, 2, "Warning: a fade of a subtitle is too long to be drawn in full; it is shortened.");
             m_fadeCutSaid = true;
             const int inSteps =
-                wantIn > 0 ? FFMAX(1, static_cast<int>(static_cast<int64_t>(budget) * wantIn / (wantIn + wantOut))) : 0;
-            const int outSteps = FFMAX(0, budget - inSteps);
+                wantIn > 0 ? largerOf(1, static_cast<int>(static_cast<int64_t>(budget) * wantIn / (wantIn + wantOut)))
+                           : 0;
+            const int outSteps = largerOf(0, budget - inSteps);
             if (wantIn > inSteps)
             {
                 fadeInFrames = inSteps + 1;
@@ -728,7 +730,7 @@ uint8_t* TextToPGSConverter::doConvert(const std::string& text, const TextAnimat
 
     // 2.2 fade out palette, only where the text then leaves the screen: text that is replaced at
     //     outTimeSec by the next composition must stay fully visible until then
-    updateTime = alignToGrid(FFMAX(updateTime, outTimePTS - (fadeOutFrames - 1) * fpsPts));
+    updateTime = alignToGrid(largerOf(updateTime, outTimePTS - (fadeOutFrames - 1) * fpsPts));
     opacity = 1.0f - opacityOutDelta;
     while (hide && updateTime < outTimePTS - FLOAT_EPS && stepFits())
     {
@@ -794,13 +796,13 @@ long TextToPGSConverter::composePresentationSegment(uint8_t* buff, const Composi
             *curPos++ = 0x40;  // object_cropped_flag = false, forced_on_flag = true
         else
             *curPos++ = 0;  // object_cropped_flag = false, forced_on_flag = false
-        AV_WB16(curPos, left);
+        storeBE16(curPos, left);
         curPos += 2;  // object horizontal position
-        AV_WB16(curPos, top);
+        storeBE16(curPos, top);
         curPos += 2;  // object vertical position
     }
 
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -828,12 +830,12 @@ long TextToPGSConverter::composePresentationSegment(uint8_t* buff, const Composi
         *curPos++ = static_cast<uint8_t>(i);
         *curPos++ = static_cast<uint8_t>(i);          // windowID ref
         *curPos++ = objects[i].forced ? 0x40 : 0x00;  // object_cropped_flag = false, forced_on_flag
-        AV_WB16(curPos, objects[i].left);
+        storeBE16(curPos, objects[i].left);
         curPos += 2;  // object horizontal position
-        AV_WB16(curPos, objects[i].top);
+        storeBE16(curPos, objects[i].top);
         curPos += 2;  // object vertical position
     }
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -854,7 +856,7 @@ long TextToPGSConverter::composeWindowDefinition(uint8_t* buff, const int64_t pt
         *curPos = static_cast<uint8_t>(i);  // window ID
         curPos += len;
     }
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -868,9 +870,9 @@ void TextToPGSConverter::givePacked(const std::vector<uint8_t>& packed, const ui
 long TextToPGSConverter::composeVideoDescriptor(uint8_t* buff) const
 {
     uint8_t* curPos = buff;
-    AV_WB16(curPos, m_videoWidth);
+    storeBE16(curPos, m_videoWidth);
     curPos += 2;
-    AV_WB16(curPos, m_videoHeight);
+    storeBE16(curPos, m_videoHeight);
     curPos += 2;
     *curPos++ = static_cast<uint8_t>(PGSStreamReader::calcFpsIndex(m_videoFps) << 4);
     return static_cast<long>(curPos - buff);
@@ -888,14 +890,14 @@ long TextToPGSConverter::composeWindowDefinition(uint8_t* buff, const int64_t pt
     uint8_t* startPos = curPos;
     *curPos++ = 1;  // number of windows
     curPos += composeWindow(curPos, left, top, width, height);
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
 long TextToPGSConverter::composeCompositionDescriptor(uint8_t* buff, const uint16_t number, const uint8_t state)
 {
     uint8_t* curPos = buff;
-    AV_WB16(curPos, number);
+    storeBE16(curPos, number);
     curPos += 2;
     *curPos++ = static_cast<uint8_t>(state << 6);
     return static_cast<long>(curPos - buff);
@@ -906,13 +908,13 @@ long TextToPGSConverter::composeWindow(uint8_t* buff, const uint16_t left, const
 {
     uint8_t* curPos = buff;
     *curPos++ = 0;  // window ID
-    AV_WB16(curPos, left);
+    storeBE16(curPos, left);
     curPos += 2;
-    AV_WB16(curPos, top);
+    storeBE16(curPos, top);
     curPos += 2;
-    AV_WB16(curPos, width);
+    storeBE16(curPos, width);
     curPos += 2;
-    AV_WB16(curPos, height);
+    storeBE16(curPos, height);
     curPos += 2;
     return static_cast<long>(curPos - buff);
 }
@@ -936,7 +938,7 @@ long TextToPGSConverter::composePaletteDefinition(const Palette& palette, uint8_
         *curPos++ = snd.Cb;
         *curPos++ = snd.alpha;
     }
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));  // correct length field
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));  // correct length field
     return static_cast<long>(curPos - buff);
 }
 
@@ -969,24 +971,24 @@ long TextToPGSConverter::composeObjectDefinition(uint8_t* buff, const int64_t pt
             sizePos = curPos;
             // object data header
             curPos += 3;  // skip total size
-            AV_WB16(curPos, m_objectWidth);
+            storeBE16(curPos, m_objectWidth);
             curPos += 2;
-            AV_WB16(curPos, static_cast<uint16_t>(lastLine - firstLine + 1));
+            storeBE16(curPos, static_cast<uint16_t>(lastLine - firstLine + 1));
             curPos += 2;
         }
 
         int MAX_PG_PACKET = 65515;
         if (blocks == 0)
             MAX_PG_PACKET -= 7;
-        const int size = FFMIN(m_rleLen - srcProcessed, MAX_PG_PACKET);
+        const int size = smallerOf(m_rleLen - srcProcessed, MAX_PG_PACKET);
         memcpy(curPos, srcData + srcProcessed, size);
         srcProcessed += size;
         curPos += size;
 
-        AV_WB16(fragmentStart - 2, static_cast<uint16_t>(curPos - fragmentStart));  // correct length field
+        storeBE16(fragmentStart - 2, static_cast<uint16_t>(curPos - fragmentStart));  // correct length field
         blocks++;
     } while (srcProcessed < m_rleLen);
-    AV_WB24(sizePos, m_rleLen + 4);  // object len
+    storeBE24(sizePos, m_rleLen + 4);  // object len
     if (!seqPos.empty())
     {
         *(seqPos[0]) |= 0x80;
@@ -1004,7 +1006,7 @@ long TextToPGSConverter::composeEnd(uint8_t* buff, const int64_t pts, const int6
     *curPos++ = END_DEF_SEGMENT;
     curPos += 2;  // skip length field
     uint8_t* startPos = curPos;
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -1014,11 +1016,7 @@ long TextToPGSConverter::writePGHeader(uint8_t* buff, const int64_t pts, int64_t
         dts = pts;
     *buff++ = 'P';
     *buff++ = 'G';
-    auto data = UnalignedPtr<uint32_t>(buff);
-    *data++ = my_htonl(static_cast<uint32_t>(pts));
-    if (dts != pts)
-        *data = my_htonl(static_cast<uint32_t>(dts));
-    else
-        *data = 0;
+    storeBE32(buff, static_cast<uint32_t>(pts));
+    storeBE32(buff + 4, dts != pts ? static_cast<uint32_t>(dts) : 0);
     return 10;
 }

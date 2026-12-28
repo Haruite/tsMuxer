@@ -51,6 +51,7 @@ struct DvdTitle
     std::array<uint32_t, 16> palette{};  // the colours of its sub-pictures, 0x00YYCrCb, from its first program chain
     int pictureWidth = 720, pictureHeight = 480;
     bool encrypted = false;   // its title set's video is still encrypted
+    std::string unread;       // why the system refused to read the IFO file of its title set and its copy; else empty
     double missingShare = 0;  // the part of its cells beyond the end of the VOB files
     bool isMain = false;      // a main title: the film, or one of the episodes or films of the disc
     std::string note;
@@ -65,7 +66,8 @@ struct DvdTitles
     std::vector<int> shortOnes;     // disc title numbers under the minimum length
     double minSeconds = 120;
     bool minApplied = true;
-    std::string video;  // "MPEG-2 720x576 25 fps 16:9" of the title set of the main title
+    std::string unread;  // why the system refused to read the IFO file of a title set and its copy; else empty
+    std::string video;   // "MPEG-2 720x576 25 fps 16:9" of the title set of the main title
 };
 
 // The VIDEO_TS folder of a path (VIDEO_TS itself, the folder holding it, or a disc image), also inside an image; empty
@@ -95,11 +97,12 @@ void dvdTitlesToJson(const DvdTitles& t, jsonListing::Value& doc);
 // chapters: where each chapter starts, in seconds from the start of the title (the playback times of the cells before
 // it). discNumber: title is the number the disc gives the title (dvd-title=), which stays the same whatever the listing
 // makes of it, and names the short and the left out titles too. minSeconds and all: the listing a number counts in, as
-// for discTitlePlaylist. discTitle: the disc's own number of the title. An angle the title does not have is refused.
+// for discTitlePlaylist, as forListing. discTitle: the disc's own number of the title. An angle the title does not
+// have is refused.
 std::string dvdTitleSource(const std::string& videoTs, const std::string& title,
                            std::vector<std::pair<int, std::string>>* languages = nullptr,
                            std::vector<double>* chapters = nullptr, bool discNumber = false, double minSeconds = 120,
-                           bool all = false, int* discTitle = nullptr, int angle = 1);
+                           bool all = false, int* discTitle = nullptr, int angle = 1, bool forListing = false);
 
 // The .idx text the DVD subtitles of a VOB file are drawn with (VobSubDecoder): "size: 720x480" from its title set
 // and "palette: rrggbb, ..." of the program chain that plays it. For the VOB files of a title (dvdTitleSource) the
@@ -110,8 +113,9 @@ std::string dvdSubtitleIdx(const std::string& vobPath);
 // An .idx/.sub pair of DVD subtitles: the name is a .sub file with its .idx file beside it
 bool isVobSubPair(const std::string& path);
 // The times of the units of a track (index: of the .idx file) of such a pair, in ms: they, not the times in the .sub
-// file, are the subtitle's times, which tools write differently
-std::vector<int64_t> vobSubTimes(const std::string& subPath, int index);
+// file, are the subtitle's times, which tools write differently. With filepos, also where each of those units begins
+// in the .sub file, its "filepos:", -1 where the line gives none.
+std::vector<int64_t> vobSubTimes(const std::string& subPath, int index, std::vector<int64_t>* filepos = nullptr);
 // The sub-picture streams the same program chain enables, as track numbers (0x20 + stream) with their languages: the
 // listing gives a stream whose first subtitle comes after the part of the file it reads as well
 std::vector<std::pair<int, std::string>> dvdSubtitleTracks(const std::string& vobPath);

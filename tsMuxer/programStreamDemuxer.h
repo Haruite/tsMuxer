@@ -23,7 +23,7 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
 
     ProgramStreamDemuxer(const BufferedReaderManager& readManager);
     void openFile(const std::string& streamName) override;
-    static int readPacket(AVPacket& avPacket) { return 0; }
+    static int readPacket(MediaPacket& avPacket) { return 0; }
     ~ProgramStreamDemuxer() override;
     int simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize) override;
     void getTrackList(std::map<int32_t, TrackInfo>& trackList) override;
@@ -79,10 +79,17 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     const BufferedReaderManager& m_readManager;
     int64_t m_dataProcessed;
     std::string m_streamName;
+    std::vector<std::string> m_joinFiles;  // the files of a join
+    size_t m_joinFile = 0;                 // the one the data read last comes from
+    size_t m_keptFile = 0;                 // the one the bytes kept for the next read begin in (m_tmpBuffer)
     int m_readerID;
     int m_lastReadRez;
     AbstractReader* m_bufferedReader;
-    uint8_t m_psm_es_type[256];
+    void noteShortPacket(size_t file) const;  // file: which one of the join it begins in
+    // per stream_id: the stream_type a program stream map gave it, 0 for none: the last map, but one whose CRC is wrong
+    // or that is not valid yet does not replace what a right one gave (readStreamMap)
+    uint8_t m_streamTypes[256];
+    bool m_streamTypeSure[256];  // it came from a map whose CRC is right and that is valid now
 
     std::map<int, int64_t> m_firstPtsTime;
     int64_t m_firstVideoPTS;
@@ -151,12 +158,14 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     struct SubPicture
     {
         std::unique_ptr<VobSubDecoder> decoder;
-        std::vector<uint8_t> unit;   // the unit being put together
-        int64_t pts = -1;            // its time, 90 kHz
-        std::vector<int64_t> times;  // of an .idx file, ms
+        std::vector<uint8_t> unit;         // the unit being put together
+        int64_t pts = -1;                  // its time, 90 kHz
+        std::vector<int64_t> times;        // of an .idx file, ms
+        std::map<int64_t, size_t> timeAt;  // the line of times of the unit that begins at a place of the .sub file
         bool timesRead = false;
         size_t done = 0;  // the units read
         bool timesRanOut = false;
+        int64_t unitAt = -1;  // where the pack of the unit being put together begins in the file
     };
     std::map<int, SubPicture> m_subPictures;
     bool m_subFlushed = false;
@@ -166,6 +175,9 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     // Matroska block is (ParsedCopyTrackData, MatroskaCopyStreamReader), not drawn as PGS
     std::set<int> m_rawSubPictures;
     bool m_vobSubPair = false;  // an .idx/.sub pair: the times of its units are those of the .idx file
+    bool m_vobSubLostSaid = false;
+    int64_t m_readOffset = 0;  // the bytes of the file read so far
+    int64_t m_packAt = -1;     // where the last pack header read begins in the file
     // The time line of the video the units are placed on: the joined parts of a title, or the parts of a VOB between
     // two jumps of the clock, follow on one after the other, as the video's pictures do. A part begins with the first
     // picture shown, which is not always the first one coded, and is as long as its pictures (scanVideo).
@@ -214,8 +226,8 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     void flushSubPictures(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize);
 
     [[nodiscard]] bool isVideoPID(uint32_t pid) const;
-    int mpegps_psm_parse(const uint8_t* buff, const uint8_t* end);
-    int processPES(uint8_t* buff, uint8_t* end, int headerLen, bool mpeg1, int& afterPesHeader);
+    int readStreamMap(const uint8_t* map, const uint8_t* bufEnd);
+    int pesTrackId(uint8_t* pkt, uint8_t* bufEnd, int hdrLength, bool isMpeg1, int& afterHeader);
 };
 
 // The length of a program stream file in 90 kHz ticks

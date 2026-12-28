@@ -9,6 +9,8 @@ on:
   push:
     branches: [master]
     tags: ["v*"]
+  pull_request:
+    branches: [master]
 
 permissions:
   contents: write
@@ -53,6 +55,7 @@ jobs:
     - name: Package
       run: |
         ver="${GITHUB_REF_NAME#v}"
+        ver="${ver//\//-}"  # a branch can have a "/" in its name
         asset="tsMuxeR-${ver}-linux-${{ matrix.arch }}.zip"
         echo "ASSET=${asset}" >> "$GITHUB_ENV"
         mkdir -p bin
@@ -109,6 +112,9 @@ jobs:
       if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v3
       with:
+        # a version with a hyphen, such as 1.2.0-rc1, is a pre-release
+        prerelease: ${{ contains(github.ref_name, '-') }}
+        draft: true
         files: |
           bin/${{ env.ASSET }}
           bin/${{ env.ASSET }}.sha256

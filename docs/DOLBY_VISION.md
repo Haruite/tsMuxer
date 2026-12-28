@@ -1,9 +1,9 @@
+[English](DOLBY_VISION.md) | [Deutsch](DOLBY_VISION_DE.md) | [日本語](DOLBY_VISION_JA.md)
+
 # Dolby Vision
 
 tsMuxeR can store a dual layer Dolby Vision disc in a single Matroska file and build the disc again
 from that file. This page explains what the options do and what is and is not preserved.
-
-Updated through 3.0.0.
 
 ## What a dual layer Dolby Vision disc looks like
 

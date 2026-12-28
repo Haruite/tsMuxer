@@ -149,10 +149,10 @@ size_t HevcDolbyVisionFilter::wholePictures()
 
 int HevcDolbyVisionFilter::handOnWhole(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, const size_t size)
 {
-    AVPacket pictures;
-    pictures.data = m_pending.data();
-    pictures.size = static_cast<int32_t>(size);
-    pictures.pts = pictures.dts = AV_NOPTS_VALUE_INTERNAL;
+    MediaPacket pictures;
+    pictures.payload = m_pending.data();
+    pictures.payloadSize = static_cast<int32_t>(size);
+    pictures.presentTime = pictures.decodeTime = TIME_UNSET;
     struct WholeNow
     {
         bool& flag;
@@ -171,12 +171,12 @@ int HevcDolbyVisionFilter::handOnWhole(DemuxedData& demuxedData, const PIDSet& a
     return counted;
 }
 
-int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, AVPacket& avPacket)
+int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, MediaPacket& avPacket)
 {
     // pieces of a transport stream: gathered until they are whole pictures (setPieces)
     if (m_pieces && !m_wholeNow)
     {
-        m_pending.insert(m_pending.end(), avPacket.data, avPacket.data + avPacket.size);
+        m_pending.insert(m_pending.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
         const size_t whole = wholePictures();
         // No picture is this large: where no next picture is found in so much, the track is damaged past use, or it
         // is no HEVC. The pieces were gathered without an end.
@@ -194,14 +194,14 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
         m_firstDemuxCall = false;
     }
 
-    uint8_t* dataEnd = avPacket.data + avPacket.size;
+    uint8_t* dataEnd = avPacket.payload + avPacket.payloadSize;
     // What the track is, told by its first packet with a Dolby Vision NAL: a wrapped enhancement layer NAL makes it
     // a merged dual layer track; an RPU without one makes it single layer, whose second layer is made where a
     // picture for it was given (and which is refused below, as before, where none was).
     if (m_kind == Kind::undecided)
     {
         bool wrapped = false, rpu = false;
-        for (uint8_t* nal = NALUnit::findNextNAL(avPacket.data, dataEnd); nal < dataEnd;)
+        for (uint8_t* nal = NALUnit::findNextNAL(avPacket.payload, dataEnd); nal < dataEnd;)
         {
             if (dataEnd - nal >= 3)
             {
@@ -223,7 +223,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
         // layer.
         else if (!m_layerPicture.empty())
         {
-            for (uint8_t* nal = NALUnit::findNextNAL(avPacket.data, dataEnd); nal < dataEnd;)
+            for (uint8_t* nal = NALUnit::findNextNAL(avPacket.payload, dataEnd); nal < dataEnd;)
             {
                 uint8_t* next = NALUnit::findNALWithStartCode(nal, dataEnd, true);
                 const uint8_t* nalEnd = next;
@@ -238,7 +238,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
     if (m_kind == Kind::made)
         return demuxMade(demuxedData, avPacket);
 
-    uint8_t* curNal = NALUnit::findNextNAL(avPacket.data, dataEnd);
+    uint8_t* curNal = NALUnit::findNextNAL(avPacket.payload, dataEnd);
     int64_t discardSize = 0;
     int64_t handedOn = 0;
 
@@ -271,7 +271,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
                     // A profile 8.1 carrier. What travels inline is the CONVERTED RPU; the disc's
                     // own is in the attachment, found by this picture's timestamp.
                     const int64_t ms =
-                        avPacket.pts == AV_NOPTS_VALUE_INTERNAL ? -1 : avPacket.pts / INTERNAL_PTS_PER_MS;
+                        avPacket.presentTime == TIME_UNSET ? -1 : avPacket.presentTime / INTERNAL_PTS_PER_MS;
                     const int64_t entry = ms < 0 ? -1 : entryForPts(ms);
                     if (entry < 0)
                         THROW(ERR_SOURCE,
@@ -331,7 +331,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
     // anywhere: a small file split into its two layers stopped with "the mux stopped before the source was finished"
     // at 97.8 percent, and with one layer at 95 percent, though every picture was muxed. The difference is handed to
     // the container to count as discarded. What is returned stays as it was, as the container reads by it.
-    const int counted = avPacket.size - static_cast<int>(discardSize);
+    const int counted = avPacket.payloadSize - static_cast<int>(discardSize);
     m_reframed += counted - handedOn;
     return counted;
 }
@@ -345,12 +345,11 @@ static constexpr int ORDER_SLICE_HEADER = 64;
 static constexpr size_t MAX_AHEAD = 64;
 // more pictures than this the track does not leave out in one place: a jump further is no hole to fill
 static constexpr int64_t MAX_FILLED = 600;
-// the pictures that wait for the parameter sets: far more than a group has
+// the pictures held before the first RPU tells the track for single layer: far more than a group has
 static constexpr size_t MAX_QUEUED = 8192;
 
 void HevcDolbyVisionFilter::readHeader(Picture& picture) const
 {
-    picture.parsed = true;
     picture.readable = false;
     picture.refused = false;
     picture.lsb = 0;
@@ -372,49 +371,35 @@ void HevcDolbyVisionFilter::readHeader(Picture& picture) const
 
 bool HevcDolbyVisionFilter::notePicture(const uint8_t* nal, const uint8_t* nalEnd, const int nalType)
 {
-    // A damaged parameter set leaves the last whole one of its kind in use. Before the first whole one the reader
-    // has none of that kind left to read a slice with, and counts no picture until one comes: the layer has none
-    // for those pictures either.
-    const auto noteSet = [this](const int rez, const bool had, const unsigned kind)
-    {
-        if (rez != UNIT_DAMAGED)
-            m_lostSets &= ~kind;
-        else if (!had)
-            m_lostSets |= kind;
-    };
+    // A damaged parameter set leaves the last whole one of its kind in use. Before the first whole one there is none
+    // of that kind, and the pictures that come are left out as those in front of all parameter sets are (beforeSets).
     if (nalType == static_cast<int>(HevcUnit::NalType::VPS))
     {
         HevcVpsUnit vps;
         vps.decodeBuffer(nal, nalEnd);
-        const int rez = vps.deserialize();
-        noteSet(rez, m_orderVps, 1);
-        if (rez != UNIT_DAMAGED)
+        if (vps.deserialize() == 0)
             m_orderVps = true;
     }
     else if (nalType == static_cast<int>(HevcUnit::NalType::SPS))
     {
         auto sps = std::make_unique<HevcSpsUnit>();
         sps->decodeBuffer(nal, nalEnd);
-        const int rez = sps->deserialize();
-        noteSet(rez, m_orderSps != nullptr, 2);
-        if (rez == 0)
+        if (sps->deserialize() == 0)
             m_orderSps = std::move(sps);
     }
     else if (nalType == static_cast<int>(HevcUnit::NalType::PPS))
     {
         auto pps = std::make_unique<HevcPpsUnit>();
         pps->decodeBuffer(nal, nalEnd);
-        const int rez = pps->deserialize();
-        noteSet(rez, m_orderPps != nullptr, 4);
-        if (rez == 0)
+        if (pps->deserialize() == 0)
             m_orderPps = std::move(pps);
     }
     // a slice, and what may follow the slices of a picture, as the HEVC reader has them (isSlice, isSuffix)
     const bool slice = nalType <= 9 || (nalType >= 16 && nalType <= 23);
     const bool suffix = nalType == 38 || nalType == 40 || (nalType >= 45 && nalType <= 47) || nalType >= 56;
-    if (!slice || m_lostSets != 0 || nalEnd - nal < 3)
+    if (!slice || nalEnd - nal < 3)
     {
-        if (!suffix || m_lostSets != 0)
+        if (!suffix)
         {
             m_auOpen = true;  // something of the next picture
             m_currentQueued = false;
@@ -433,16 +418,18 @@ bool HevcDolbyVisionFilter::notePicture(const uint8_t* nal, const uint8_t* nalEn
     ++m_basePictures;
     if (m_queue.size() >= MAX_QUEUED)
     {
-        ++m_orderGuessed;  // the parameter sets never came: no stream the reader takes either
+        ++m_orderGuessed;  // so many pictures without an RPU: no track a layer is made for
         return false;
     }
     Picture picture;
     picture.head.assign(nal, (std::min)(nal + ORDER_SLICE_HEADER, nalEnd));
     picture.nalType = nalType;
     picture.firstSlice = firstSlice;
-    // read with the parameter sets that stand in front of it; one in front of all of them is read when they come
+    // read with the parameter sets that stand in front of it; one in front of the first whole ones is left out
     if (m_orderVps && m_orderSps != nullptr && m_orderPps != nullptr)
         readHeader(picture);
+    else
+        picture.beforeSets = true;
     m_queue.push_back(std::move(picture));
     m_currentQueued = true;
     return true;
@@ -462,19 +449,21 @@ void HevcDolbyVisionFilter::slotQueued(const bool last)
     };
     while (!m_queue.empty())
     {
-        const bool sets = m_orderVps && m_orderSps != nullptr && m_orderPps != nullptr;
-        if (!sets)
+        // ** A PICTURE IN FRONT OF THE FIRST PARAMETER SETS IS LEFT OUT, AS THE READER LEAVES IT OUT. ** Such pictures
+        // waited here for the parameter sets and were given slots by the order counts read with them, while the base
+        // of the layer was told to keep them: they cannot be decoded, and the track and its layer began with them,
+        // ahead of the sound by as long as they last. Where a damaged parameter set came first, they had no slot,
+        // while the base passed their units on with the first picture it could read, which then stood early by them,
+        // and the Dolby Vision data of later pictures went to others. Each one now passes as the reader passes it:
+        // counted, with no slot, its RPU left out with it.
+        if (m_queue.front().beforeSets)
         {
-            if (!last)
-                return;
-            // the stream ended without its parameter sets: no picture has a slot
-            m_orderGuessed += static_cast<int64_t>(m_queue.size());
-            m_queue.clear();
-            return;
+            ++m_frameNum;
+            ++m_passed;
+            --m_basePictures;
+            m_queue.pop_front();
+            continue;
         }
-        for (Picture& queued : m_queue)
-            if (!queued.parsed)
-                readHeader(queued);
         // A first slice the reader does not take: it begins the picture at the next slice, which has no order of its
         // own to read, and a picture of that one slice is no picture to it
         if (m_queue.front().refused)
@@ -628,6 +617,31 @@ int64_t HevcDolbyVisionFilter::writeLayerPicture(DemuxedData& demuxedData, const
     return written;
 }
 
+int64_t HevcDolbyVisionFilter::writeBareLayerPicture(DemuxedData& demuxedData)
+{
+    if (m_elStreamIndex < 0)
+        return 0;
+    // the slices of the picture, each behind a start code of its own, and none of its parameter sets
+    MemoryBlock& layer = demuxedData[m_elStreamIndex];
+    int64_t written = 0;
+    uint8_t* end = m_layerPicture.data() + m_layerPicture.size();
+    for (uint8_t* nal = NALUnit::findNextNAL(m_layerPicture.data(), end); nal < end;)
+    {
+        uint8_t* next = NALUnit::findNALWithStartCode(nal, end, true);
+        const uint8_t* nalEnd = next;
+        if (next < end)
+            while (nalEnd > nal && nalEnd[-1] == 0) --nalEnd;  // the zeroes of the next start code
+        if (((nal[0] >> 1) & 0x3F) < 32)
+        {
+            layer.append(START_CODE, sizeof(START_CODE));
+            layer.append(nal, static_cast<int>(nalEnd - nal));
+            written += static_cast<int64_t>(sizeof(START_CODE)) + (nalEnd - nal);
+        }
+        nal = NALUnit::findNextNAL(next, end);
+    }
+    return written;
+}
+
 int64_t HevcDolbyVisionFilter::handOnSlots(DemuxedData& demuxedData, const size_t keep)
 {
     int64_t handedOn = 0;
@@ -639,6 +653,16 @@ int64_t HevcDolbyVisionFilter::handOnSlots(DemuxedData& demuxedData, const size_
         // picture of the layer after it stood one picture early: the Dolby Vision data of the rest of the film
         // belonged to the picture after. Such a slot gets a picture of the layer with the data of the slot before.
         int64_t missing = first->first - m_nextSlot;
+        // ** THE LAYER LEAVES OUT WHAT THE TRACK LEAVES OUT IN FRONT OF ITS FIRST PARAMETER SETS. ** The slots before
+        // the first picture the track keeps get pictures of the layer that its reader leaves out in the same way, so
+        // the layer begins at the time the track begins at.
+        if (!m_layerBegun && m_passed > 0 && missing > 0)
+        {
+            const int64_t bare = (std::min)(missing, m_passed);
+            for (int64_t i = 0; i < bare; ++i) handedOn += writeBareLayerPicture(demuxedData);
+            missing -= bare;
+            m_nextSlot += bare;
+        }
         if (missing > MAX_FILLED)
         {
             // no hole but a jump (a damaged count, or another part of a film): counted, and said at the end
@@ -658,6 +682,7 @@ int64_t HevcDolbyVisionFilter::handOnSlots(DemuxedData& demuxedData, const size_
             ++m_withoutRpu;
         }
         handedOn += writeLayerPicture(demuxedData, first->second);
+        m_layerBegun = true;
         if (!first->second.empty())
             m_lastRpu = std::move(first->second);
         m_nextSlot = first->first + 1;
@@ -666,9 +691,9 @@ int64_t HevcDolbyVisionFilter::handOnSlots(DemuxedData& demuxedData, const size_
     return handedOn;
 }
 
-int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, AVPacket& avPacket)
+int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, MediaPacket& avPacket)
 {
-    uint8_t* dataEnd = avPacket.data + avPacket.size;
+    uint8_t* dataEnd = avPacket.payload + avPacket.payloadSize;
     int64_t discardSize = 0;
     int64_t handedOn = 0;
     // ** AN RPU WITHOUT A PICTURE GOES NOWHERE. ** An RPU follows the slices of its picture. One in front of the
@@ -676,7 +701,7 @@ int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, AVPacket& avPacke
     // the layer of its own: one picture too many, and every RPU after it one picture late.
     // m_currentQueued: a picture began in this packet, is in the queue, and nothing of a next one has come
     m_currentQueued = false;
-    for (uint8_t* curNal = NALUnit::findNextNAL(avPacket.data, dataEnd); curNal < dataEnd;)
+    for (uint8_t* curNal = NALUnit::findNextNAL(avPacket.payload, dataEnd); curNal < dataEnd;)
     {
         uint8_t* nextNal = NALUnit::findNALWithStartCode(curNal, dataEnd, true);
         uint8_t* nalEnd = nextNal;
@@ -726,7 +751,7 @@ int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, AVPacket& avPacke
     handedOn += handOnSlots(demuxedData, HELD_SLOTS);
     ++m_packets;
     // the count of what was read stays whole, as in demuxPacket: the difference goes to the container
-    const int counted = avPacket.size - static_cast<int>(discardSize);
+    const int counted = avPacket.payloadSize - static_cast<int>(discardSize);
     m_reframed += counted - handedOn;
     return counted;
 }

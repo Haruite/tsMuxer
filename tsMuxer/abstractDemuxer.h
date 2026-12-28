@@ -1,17 +1,22 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #ifndef ABSTRACT_DEMUXER_H_
 #define ABSTRACT_DEMUXER_H_
 
 #include <assert.h>
+#include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <types/types.h>
 
 #include "avPacket.h"
+#include "pictureHoles.h"
 #include "vod_common.h"
 
 class SubTrackFilter;
@@ -40,7 +45,7 @@ class MemoryBlock
         m_size += num;
         if (m_data.size() < m_size)
         {
-            m_data.resize(FFMIN(m_size * 2, m_size + 1024LL * 1024));
+            m_data.resize(smallerOf(m_size * 2, m_size + 1024LL * 1024));
         }
     }
 
@@ -161,6 +166,25 @@ class AbstractDemuxer
     [[nodiscard]] virtual int64_t getTrackClipStart(int32_t pid) { return 0; }
     [[nodiscard]] virtual std::vector<AVChapter> getChapters() { return {}; }
     [[nodiscard]] virtual double getTrackFps(uint32_t trackId) { return 0.0; }
+    // The lengths of the pictures of a video track as the source states them, for the check of whether its rate is
+    // constant (MetaDemuxer): runs of steps, (count, length), each run list in the order of the pictures. frame: the
+    // length of one picture at the rate getTrackFps gives; tolerance: what one step may be off by (the source's
+    // tick); edgesFree: the first and the last picture of the track are not counted. grid: times of pictures
+    // spread over the whole track, in ns, each of which must lie a whole number of frames from the first.
+    struct TrackSteps
+    {
+        int64_t frame = 0;
+        int64_t tolerance = 0;
+        bool edgesFree = false;
+        std::vector<std::vector<std::pair<int64_t, int64_t>>> parts;
+        std::vector<int64_t> grid;
+        bool tooLargeToCheck = false;  // false returned: no index found, and too large to read through
+    };
+    // false where the source gives no such lengths
+    virtual bool getTrackSteps(uint32_t trackId, TrackSteps& steps) { return false; }
+    // The rate fps= on the meta line gives a video track, which its reader times the pictures at (MatroskaDemuxer
+    // takes it into the step of the source's picture times)
+    virtual void setLineFps(uint32_t trackId, double fps) {}
     // The rate the times of a video track's packets give, for a stream that names no rate of its own: asked only then,
     // in place of the default of 25. A transport stream answers from its PES times; the other demuxers say 0.
     // fieldCoded: the stream may code its pictures as fields, whose times may be those of its fields. Then only a
@@ -239,12 +263,62 @@ class AbstractDemuxer
     // applyPesMark). atNs & 3: PES_MARK_HOLE where the PES follows packets of the track missing by the continuity
     // counter, PES_MARK_NEW_CLOCK where the clock or the picture went on anew (only a measure); atNs & PES_MARK_VIDEO:
     // a PES of the picture came since the mark before (a loss of the sound moves the clock only once the picture has
-    // gone on after it and the next PES of the sound confirms its time)
+    // gone on after it and the next PES of the sound confirms its time); atNs & PES_MARK_PICTURE_LOSS: packets of the
+    // picture of the track's program went missing by its continuity counter since the mark before of this track, and
+    // its reader can go on at its own time after such a loss: the sound may have lost whole PES at that place. On
+    // every mark of a track with a picture: the picture's PID times PES_MARK_PICTURE_PID, and times
+    // PES_MARK_PICTURE_COUNT the packets of the picture missing by its counter SO FAR (a total of the file, or of a
+    // join, that only grows, as MPEGStreamReader::LOSS_MARK_LOST counts them): the losses of the picture a sign stands
+    // for are those between the count at the mark before and the count at the sign. atNs & PES_MARK_CUT_COUNTED (a
+    // later file of a join): the part of the frame that the end of the file before cut off was counted as sound of
+    // that file (TSDemuxer::keepJoinSound), so the reader does not take that frame, filled up with the first bytes of
+    // this file, for this file's first frame (SimplePacketizerReader::applyTimeJumps).
     static constexpr int64_t PES_MARK = -1;
+    // ** A MARK OF SAMPLES MISSING. ** (gapNs) The samples of a PCM track do not go on at the byte of the mark: data of
+    // the track is missing there, and its time is closed or given apart. No time goes with it: only a reader that
+    // takes coded sound out of the samples (BurstUnpacker) uses it, so that no frame reaches across the hole.
+    static constexpr int64_t HOLE_MARK = -2;
     static constexpr int64_t PES_MARK_HOLE = 1;
     static constexpr int64_t PES_MARK_NEW_CLOCK = 2;
     static constexpr int64_t PES_MARK_VIDEO = 4;
+    static constexpr int64_t PES_MARK_CUT_COUNTED = 8;
+    static constexpr int64_t PES_MARK_PICTURE_LOSS = 32;
+    static constexpr int64_t PES_MARK_PICTURE_PID = 64;
+    static constexpr int64_t PES_MARK_PICTURE_COUNT = INT64_C(1) << 19;
     virtual std::vector<TimeJump> takeTimeJumps(int pid) { return {}; }
+    // How many bytes at the end of the data handed on for a track its PES marks may still come for, as those of a hole
+    // in the source's picture times, which is found only some pictures after it (PictureHoles::firstOpen): the reader
+    // is not given them before (ContainerToReaderWrapper::readBlock). 0 for none.
+    [[nodiscard]] virtual int64_t heldTail(int pid) const { return 0; }
+    // Whether a hole of that track's picture times waits for the sound around it to be read, which can be long
+    [[nodiscard]] virtual bool holeWaits(int pid) const { return false; }
+    // Where a core frame or a unit of a TrueHD track is that begins at a joint of a join or a playlist (TrueHdParts),
+    // in ns on the clock of the track's reader. The core and the units have a clock of their own each.
+    struct FramePlace
+    {
+        int64_t atByte = 0;  // where it begins, in the data handed on for the track
+        int64_t toNs = 0;
+        int64_t gapNs = 0;   // the gap in front of it
+        int64_t waitNs = 0;  // the time in front of it for which the track has no data at all
+        bool core = false;
+        bool follows = false;  // it goes on from the one before: for a reader that left out some in front of it
+    };
+    virtual std::vector<FramePlace> takeFramePlaces(int pid) { return {}; }
+    // The bytes of the track that are in no frame, and are not handed on, since asked last
+    virtual int64_t takeDamagedBytes(int pid) { return 0; }
+    // Whether TrueHD is placed so
+    [[nodiscard]] virtual bool placesTrueHd() const { return false; }
+    // The sound of the job goes to files of its own, which hold no gaps
+    virtual void setRawSound() {}
+    // The longest step from one picture to the next the output takes, in 90 kHz ticks: a longer hole in the times of
+    // the pictures is closed, where no data is missing (MPEGStreamReader::keepHole)
+    virtual void setLongestStep(int64_t ticks) {}
+    // What the output keeps of a TrueHD track: its AC-3 core, its units
+    virtual void setTrueHdKept(int pid, bool core, bool units) {}
+    // The track of the picture the PES marks of the sound of pid are set against (PES_MARK_PICTURE_LOSS); -1 for none
+    virtual int pictureTrackOf(int pid) { return -1; }
+    // The time of the source the PES marks of the sound of pid are counted from, in 90 kHz ticks; -1 for none
+    [[nodiscard]] virtual int64_t markOriginOf(int pid) const { return -1; }
     // Where each later file of a plain join begins in the data handed on for a track, in bytes, taken out once asked
     // for (AbstractStreamReader::addJoinStart)
     virtual std::vector<int64_t> takeJoinStarts(int pid) { return {}; }
@@ -260,6 +334,148 @@ class AbstractDemuxer
     // track nobody muxes
     virtual void keepBlockAdditions(int pid) {}
 
+    // How often a pause was noted as closed (noteClosed), in every file: whether there is a new one
+    [[nodiscard]] static uint32_t closedNoted() { return s_closedNoted; }
+
+    // The times the source gives the pictures of a video track, kept for the check of the rate (scanChecks.h): in ns,
+    // in the order of the file, with NEW_FILE between those of two files of a join; tick: how long one unit of them is,
+    // in ns
+    struct SourceTimes
+    {
+        static constexpr int64_t NEW_FILE = INT64_MIN;
+        std::vector<int64_t> times;
+        int64_t tick = 1;
+        size_t file = 0;            // the file of the join the last one is from
+        std::vector<size_t> files;  // the same of each file that has times, in their order
+        bool said = false;          // that a pause was closed was told where no sound could tell of it
+        // A pause of the picture that is closed because the sound pauses there too: how many times were noted of its
+        // file and those before when it was found, where it begins and ends, and by how much the times after it step on
+        struct Closed
+        {
+            size_t noted;
+            int64_t from;
+            int64_t to;
+            int64_t length;
+        };
+        std::vector<Closed> closed;
+        size_t fileBegin = 0;  // how many times were noted before the first one of that file
+        // The times of the file that has a picture at from, of a recording split into files the one before where its
+        // sound was waited for: the place of the first one and that after the last one. The last file where none has
+        // it.
+        [[nodiscard]] std::pair<size_t, size_t> partOf(const int64_t from) const
+        {
+            size_t begin = fileBegin;
+            for (size_t end = times.size(); fileBegin > 0;)
+            {
+                for (size_t i = end; i > begin; --i)
+                    if (std::llabs(times[i - 1] - from) <= ROUNDING)
+                        return {begin, end};
+                if (begin == 0)
+                    break;
+                end = begin - 1;
+                begin = end;
+                while (begin > 0 && times[begin - 1] != NEW_FILE) --begin;
+            }
+            return {fileBegin, times.size()};
+        }
+        static constexpr int64_t ROUNDING = 1000;  // of the ends of a pause, in ns
+        // the times with those pauses taken out, as picture and sound are put out
+        [[nodiscard]] std::vector<int64_t> withoutClosed() const
+        {
+            std::vector<int64_t> result = times;
+            // for each file of a join, its pictures in the order they are shown in, and how much earlier each is shown
+            // than the one before
+            std::vector<std::pair<int64_t, size_t>> shown;
+            std::vector<int64_t> earlier;
+            for (size_t begin = 0, end = 0; !closed.empty() && begin <= times.size(); begin = end + 1)
+            {
+                const auto from = times.begin() + static_cast<std::ptrdiff_t>(begin);
+                end = begin + static_cast<size_t>(std::find(from, times.end(), NEW_FILE) - from);
+                shown.clear();
+                for (const Closed& pause : closed)
+                {
+                    const size_t noted = (std::min)(pause.noted, times.size());
+                    if (noted < begin || noted > end)
+                        continue;
+                    if (shown.empty())
+                    {
+                        for (size_t i = begin; i < end; ++i) shown.emplace_back(times[i], i);
+                        std::sort(shown.begin(), shown.end());
+                        earlier.assign(shown.size() + 1, 0);
+                    }
+                    const auto placeOf = [&shown](const int64_t time)
+                    {
+                        const auto place = std::lower_bound(shown.begin(), shown.end(), std::pair{time, size_t{0}});
+                        return static_cast<size_t>(place - shown.begin());
+                    };
+                    const size_t after = placeOf(pause.to - ROUNDING);
+                    earlier[after] += pause.length;
+                    // the pictures shown between its ends are put out evenly
+                    const size_t first = (std::min)(placeOf(pause.from + ROUNDING + 1), after);
+                    const auto steps = static_cast<int64_t>(after - first) + 1;
+                    const int64_t played = pause.to - pause.from - pause.length;
+                    for (int64_t k = 1; k < steps; ++k)
+                    {
+                        const auto& [time, i] = shown[first + static_cast<size_t>(k - 1)];
+                        result[i] += pause.from + played * k / steps - time;
+                    }
+                }
+                int64_t moved = 0;
+                for (size_t k = 0; k < shown.size(); ++k)
+                {
+                    moved += earlier[k];
+                    result[shown[k].second] -= moved;
+                }
+            }
+            return result;
+        }
+    };
+    virtual void keepSourceTimes(const int pid) { m_sourceTimes[pid]; }
+    // A step of the picture by length, asked of another file: from the picture at from to the one at to, in ns from the
+    // first picture of the file of the join it lies in
+    struct HoleAsked
+    {
+        int64_t from;
+        int64_t to;
+        int64_t length;
+        size_t part = 0;          // which file of the join that is
+        size_t parts = 1;         // of how many
+        int64_t start = 0;        // where that file starts on the timeline of the join, in ns (INT64_MIN: not known)
+        bool ownSound = false;    // sound of the picture's own file goes on at its own time after a silence there
+        bool left = false;        // the rate spreads it whatever the answer is: nothing is said about it here
+        int steps = 0;            // how often the clock of the picture's file went back before it (ClockSteps)
+        bool besideLoss = false;  // pictures were lost there (SoundTimes::BesideLoss)
+    };
+    // Whether the sound of this file pauses there. A join of as many files is asked by the file, another one by the
+    // time. taken: the tracks that are muxed; noMore: as SoundTimes::over
+    [[nodiscard]] virtual SoundTimes::Answer soundAround(const HoleAsked& hole, const PIDSet& taken, bool noMore) const
+    {
+        return SoundTimes::Answer::None;
+    }
+    // How much later a sound track of this file begins than the times of soundAround, in ns (0: at them, or not known)
+    [[nodiscard]] virtual int64_t soundLeadNs(const int pid) const { return 0; }
+    // Whether the times of its sound are known (soundAround)
+    [[nodiscard]] virtual bool tellsSound() const { return false; }
+    // Told that such sound of another file is muxed beside the tracks taken of this one: whether getTrackFps may give
+    // another rate now
+    virtual bool soundElsewhereMuxed(const PIDSet& taken) { return false; }
+    // The same of the other files of the job, asked where no sound of the picture's own file is muxed
+    // (ContainerToReaderWrapper::soundElsewhere)
+    typedef std::function<SoundTimes::Answer(const HoleAsked& hole)> OtherSound;
+    void setOtherSound(OtherSound otherSound) { m_otherSound = std::move(otherSound); }
+    // Told that the closing of its pauses was said already (SourceTimes::said)
+    void closingSaid()
+    {
+        for (auto& [pid, source] : m_sourceTimes) source.said = true;
+    }
+    // the demuxer has said itself that the pictures of this track have different lengths
+    [[nodiscard]] bool saidLengths(const int pid) const { return m_saidLengths.count(pid) != 0; }
+    [[nodiscard]] const SourceTimes* getSourceTimes(const int pid) const
+    {
+        const auto kept = m_sourceTimes.find(pid);
+        return kept != m_sourceTimes.end() ? &kept->second : nullptr;
+    }
+
     [[nodiscard]] SubTrackFilter* getPidFilter(const int pid)
     {
         const PIDFilters::const_iterator itr = m_pidFilters.find(pid);
@@ -274,6 +490,50 @@ class AbstractDemuxer
     virtual bool getVideoSpanNano(int64_t& startNano, int64_t& endNano) { return false; }
 
    protected:
+    void noteSourceTime(const int pid, const int64_t ns, const int64_t tick, const size_t file)
+    {
+        const auto kept = m_sourceTimes.find(pid);
+        if (kept == m_sourceTimes.end())
+            return;
+        SourceTimes& source = kept->second;
+        if (file != source.file && !source.times.empty())
+        {
+            source.times.push_back(SourceTimes::NEW_FILE);
+            source.fileBegin = source.times.size();
+        }
+        if (source.files.empty() || file != source.file)
+            source.files.push_back(file);
+        source.file = file;
+        source.tick = (std::max)(source.tick, tick);
+        source.times.push_back(ns);
+    }
+
+    // A pause found again, alone or within a longer one, is kept once, as the longer one
+    void noteClosed(const int pid, const int64_t from, const int64_t to, const int64_t length)
+    {
+        const auto kept = m_sourceTimes.find(pid);
+        if (kept == m_sourceTimes.end())
+            return;
+        SourceTimes& source = kept->second;
+        const auto [begin, end] = source.partOf(from);
+        for (auto& known : source.closed)
+            if (known.noted >= begin && known.noted <= end && known.from < to && from < known.to)
+            {
+                if (length > known.length)
+                {
+                    known = {end, from, to, length};
+                    ++s_closedNoted;
+                }
+                return;
+            }
+        source.closed.push_back({end, from, to, length});
+        ++s_closedNoted;
+    }
+
+    inline static std::atomic<uint32_t> s_closedNoted{0};
+    OtherSound m_otherSound;
+    std::map<int, SourceTimes> m_sourceTimes;  // of the tracks asked for
+    std::set<int> m_saidLengths;               // saidLengths
     int64_t m_timeOffset;
     uint32_t m_fileBlockSize;
     // Maps PID -> SubTrackFilter. Currently supports one filter per PID; extending to

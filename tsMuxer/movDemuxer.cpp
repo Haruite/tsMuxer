@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -21,192 +23,138 @@
 #include "bitStream.h"
 #include "diagnosticReport.h"
 #include "hevc.h"
+#include "ieeeFloat.h"
+#include "macLanguage.h"
 #include "matroskaParser.h"
+#include "metaDemuxer.h"
+#include "mp4BoxExtent.h"
+#include "mp4Esds.h"
+#include "mpegStreamReader.h"
 #include "nalUnits.h"
+#include "pictureHoles.h"
 #include "subTrackFilter.h"
 #include "utf8Converter.h"
 #include "vodCoreException.h"
 #include "vvc.h"
 #include "wave.h"
+#include "wvttCopy.h"
 #include "zlib.h"
 
 using namespace std;
 
-namespace
+// ticks * mul / div, rounded toward 0 as that expression is, without running over 64 bits on the way: a file made
+// with a movie time scale that every track's scale divides (441 000 000 for tracks of 16 000, 48 000, 44 100 and
+// 1 000 000) gives a movie duration of 26 460 000 000 for one minute, which times 10^9 is past 64 bits. A result past
+// the 64-bit range is the largest one of its sign. mul and div are at most 2^32 - 1.
+static int64_t scaleTicks(const int64_t ticks, const uint64_t mul, const uint64_t div)
 {
-const char* mov_mdhd_language_map[] = {
-    // see https :  // developer.apple.com/library/archive/documentation/QuickTime/QTFF/QTFFChap4/qtff4.html
-    "eng", "fra", "deu", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "ell", "isl",
-    "mlt", "tur", "hrv", "zho", "urd", "hin", "tha", "kor", "lit", "pol", "hun", "est", "lav", "smi", "fao", "fas",
-    "rus", "zho", "nld", "gle", "alb", "ron", "ces", "slk", "slv", "yid", "srp", "mkd", "bul", "ukr", "bel", "uzb",
-    "kaz", "aze", "aze", "arm", "geo", "ron", "kir", "tgk", "tuk", "mon", "mon", "pus", "kur", "kas", "snd", "tib",
-    "nep", "san", "mar", "ben", "asm", "guj", "pa ", "ori", "mal", "kan", "tam", "tel", "sin", "bur", "khm", "lao",
-    "vie", "ind", "tgl", "may", "may", "amh", "tir", "orm", "som", "swa", "kin", "run", "nya", "mlg", "epo", nullptr,
-    nullptr, nullptr, nullptr, nullptr,
-    /* 100 */
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, "cym", "eus", "cat", "lat", "que", "grn", "aym", "crh", "uig", "dzo", "jav"};
+    if (div == 0)
+        return 0;
+    const bool negative = ticks < 0;
+    const uint64_t size = negative ? 0 - static_cast<uint64_t>(ticks) : static_cast<uint64_t>(ticks);
+    const uint64_t limit = static_cast<uint64_t>(INT64_MAX) + (negative ? 1 : 0);
+    const uint64_t whole = size / div;
+    uint64_t result = limit;
+    if (mul == 0 || whole <= limit / mul)
+        result = (std::min)(whole * mul + size % div * mul / div, limit);
+    return negative ? static_cast<int64_t>(0 - result) : static_cast<int64_t>(result);
 }
-
-static constexpr int MP4ESDescrTag = 0x03;
-static constexpr int MP4DecConfigDescrTag = 0x04;
-static constexpr int MP4DecSpecificDescrTag = 0x05;
 
 // A count of a time scale in nanoseconds, without running over 64 bits for a fine scale or a late start
 static int64_t ticksToNs(const int64_t ticks, const int64_t timeScale)
 {
     if (timeScale <= 0)
         return 0;
-    return ticks / timeScale * 1000000000LL + ticks % timeScale * 1000000000LL / timeScale;
+    return scaleTicks(ticks, 1000000000, static_cast<uint64_t>(timeScale));
+}
+
+// A count of a time scale in ms, to the nearest. Past 10^15 ms (about 278 million hours) it is 10^15 ms: a subtitle
+// that ends past LATEST_SUBTITLE_MS (about 483 000 hours) is later than the internal clock goes and is left out by
+// the text readers all the same, and so the count cannot run over 64 bits, and floatToTime can still write the time.
+static int64_t ticksToMs(const int64_t ticks, const int64_t timeScale)
+{
+    constexpr int64_t farMs = 1000000000000000LL;
+    int64_t ms = farMs;
+    if (ticks <= (INT64_MAX - timeScale / 2) / 1000)
+        ms = (ticks * 1000 + timeScale / 2) / timeScale;
+    else if (ticks / timeScale < farMs / 1000)
+        ms = ticks / timeScale * 1000 + (ticks % timeScale * 1000 + timeScale / 2) / timeScale;
+    return (std::min)(ms, farMs);
 }
 
 #define MKTAG(a, b, c, d) ((a) | (b) << 8 | (c) << 16 | (d) << 24)
 
-struct MOVStts
+// One run of a time table (stts, ctts): how many samples, and their duration or composition offset (the offset as its
+// raw 32 bits)
+struct TimeRun
 {
-    uint32_t count;
-    int64_t duration;
+    uint32_t count = 0;
+    int64_t duration = 0;
 };
 
-struct MOVDref
+// One entry of a sample-to-chunk table: the first chunk it applies to (1-based) and the samples of each such chunk
+struct ChunkRun
 {
-    uint32_t type;
-    char* path;
+    unsigned first = 0;
+    unsigned count = 0;
 };
 
-struct MOVStsc
+struct MovTrack : Track
 {
-    unsigned first;
-    unsigned count;
-    unsigned id;
-};
+    MovTrack() = default;
 
-/*
-int64_t av_gcd(int64_t a, int64_t b){
-    if(b) return av_gcd(b, a%b);
-    else  return a;
-}
-*/
+    ~MovTrack() = default;
 
-int ff_mov_lang_to_iso639(unsigned code, char* to)
-{
-    // see http://www.geocities.com/xhelmboyx/quicktime/formats/mp4-layout.txt
-    if (code > 138)
-    {
-        // Three letters of ISO 639-2/T, five bits each. QuickTime writes 0x7FFF for "not given", which made three DEL
-        // characters (0x7F): the listing printed them, and a Matroska output wrote them as the track's language. Only
-        // a to z make a language.
-        char letters[3];
-        for (int i = 2; i >= 0; i--)
-        {
-            letters[i] = static_cast<char>(0x60 + (code & 0x1f));
-            code >>= 5;
-        }
-        for (const char c : letters)
-            if (c < 'a' || c > 'z')
-                return 0;
-        memcpy(to, letters, 3);
-        return 1;
-    }
-    // old fashion apple lang code
-    if (code >= sizeof(mov_mdhd_language_map) / sizeof(char*))
-        return 0;
-    if (!mov_mdhd_language_map[code])
-        return 0;
-    memcpy(to, mov_mdhd_language_map[code], 4);
-    return 1;
-}
-
-struct MOVStreamContext : Track
-{
-    MOVStreamContext()
-        : m_indexCur(0),
-          ffindex(0),
-          next_chunk(0),
-          ctts_count(0),
-          fps(0),
-          ctts_index(0),
-          ctts_sample(0),
-          sample_size(0),
-          sample_count(0),
-          keyframe_count(0),
-          time_scale(0),
-          current_sample(0),
-          bytes_per_frame(0),
-          samples_per_frame(0),
-          pseudo_stream_id(0),
-          audio_cid(0),
-          width(0),
-          height(0),
-          bits_per_coded_sample(0),
-          channels(0),
-          packet_size(0),
-          sample_rate(0)
-    {
-    }
-
-    ~MOVStreamContext() = default;
+    std::vector<int64_t> chunkStarts;   // where each chunk starts in the file
+    std::vector<uint32_t> sampleSizes;  // the size of each sample (when oneSampleSize is 0)
+    size_t nextSample = 0;              // the next sample of sampleSizes a reader takes
+    unsigned streamPlace = 0;           // the track's place among the tracks of the file (1-based)
+    std::vector<ChunkRun> chunkRuns;
+    double fps = 0.0;
+    uint32_t oneSampleSize = 0;  // one size for every sample, 0 for a table of sizes
+    unsigned oneSizeCount = 0;   // the samples of that one size
+    unsigned unitsPerSecond = 0;
+    int width = 0;
+    int height = 0;
+    unsigned bitsPerSample = 0;
+    unsigned channels = 0;
+    int samplesPerSecond = 0;
+    std::vector<uint32_t> syncSamples;  // sync samples, 1-based
+    std::vector<TimeRun> durationRuns;
+    std::vector<TimeRun> offsetRuns;
+    size_t nextOffset = 0;       // where the next composition offset of a fragment sample goes in offsetRuns
+    int64_t lastEntryIndex = 0;  // the place (from 0) of the last sample description read
 
     int containerDataType = 0;  // TRACKTYPE_VP8 etc. for the codecs nothing in their data identifies (getTrackList)
     uint32_t trackId = 0;       // tkhd track_ID
     bool isMp4v = false;        // an mp4v sample entry, whose esds says what it holds
-    int64_t editMediaTime = 0;  // where the first edit of the track's edit list starts in its media (mov_read_moov)
+    int64_t editMediaTime = 0;  // where the first edit of the track's edit list starts in its media (readMoov)
     int64_t editDuration = 0;   // how long that edit plays, in the track's time scale (0: no edit list)
     // A fragmented file: the decode time and duration of each sample its runs (trun) give, after those of the moov,
     // and where the next one starts (tfdt, then the durations)
     std::vector<int64_t> fragDts, fragDur;
     int64_t fragNextDts = 0;
-    std::string name;          // the track's name, from its hdlr, when it is not an encoder's generic one
-    std::string leftOut;       // why the track cannot be read, for a meta line that names it (getTrackList)
-    std::string notMuxed;      // a kind of picture track no reader takes, named in the listing (srcnotsupported)
-    bool hasEditList = false;  // an elst was read for the track
-    bool isOpus = false;       // an Opus sample entry: its dOps (codec_priv) gives the pre-skip
+    // and the composition offset of each such sample, the first sample of each run, and where a fragment is missing:
+    // the run after it (its place among the runs) and the decode time its tfdt is ahead of the samples before by
+    std::vector<int64_t> fragCto;
+    std::vector<size_t> fragRunFirst;
+    std::vector<std::pair<size_t, int64_t>> fragHoles;
+    std::string leftOut;          // why the track cannot be read, for a meta line that names it (getTrackList)
+    std::string notMuxed;         // a kind of picture track no reader takes, named in the listing (srcnotsupported)
+    bool hasEditList = false;     // an elst was read for the track
+    bool isOpus = false;          // an Opus sample entry: its dOps (codecPrivate) gives the pre-skip
+    std::vector<int> frameSizes;  // how many samples a frame of the sound codec may have (none: not known)
     std::map<std::string, std::string> colour;  // srccolour items (m, t, p, r, cll, fall, rx ... lmin) of the entry
     uint32_t paspH = 0, paspV = 0;              // pasp: the shape of a pixel
     bool pcmBigEndian = false;                  // an LPCM sample entry: the byte order of its samples
     bool pcmFloat = false;
     uint32_t lpcmFlags = 0;  // the format flags of a QuickTime 'lpcm' sample entry (version 2)
-
-    vector<int64_t> chunk_offsets;
-    vector<uint32_t> m_index;
-    size_t m_indexCur;
-
-    unsigned ffindex;  // the ffmpeg stream id
-    int next_chunk;
-    unsigned int ctts_count;
-    vector<MOVStsc> stsc_data;
-    double fps;
-
-    int ctts_index;
-    int ctts_sample;
-    uint32_t sample_size;
-    unsigned sample_count;
-    unsigned keyframe_count;
-    unsigned time_scale;
-    // int time_rate;
-    int current_sample;
-    unsigned bytes_per_frame;
-    unsigned samples_per_frame;
-    unsigned pseudo_stream_id;  ///< -1 means demux all ids
-    int audio_cid;              ///< stsd audio compression id
-    int width;                  ///< tkhd width
-    int height;                 ///< tkhd height
-    unsigned bits_per_coded_sample;
-    unsigned channels;
-    int packet_size;
-    int sample_rate;
-    vector<uint32_t> keyframes;
-    // vector<MOVDref> drefs;
-    vector<MOVStts> stts_data;
-    vector<MOVStts> ctts_data;
 };
 
 class MovParsedAudioTrackData final : public ParsedTrackPrivData
 {
    public:
-    MovParsedAudioTrackData(MovDemuxer* demuxer, MOVStreamContext* sc)
-        : m_buff(), m_size(0), m_demuxer(demuxer), m_sc(sc)
+    MovParsedAudioTrackData(MovDemuxer* demuxer, MovTrack* sc) : m_buff(), m_size(0), m_demuxer(demuxer), m_sc(sc)
     {
         isAAC = false;
     }
@@ -222,7 +170,7 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
         // esds has no AudioSpecificConfig was written as AAC Main in every output.
         m_aacRaw.m_profile = m_profileWithoutConfig;
         m_aacRaw.m_channels = static_cast<uint8_t>(m_sc->channels);
-        m_aacRaw.m_sample_rate = m_sc->sample_rate;
+        m_aacRaw.m_sample_rate = m_sc->samplesPerSecond;
     }
 
     // The object type of the esds when there is no AudioSpecificConfig to say more: MPEG-2 AAC names its profile
@@ -243,9 +191,9 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
         if (!isAAC || m_hasConfig)
             return true;
         // the rate of the sample entry as it is now: a srat box after it can give one above 65535 Hz
-        m_aacRaw.m_sample_rate = m_sc->sample_rate;
-        if (samples == 2048 && m_aacRaw.m_profile == 1 && m_sc->sample_rate % 2 == 0)
-            m_aacRaw.m_sample_rate = m_sc->sample_rate / 2;
+        m_aacRaw.m_sample_rate = m_sc->samplesPerSecond;
+        if (samples == 2048 && m_aacRaw.m_profile == 1 && m_sc->samplesPerSecond % 2 == 0)
+            m_aacRaw.m_sample_rate = m_sc->samplesPerSecond / 2;
         return samples == 1024 || samples == 2048;
     }
 
@@ -277,33 +225,33 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
     // The first frames of the track are left out: the encoder's priming of a later file of a join
     void setDropFrames(const int frames) { m_dropLeft = frames; }
 
-    void extractData(AVPacket* pkt, uint8_t* buff, const int size) override
+    void extractData(MediaPacket* pkt, uint8_t* buff, const int size) override
     {
-        uint8_t* dst = pkt->data;
+        uint8_t* dst = pkt->payload;
         const uint8_t* srcEnd = buff + size;
         // Every whole frame of the chunk, however small: AAC encodes digital silence in 4 bytes a frame, and a loop
         // that stopped 4 bytes before the end left those frames out, the index lost its place and the mux stopped
         // with "Out of index". The index moves on only for a frame that is taken.
         while (buff < srcEnd)
         {
-            unsigned frameSize = m_sc->sample_size;
+            unsigned frameSize = m_sc->oneSampleSize;
             if (frameSize == 0)
             {
-                if (m_sc->m_indexCur >= m_sc->m_index.size())
+                if (m_sc->nextSample >= m_sc->sampleSizes.size())
                     break;
-                frameSize = m_sc->m_index[m_sc->m_indexCur];
+                frameSize = m_sc->sampleSizes[m_sc->nextSample];
                 // An empty sample in the table has nothing to carry: it is passed over, as 2.20.0 did. Stopping at it
                 // left the rest of the chunk unread and the mux stopped with "Invalid AAC frame".
                 if (frameSize == 0)
                 {
-                    ++m_sc->m_indexCur;
+                    ++m_sc->nextSample;
                     continue;
                 }
             }
             if (buff + frameSize > srcEnd)
                 break;
-            if (m_sc->sample_size == 0)
-                ++m_sc->m_indexCur;
+            if (m_sc->oneSampleSize == 0)
+                ++m_sc->nextSample;
             if (m_dropLeft > 0)
             {
                 --m_dropLeft;
@@ -332,6 +280,17 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
 
     unsigned newBufferSize(uint8_t* buff, const unsigned size) override
     {
+        // without any size no frame can be told from the next: nothing of the track is read
+        if (m_sc->oneSampleSize == 0 && m_sc->sampleSizes.empty() && size > 4)
+        {
+            if (!m_tailWarned)
+                LTRACE(LT_WARN, 2,
+                       "Warning: audio track #" << m_sc->streamPlace
+                                                << " of the MP4 file gives no sizes of its samples; none of them "
+                                                   "can be read.");
+            m_tailWarned = true;
+            return 0;
+        }
         unsigned left = size;
         int i = 0;
         int empties = 0;  // empty samples among the i entries of the table: no frame, no header
@@ -340,26 +299,26 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
             // One size for every sample (AC-3, for instance): a chunk is read up to the next chunk, and bytes between
             // the two that are not a whole sample were taken off all the same. The unsigned count went round and the
             // loop never ended: the file could not even be listed. They are left out now, as extractData leaves them.
-            if (m_sc->sample_size != 0 && m_sc->sample_size > left)
+            if (m_sc->oneSampleSize != 0 && m_sc->oneSampleSize > left)
             {
                 // (not where the end of the file cuts the chunk: the file is said to be cut off)
                 if (!m_tailWarned && m_demuxer->getProcessedBytes() < m_demuxer->fileSize())
                     LTRACE(LT_WARN, 2,
-                           "Warning: audio track #" << m_sc->ffindex << " of the MP4 file has " << left
+                           "Warning: audio track #" << m_sc->streamPlace << " of the MP4 file has " << left
                                                     << " bytes after the samples of a chunk; they are left out.");
                 m_tailWarned = true;
                 break;
             }
-            left -= m_sc->sample_size;
-            if (m_sc->sample_size == 0)
+            left -= m_sc->oneSampleSize;
+            if (m_sc->oneSampleSize == 0)
             {
-                if (m_sc->m_indexCur + i >= m_sc->m_index.size() && left <= 4)
+                if (m_sc->nextSample + i >= m_sc->sampleSizes.size() && left <= 4)
                     break;  // a few bytes after the last sample, left out as before
-                if (m_sc->m_indexCur + i >= m_sc->m_index.size())
-                    THROW(ERR_MOV_PARSE, "Out of index for AAC track #" << m_sc->ffindex << " at position "
+                if (m_sc->nextSample + i >= m_sc->sampleSizes.size())
+                    THROW(ERR_MOV_PARSE, "Out of index for AAC track #" << m_sc->streamPlace << " at position "
                                                                         << m_demuxer->getProcessedBytes())
                 // a frame that is not whole in the chunk is not taken (extractData stops at it too)
-                const unsigned frameSize = m_sc->m_index[m_sc->m_indexCur + i];
+                const unsigned frameSize = m_sc->sampleSizes[m_sc->nextSample + i];
                 if (frameSize == 0)
                 {
                     ++empties;  // passed over, as extractData passes over it
@@ -372,15 +331,15 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
         }
         // A chunk that the end of the file cuts off ends in the middle of a frame: what is whole is taken, and the job
         // ends saying the file is cut off (buildIndex). That stopped it with "Invalid AAC frame", also for AC-3 (#64).
-        if (left > 4 && m_sc->sample_size == 0 && m_demuxer->getProcessedBytes() < m_demuxer->fileSize())
-            THROW(ERR_MOV_PARSE, "Invalid audio frame in track #" << m_sc->ffindex << " at position "
+        if (left > 4 && m_sc->oneSampleSize == 0 && m_demuxer->getProcessedBytes() < m_demuxer->fileSize())
+            THROW(ERR_MOV_PARSE, "Invalid audio frame in track #" << m_sc->streamPlace << " at position "
                                                                   << m_demuxer->getProcessedBytes())
         // the frames extractData leaves out: neither their bytes nor their headers. Empty samples are no frames.
         unsigned dropped = 0;
         const int drop = (std::min)(m_dropLeft, i - empties);
         for (int k = 0, taken = 0; taken < drop && k < i; ++k)
         {
-            const unsigned sz = m_sc->sample_size ? m_sc->sample_size : m_sc->m_index[m_sc->m_indexCur + k];
+            const unsigned sz = m_sc->oneSampleSize ? m_sc->oneSampleSize : m_sc->sampleSizes[m_sc->nextSample + k];
             if (sz == 0)
                 continue;
             dropped += sz;
@@ -397,8 +356,8 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
         // was, and every chunk after it was dropped, to the end of the part.
         if (out == 0 && drop > 0)
         {
-            if (m_sc->sample_size == 0)
-                m_sc->m_indexCur += frames;
+            if (m_sc->oneSampleSize == 0)
+                m_sc->nextSample += frames;
             m_dropLeft -= drop;
         }
         return out;
@@ -414,7 +373,7 @@ class MovParsedAudioTrackData final : public ParsedTrackPrivData
     uint8_t* m_buff;
     int m_size;
     MovDemuxer* m_demuxer;
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     AACCodec m_aacRaw;
 };
 
@@ -428,9 +387,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
     // what keeps a damaged length from reading past the data.
     static constexpr uint32_t MAX_NAL_SIZE = 256 * 1024 * 1024;
 
-    MovParsedH264TrackData(MovDemuxer* demuxer, MOVStreamContext* sc) : m_sc(sc), m_demuxer(demuxer), nal_length_size(4)
-    {
-    }
+    MovParsedH264TrackData(MovDemuxer* demuxer, MovTrack* sc) : m_sc(sc), m_demuxer(demuxer), nal_length_size(4) {}
     void setPrivData(uint8_t* buff, int size) override
     {
         spsPpsList.clear();
@@ -500,11 +457,11 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
         THROW(ERR_MOV_PARSE, "MP4/MOV error: Unsupported H.264/AVC frame length field value " << nal_length_size)
     }
 
-    void extractData(AVPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
+    void extractData(MediaPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
     {
         if (!m_out.empty())
-            memcpy(pkt->data, m_out.data(), m_out.size());
-        m_sc->m_indexCur = m_indexAfter;
+            memcpy(pkt->payload, m_out.data(), m_out.size());
+        m_sc->nextSample = m_indexAfter;
         spsPpsList.clear();
     }
 
@@ -517,6 +474,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
     unsigned newBufferSize(uint8_t* buff, const unsigned size) override
     {
         m_out.clear();
+        m_sampleStarts.clear();
         if (!buff || size == 0)
             return 0;
 
@@ -528,18 +486,19 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
             startCode();
             m_out.insert(m_out.end(), ps.begin(), ps.end());
         }
-        size_t indexCur = m_sc->m_indexCur;
+        size_t indexCur = m_sc->nextSample;
         const uint8_t* p = buff;
         const uint8_t* chunkEnd = buff + size;
         while (p < chunkEnd)
         {
             auto sampleSize = static_cast<size_t>(chunkEnd - p);
-            if (m_sc->sample_size)
-                sampleSize = m_sc->sample_size;
-            else if (indexCur < m_sc->m_index.size())
-                sampleSize = m_sc->m_index[indexCur];
+            if (m_sc->oneSampleSize)
+                sampleSize = m_sc->oneSampleSize;
+            else if (indexCur < m_sc->sampleSizes.size())
+                sampleSize = m_sc->sampleSizes[indexCur];
             if (sampleSize == 0 || sampleSize > static_cast<size_t>(chunkEnd - p))
                 sampleSize = static_cast<size_t>(chunkEnd - p);
+            m_sampleStarts.emplace_back(indexCur, m_out.size());
             ++indexCur;
             // A sample whose length fields fill it exactly is whole. In the first that does not, the NALs before the
             // fault are kept, as they were. While samples go on failing, as where the sizes of the tables do not
@@ -555,13 +514,17 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
         // extractData is not called for a chunk that gives nothing, and the next chunk starts after its samples all
         // the same
         if (m_out.empty())
-            m_sc->m_indexCur = m_indexAfter;
+            m_sc->nextSample = m_indexAfter;
         if (m_out.size() > UINT_MAX)
             THROW(ERR_MOV_PARSE, "MP4/MOV: a chunk of video too large to be read (" << m_out.size() << " bytes)")
         return static_cast<unsigned>(m_out.size());
     }
 
+    // the samples of the chunk newBufferSize built, by their place in the track and where each begins in what it built
+    [[nodiscard]] const std::vector<std::pair<size_t, size_t>>& sampleStarts() const { return m_sampleStarts; }
+
    private:
+    std::vector<std::pair<size_t, size_t>> m_sampleStarts;
     void startCode()
     {
         m_out.push_back(0);
@@ -610,10 +573,10 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
                 if (end - zeroStart >= 16 && std::all_of(zeroStart, end, [](const uint8_t b) { return b == 0; }))
                 {
                     static std::set<std::pair<std::string, int>> told;  // the file is opened more than once in a job
-                    if (!traceWarnings::silent && told.emplace(m_demuxer->fileName(), m_sc->ffindex).second)
+                    if (!traceWarnings::silent && told.emplace(m_demuxer->fileName(), m_sc->streamPlace).second)
                         LTRACE(LT_WARN, 2,
                                "Warning: video track #"
-                                   << m_sc->ffindex << " of " << m_demuxer->fileName()
+                                   << m_sc->streamPlace << " of " << m_demuxer->fileName()
                                    << ": part of its data is nothing but zero bytes, as in a file that was cut off "
                                       "and filled up. Pictures made of zero bytes hold nothing and are left out.");
                     return SampleWalk::Zeros;
@@ -645,7 +608,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
                 if (nalType == 8)
                     m_ppsMissing = false;
                 else if (nalType == 5)
-                    THROW(ERR_MOV_PARSE, "Track " << m_sc->ffindex << " of " << m_demuxer->fileName()
+                    THROW(ERR_MOV_PARSE, "Track " << m_sc->streamPlace << " of " << m_demuxer->fileName()
                                                   << ": the H.264 configuration (avcC) holds no picture parameter "
                                                      "sets, and the stream has none before its first IDR picture "
                                                      "either. Its pictures cannot be decoded.")
@@ -662,7 +625,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
     bool m_faulty = false;        // the last sample walked was not whole
 
    protected:
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     MovDemuxer* m_demuxer;
 
     vector<vector<uint8_t>> spsPpsList;
@@ -673,7 +636,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
 class MovParsedH265TrackData final : public MovParsedH264TrackData
 {
    public:
-    MovParsedH265TrackData(MovDemuxer* demuxer, MOVStreamContext* sc) : MovParsedH264TrackData(demuxer, sc) {}
+    MovParsedH265TrackData(MovDemuxer* demuxer, MovTrack* sc) : MovParsedH264TrackData(demuxer, sc) {}
 
     void setPrivData(uint8_t* buff, const int size) override
     {
@@ -684,7 +647,7 @@ class MovParsedH265TrackData final : public MovParsedH264TrackData
 class MovParsedH266TrackData final : public MovParsedH264TrackData
 {
    public:
-    MovParsedH266TrackData(MovDemuxer* demuxer, MOVStreamContext* sc) : MovParsedH264TrackData(demuxer, sc) {}
+    MovParsedH266TrackData(MovDemuxer* demuxer, MovTrack* sc) : MovParsedH264TrackData(demuxer, sc) {}
 
     void setPrivData(uint8_t* buff, const int size) override
     {
@@ -698,7 +661,7 @@ class MovParsedH266TrackData final : public MovParsedH264TrackData
 class MovParsedVideoCopyData final : public ParsedTrackPrivData
 {
    public:
-    MovParsedVideoCopyData(MOVStreamContext* sc, const uint32_t fourcc) : m_sc(sc), m_fourcc(fourcc) {}
+    MovParsedVideoCopyData(MovTrack* sc, const uint32_t fourcc) : m_sc(sc), m_fourcc(fourcc) {}
 
     void setPrivData(uint8_t* buff, const int size) override
     {
@@ -719,15 +682,15 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
             be(m_config.size(), 4);
             m_out.insert(m_out.end(), m_config.begin(), m_config.end());
         }
-        size_t indexCur = m_sc->m_indexCur;
+        size_t indexCur = m_sc->nextSample;
         uint32_t used = 0;
         while (used < size)
         {
             uint32_t sampleSize = size - used;
-            if (m_sc->sample_size)
-                sampleSize = m_sc->sample_size;
-            else if (indexCur < m_sc->m_index.size())
-                sampleSize = m_sc->m_index[indexCur];
+            if (m_sc->oneSampleSize)
+                sampleSize = m_sc->oneSampleSize;
+            else if (indexCur < m_sc->sampleSizes.size())
+                sampleSize = m_sc->sampleSizes[indexCur];
             sampleSize = (std::min)(sampleSize, size - used);
             if (sampleSize == 0)
                 break;
@@ -739,8 +702,8 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
             const int64_t pts = dts + (n < m_ctts.size() ? m_ctts[n] : 0);
             const int64_t dur = n < m_dur.size() ? m_dur[n] : 0;
             const bool key =
-                m_sc->keyframes.empty() ||
-                std::binary_search(m_sc->keyframes.begin(), m_sc->keyframes.end(), static_cast<uint32_t>(n + 1));
+                m_sc->syncSamples.empty() ||
+                std::binary_search(m_sc->syncSamples.begin(), m_sc->syncSamples.end(), static_cast<uint32_t>(n + 1));
             put("VCPY", 4);
             be(static_cast<uint64_t>(internal(pts)), 8);
             be(static_cast<uint64_t>(internal(dts)), 8);
@@ -755,12 +718,12 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
         return static_cast<unsigned>(m_out.size());
     }
 
-    void extractData(AVPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
+    void extractData(MediaPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
     {
         if (!m_out.empty())
-            memcpy(pkt->data, m_out.data(), m_out.size());
-        pkt->size = static_cast<int>(m_out.size());
-        m_sc->m_indexCur = m_indexAfter;
+            memcpy(pkt->payload, m_out.data(), m_out.size());
+        pkt->payloadSize = static_cast<int>(m_out.size());
+        m_sc->nextSample = m_indexAfter;
         m_configSent = true;
     }
 
@@ -773,7 +736,7 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
     // a count of the track's time scale in INTERNAL_PTS_FREQ units, without overflowing for a fine time scale
     [[nodiscard]] int64_t internal(const int64_t t) const
     {
-        const int64_t ts = m_sc->time_scale ? m_sc->time_scale : 1;
+        const int64_t ts = m_sc->unitsPerSecond ? m_sc->unitsPerSecond : 1;
         return t / ts * INTERNAL_PTS_FREQ + t % ts * INTERNAL_PTS_FREQ / ts;
     }
     // The decode time, duration and composition offset of every sample, from stts and ctts
@@ -783,8 +746,16 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
             return;
         m_timesDone = true;
         int64_t t = 0;
-        for (const auto& e : m_sc->stts_data)
-            for (uint32_t i = 0; i < e.count && m_dts.size() < (1u << 26); ++i)
+        // ** NO MORE TIMES THAN THE TRACK CAN HAVE SAMPLES. ** An stts entry of 8 bytes could give 2^26 samples, and
+        // each was made a decode time and a duration: about 1 GB for a track of a few pictures. The times are now made
+        // for no more samples than newBufferSize can come to: the sizes stsz and the runs list (or the samples of one
+        // size the file can hold), and one for each chunk past them, as a chunk without a size is one sample; and
+        // never more than 2^26 as before. A valid stts gives as many samples as stsz, so nothing changes for it.
+        const size_t samples =
+            (std::min)(size_t{1} << 26, (m_sc->oneSampleSize ? size_t{m_sc->oneSizeCount} : m_sc->sampleSizes.size()) +
+                                            m_sc->chunkStarts.size());
+        for (const auto& e : m_sc->durationRuns)
+            for (uint32_t i = 0; i < e.count && m_dts.size() < samples; ++i)
             {
                 m_dts.push_back(t);
                 m_dur.push_back(e.duration);
@@ -793,12 +764,12 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
         // the samples of the fragments, after those of the moov: their times from tfdt and the runs
         m_dts.insert(m_dts.end(), m_sc->fragDts.begin(), m_sc->fragDts.end());
         m_dur.insert(m_dur.end(), m_sc->fragDur.begin(), m_sc->fragDur.end());
-        for (const auto& e : m_sc->ctts_data)
+        for (const auto& e : m_sc->offsetRuns)
             for (uint32_t i = 0; i < e.count && m_ctts.size() < m_dts.size(); ++i)
                 m_ctts.push_back(static_cast<int32_t>(static_cast<uint32_t>(e.duration)));
     }
 
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     uint32_t m_fourcc;
     std::vector<uint8_t> m_config;
     std::vector<uint8_t> m_out;
@@ -817,27 +788,31 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
 class MovParsedAV1TrackData final : public ParsedTrackPrivData
 {
    public:
-    MovParsedAV1TrackData(MovDemuxer* /*demuxer*/, MOVStreamContext* sc) : m_sc(sc) {}
+    MovParsedAV1TrackData(MovDemuxer* /*demuxer*/, MovTrack* sc) : m_sc(sc) {}
 
     void setPrivData(uint8_t* buff, const int size) override { m_configOBUs = av1_extract_priv_data(buff, size); }
 
     unsigned newBufferSize(uint8_t* buff, const unsigned size) override
     {
         m_out.clear();
-        size_t indexCur = m_sc->m_indexCur;
-        if (!m_configSent)
-            for (const auto& obu : m_configOBUs) m_out.insert(m_out.end(), obu.begin(), obu.end());
+        size_t indexCur = m_sc->nextSample;
         uint32_t used = 0;
         while (used < size)
         {
             uint32_t sampleSize = size - used;
-            if (m_sc->sample_size)
-                sampleSize = m_sc->sample_size;
-            else if (indexCur < m_sc->m_index.size())
-                sampleSize = m_sc->m_index[indexCur++];
+            if (m_sc->oneSampleSize)
+                sampleSize = m_sc->oneSampleSize;
+            else if (indexCur < m_sc->sampleSizes.size())
+                sampleSize = m_sc->sampleSizes[indexCur++];
             sampleSize = (std::min)(sampleSize, size - used);
             if (sampleSize == 0)
                 break;
+            // the config OBUs in front of the first sample (av1_config_obus_for)
+            if (!m_configSent && used == 0)
+            {
+                const auto config = av1_config_obus_for(m_configOBUs, buff, buff + sampleSize);
+                m_out.insert(m_out.end(), config.begin(), config.end());
+            }
             static constexpr uint8_t TD_START[4] = {0x00, 0x00, 0x01, 0x10};
             m_out.insert(m_out.end(), TD_START, TD_START + 4);
             convertSample(buff + used, buff + used + sampleSize);
@@ -847,12 +822,12 @@ class MovParsedAV1TrackData final : public ParsedTrackPrivData
         return static_cast<unsigned>(m_out.size());
     }
 
-    void extractData(AVPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
+    void extractData(MediaPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
     {
         if (!m_out.empty())
-            memcpy(pkt->data, m_out.data(), m_out.size());
-        pkt->size = static_cast<int>(m_out.size());
-        m_sc->m_indexCur = m_indexAfter;
+            memcpy(pkt->payload, m_out.data(), m_out.size());
+        pkt->payloadSize = static_cast<int>(m_out.size());
+        m_sc->nextSample = m_indexAfter;
         m_configSent = true;
     }
 
@@ -899,7 +874,7 @@ class MovParsedAV1TrackData final : public ParsedTrackPrivData
         }
     }
 
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     std::vector<std::vector<uint8_t>> m_configOBUs;
     std::vector<uint8_t> m_out;  // the start code form of the chunk newBufferSize was given
     size_t m_indexAfter = 0;
@@ -921,7 +896,7 @@ class MovParsedFramedTrackData final : public ParsedTrackPrivData
         Alac,
         Vpx
     };
-    MovParsedFramedTrackData(MOVStreamContext* sc, const Form form) : m_sc(sc), m_form(form) {}
+    MovParsedFramedTrackData(MovTrack* sc, const Form form) : m_sc(sc), m_form(form) {}
 
     // The first packets of the track are left out: the sound of a later file of a join that the sound before it
     // already covers (MovDemuxer::dropJoinPriming)
@@ -970,7 +945,7 @@ class MovParsedFramedTrackData final : public ParsedTrackPrivData
     unsigned newBufferSize(uint8_t* buff, const unsigned size) override
     {
         m_out.clear();
-        size_t indexCur = m_sc->m_indexCur;
+        size_t indexCur = m_sc->nextSample;
         if (!m_headSent)
         {
             if (m_form == Form::Opus)
@@ -987,10 +962,10 @@ class MovParsedFramedTrackData final : public ParsedTrackPrivData
         while (used < size)
         {
             uint32_t sampleSize = size - used;
-            if (m_sc->sample_size)
-                sampleSize = m_sc->sample_size;
-            else if (indexCur < m_sc->m_index.size())
-                sampleSize = m_sc->m_index[indexCur++];
+            if (m_sc->oneSampleSize)
+                sampleSize = m_sc->oneSampleSize;
+            else if (indexCur < m_sc->sampleSizes.size())
+                sampleSize = m_sc->sampleSizes[indexCur++];
             sampleSize = (std::min)(sampleSize, size - used);
             if (sampleSize == 0)
                 break;
@@ -1021,12 +996,12 @@ class MovParsedFramedTrackData final : public ParsedTrackPrivData
         return static_cast<unsigned>(m_out.size());
     }
 
-    void extractData(AVPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
+    void extractData(MediaPacket* pkt, uint8_t* /*buff*/, const int /*size*/) override
     {
         if (!m_out.empty())
-            memcpy(pkt->data, m_out.data(), m_out.size());
-        pkt->size = static_cast<int>(m_out.size());
-        m_sc->m_indexCur = m_indexAfter;
+            memcpy(pkt->payload, m_out.data(), m_out.size());
+        pkt->payloadSize = static_cast<int>(m_out.size());
+        m_sc->nextSample = m_indexAfter;
         m_headSent = true;
     }
 
@@ -1035,7 +1010,7 @@ class MovParsedFramedTrackData final : public ParsedTrackPrivData
     {
         for (int i = 3; i >= 0; --i) m_out.push_back(static_cast<uint8_t>(v >> (8 * i)));
     }
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     Form m_form;
     std::vector<uint8_t> m_head;  // OpusHead, or the CodecPrivate of Vorbis and ALAC
     std::vector<uint8_t> m_out;
@@ -1049,7 +1024,7 @@ class MovParsedFramedTrackData final : public ParsedTrackPrivData
 class MovParsedPCMTrackData final : public ParsedTrackPrivData
 {
    public:
-    MovParsedPCMTrackData(MOVStreamContext* sc, const uint32_t format) : m_sc(sc), m_format(format) {}
+    MovParsedPCMTrackData(MovTrack* sc, const uint32_t format) : m_sc(sc), m_format(format) {}
 
     void setPrivData(uint8_t* buff, const int size) override
     {
@@ -1057,7 +1032,7 @@ class MovParsedPCMTrackData final : public ParsedTrackPrivData
         if ((m_format == MKTAG('i', 'p', 'c', 'm') || m_format == MKTAG('f', 'p', 'c', 'm')) && buff && size >= 6)
         {
             m_sc->pcmBigEndian = (buff[4] & 1) == 0;
-            m_sc->bits_per_coded_sample = buff[5];
+            m_sc->bitsPerSample = buff[5];
         }
     }
 
@@ -1070,7 +1045,7 @@ class MovParsedPCMTrackData final : public ParsedTrackPrivData
     // The bytes of one sample of every channel, as prepare takes the format
     [[nodiscard]] unsigned bytesPerFrame() const
     {
-        unsigned bits = m_sc->bits_per_coded_sample;
+        unsigned bits = m_sc->bitsPerSample;
         if (m_format == MKTAG('i', 'n', '2', '4'))
             bits = 24;
         else if (m_format == MKTAG('i', 'n', '3', '2') || m_format == MKTAG('f', 'l', '3', '2'))
@@ -1080,10 +1055,10 @@ class MovParsedPCMTrackData final : public ParsedTrackPrivData
         return m_sc->channels * (bits / 8);
     }
 
-    void extractData(AVPacket* pkt, uint8_t* buff, const int size) override
+    void extractData(MediaPacket* pkt, uint8_t* buff, const int size) override
     {
         prepare();
-        uint8_t* dst = pkt->data;
+        uint8_t* dst = pkt->payload;
         if (!m_wave.isEmpty())
         {
             memcpy(dst, m_wave.data(), m_wave.size());
@@ -1099,7 +1074,7 @@ class MovParsedPCMTrackData final : public ParsedTrackPrivData
         // (kAudioFormatFlagIsSigned- Integer, 4), and unsigned in a WAV, the form they are handed on in
         if (m_bits == 8 && !m_sc->pcmFloat && (m_format != MKTAG('l', 'p', 'c', 'm') || (m_sc->lpcmFlags & 4)))
             for (int i = 0; i < size; ++i) dst[i] ^= 0x80;
-        pkt->size = static_cast<int>(dst - pkt->data) + size;
+        pkt->payloadSize = static_cast<int>(dst - pkt->payload) + size;
     }
 
    private:
@@ -1107,7 +1082,7 @@ class MovParsedPCMTrackData final : public ParsedTrackPrivData
     {
         if (m_waveSent || !m_wave.isEmpty())
             return;
-        m_bits = static_cast<uint16_t>(m_sc->bits_per_coded_sample);
+        m_bits = static_cast<uint16_t>(m_sc->bitsPerSample);
         if (m_format == MKTAG('i', 'n', '2', '4'))
             m_bits = 24;
         else if (m_format == MKTAG('i', 'n', '3', '2') || m_format == MKTAG('f', 'l', '3', '2'))
@@ -1122,9 +1097,9 @@ class MovParsedPCMTrackData final : public ParsedTrackPrivData
         if (m_sc->pcmFloat && m_bits != 32 && m_bits != 64)
             THROW(ERR_MOV_PARSE, "MP4/MOV: floating point PCM of " << m_bits << " bits; only 32 and 64 bit is read")
         const auto channels = static_cast<uint16_t>(m_sc->channels);
-        wave_format::buildWaveHeader(m_wave, m_sc->sample_rate, channels, channels >= 6, m_bits, m_sc->pcmFloat);
+        wave_format::buildWaveHeader(m_wave, m_sc->samplesPerSecond, channels, channels >= 6, m_bits, m_sc->pcmFloat);
     }
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     uint32_t m_format;
     uint16_t m_bits = 16;
     MemoryBlock m_wave;
@@ -1135,7 +1110,7 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
 {
    public:
     // wvtt: the samples are WebVTT in ISO BMFF (ISO/IEC 14496-30) instead of 3GPP timed text (tx3g)
-    MovParsedSRTTrackData(MovDemuxer* demuxer, MOVStreamContext* sc, const bool wvtt = false)
+    MovParsedSRTTrackData(MovDemuxer* demuxer, MovTrack* sc, const bool wvtt = false)
         : m_buff(), m_size(0), m_demuxer(demuxer), m_sc(sc), sttsCnt(0), m_wvtt(wvtt)
     {
         m_packetCnt = 0;
@@ -1147,10 +1122,10 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
     [[nodiscard]] int64_t peekSttsVal() const
     {
         if (sttsCnt > 0 && sttsPos >= 0)
-            return m_sc->stts_data[static_cast<size_t>(sttsPos)].duration;
-        if (sttsPos + 1 >= static_cast<int64_t>(m_sc->stts_data.size()))
+            return m_sc->durationRuns[static_cast<size_t>(sttsPos)].duration;
+        if (sttsPos + 1 >= static_cast<int64_t>(m_sc->durationRuns.size()))
             return fragPos < m_sc->fragDur.size() ? static_cast<int64_t>(m_sc->fragDur[fragPos]) : -1;
-        return m_sc->stts_data[static_cast<size_t>(sttsPos + 1)].duration;
+        return m_sc->durationRuns[static_cast<size_t>(sttsPos + 1)].duration;
     }
 
     int64_t getSttsVal()
@@ -1159,27 +1134,28 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         {
             // A fragmented file gives the durations of its samples in its fragments, after those its moov has: the
             // table ran out, and such a file could not even be listed ("invalid stts index").
-            if (sttsPos + 1 >= static_cast<int64_t>(m_sc->stts_data.size()) && fragPos < m_sc->fragDur.size())
+            if (sttsPos + 1 >= static_cast<int64_t>(m_sc->durationRuns.size()) && fragPos < m_sc->fragDur.size())
             {
-                if (m_sc->time_scale == 0)
+                if (m_sc->unitsPerSecond == 0)
                     THROW(ERR_MOV_PARSE, "MP4/MOV error: text track #"
-                                             << m_sc->ffindex << " has a time scale of 0 in its media header (mdhd)")
+                                             << m_sc->streamPlace
+                                             << " has a time scale of 0 in its media header (mdhd)")
                 return m_sc->fragDur[fragPos++];
             }
             sttsPos++;
-            if (sttsPos >= static_cast<unsigned>(m_sc->stts_data.size()))
+            if (sttsPos >= static_cast<unsigned>(m_sc->durationRuns.size()))
                 THROW(ERR_MOV_PARSE, "MP4/MOV error: invalid stts index for SRT track #"
-                                         << m_sc->ffindex << " at position " << m_demuxer->getProcessedBytes())
+                                         << m_sc->streamPlace << " at position " << m_demuxer->getProcessedBytes())
 
-            sttsCnt = m_sc->stts_data[static_cast<size_t>(sttsPos)].count;
+            sttsCnt = m_sc->durationRuns[static_cast<size_t>(sttsPos)].count;
         }
         sttsCnt--;
         // The text track's own time scale, from its media header. Zero ended the program on the spot
         // (a hardware divide error), even when the file was only being listed.
-        if (m_sc->time_scale == 0)
-            THROW(ERR_MOV_PARSE,
-                  "MP4/MOV error: text track #" << m_sc->ffindex << " has a time scale of 0 in its media header (mdhd)")
-        return m_sc->stts_data[static_cast<size_t>(sttsPos)].duration;  // in the track's time scale
+        if (m_sc->unitsPerSecond == 0)
+            THROW(ERR_MOV_PARSE, "MP4/MOV error: text track #" << m_sc->streamPlace
+                                                               << " has a time scale of 0 in its media header (mdhd)")
+        return m_sc->durationRuns[static_cast<size_t>(sttsPos)].duration;  // in the track's time scale
     }
 
     void setPrivData(uint8_t* buff, const int size) override
@@ -1191,10 +1167,10 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         fragPos = 0;
     }
 
-    void extractData(AVPacket* pkt, uint8_t* buff, const int size) override
+    void extractData(MediaPacket* pkt, uint8_t* buff, const int size) override
     {
         const std::string cues = renderChunk(buff, static_cast<uint32_t>(size), true);
-        memcpy(pkt->data, cues.data(), cues.size());
+        memcpy(pkt->payload, cues.data(), cues.size());
     }
 
     unsigned newBufferSize(uint8_t* buff, const unsigned size) override
@@ -1207,7 +1183,184 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         return static_cast<unsigned>(cues.size());
     }
 
+    // WebVTT kept in its own form: each cue becomes a record of a copied Matroska text track (WvttCueMerger) instead
+    // of an SRT cue; webm: in WebM's form; pid: the track's number in the file, for the warnings; the cues are read
+    // from fileName (readCopyCues). The times inside the cue texts are on the media timeline, which for a track timed
+    // by its fragments starts at the first tfdt.
+    void setCopy(const bool webm, const int pid, const std::string& fileName)
+    {
+        const bool fragTimed = m_sc->durationRuns.empty() && !m_sc->fragDts.empty();
+        m_copy.emplace(webm, "track " + std::to_string(pid) + " of " + fileName,
+                       fragTimed ? unitsToMs(m_sc->fragDts.front()) : 0);
+        m_copySamples = 0;
+        m_copyFile = fileName;
+        m_copyRead = false;
+    }
+
+    [[nodiscard]] bool isWvtt() const { return m_wvtt; }
+    [[nodiscard]] bool isCopy() const { return m_copy.has_value(); }
+
+    // Why the track does not fit in memory in its own form (MovDemuxer::wvttCopyOverLimit), in words; empty where it
+    // fits. spans: its chunks as the demux reads them from fileName (MovDemuxer::chunkSpans).
+    std::string copyOverLimit(const std::string& fileName, const std::vector<std::pair<int64_t, int64_t>>& spans)
+    {
+        if (m_sc->unitsPerSecond == 0)
+            return {};  // the first chunk the demux reads stops the job, as for any text track
+        WvttCueMerger::CueCount cues;
+        bool fits = true;
+        const auto count =
+            [&cues, &fits](const uint8_t* data, const uint8_t* end, const int64_t startMs, const int64_t endMs)
+        {
+            fits = cues.add(data, end, startMs, endMs);
+            return fits;
+        };
+        if (!walkSamples(fileName, spans, count))
+            return "has more than " + std::to_string(maxCopyBytes >> 20) + " MB of samples";
+        if (!fits)
+            return "holds more than " + std::to_string(WvttCueMerger::maxCues) + " cues";
+        return {};
+    }
+
    private:
+    // The most bytes of samples the demux hands on for a track kept in its own form: more are not held in memory
+    static constexpr int64_t maxCopyBytes = int64_t{1} << 26;
+
+    // Each sample of the track as the demux hands it on: the chunks as it reads them (spans), each walked as
+    // renderChunk walks the bytes of a chunk, a sample as long as the tables give it and no longer than what is left
+    // of its chunk. onSample(data, end, startMs, endMs) is given the bytes of the sample and its start and end in ms on
+    // the track's timeline, and stops the walk where it gives false; so does a sample the track's times do not reach.
+    // False, with nothing read, where the chunks hold more than maxCopyBytes.
+    template <typename F>
+    bool walkSamples(const std::string& fileName, const std::vector<std::pair<int64_t, int64_t>>& spans, F onSample)
+    {
+        // Chunks that lie close together, as in a file of text alone, are read together, up to this much at a time,
+        // rather than with a read each
+        static constexpr int64_t spanBytes = int64_t{1} << 20;
+        static constexpr int64_t spanGap = int64_t{1} << 16;
+        int64_t total = 0;
+        for (const auto& s : spans) total += s.second;
+        if (total > maxCopyBytes)
+            return false;
+        File file;
+        if (!file.open(fileName.c_str(), File::ofRead))
+            THROW(ERR_FILE_NOT_FOUND, "Can't open stream " << fileName)
+        const int64_t savedSttsPos = sttsPos;
+        const int64_t savedSttsCnt = sttsCnt;
+        const size_t savedFragPos = fragPos;
+        sttsPos = -1;  // as setPrivData leaves them for the first chunk
+        sttsCnt = 0;
+        fragPos = 0;
+        const auto toMs = [this](const int64_t units) { return ticksToMs(units, m_sc->unitsPerSecond); };
+        size_t indexCur = 0;     // the next entry of the table of sample sizes, as nextSample in renderChunk
+        int64_t timeOffset = 0;  // in the track's time scale, as in renderChunk
+        std::vector<uint8_t> span;
+        int64_t spanAt = 0;  // where the bytes in span start in the file
+        bool go = true;
+        for (size_t k = 0; go && k < spans.size(); ++k)
+        {
+            const auto [at, bytes] = spans[k];
+            if (at < spanAt || at + bytes > spanAt + static_cast<int64_t>(span.size()))
+            {
+                // a span from this chunk over those after it that follow it closely
+                int64_t end = at + bytes;
+                for (size_t n = k + 1; n < spans.size() && spans[n].first >= end && spans[n].first - end <= spanGap &&
+                                       spans[n].first + spans[n].second - at <= spanBytes;
+                     ++n)
+                    end = spans[n].first + spans[n].second;
+                span.resize(static_cast<size_t>(end - at));
+                spanAt = at;
+                if (file.seek(at, File::SeekMethod::smBegin) == -1 ||
+                    file.read(span.data(), static_cast<uint32_t>(span.size())) != static_cast<int>(span.size()))
+                    break;
+            }
+            const uint8_t* data = span.data() + (at - spanAt);
+            const auto size = static_cast<uint32_t>(bytes);
+            uint32_t used = 0;
+            while (go && used < size)
+            {
+                uint32_t sampleSize = size - used;  // without a size table, what is left, as in renderChunk
+                if (m_sc->oneSampleSize)
+                    sampleSize = m_sc->oneSampleSize;
+                else if (indexCur < m_sc->sampleSizes.size())
+                    sampleSize = m_sc->sampleSizes[indexCur++];
+                sampleSize = (std::min)(sampleSize, size - used);
+                if (peekSttsVal() < 0)
+                {
+                    go = false;
+                    break;
+                }
+                const bool fragTimed = m_sc->durationRuns.empty() && sttsCnt == 0;
+                if (const int64_t first = fragStart(fragPos, fragTimed); first >= 0)
+                    timeOffset = first;
+                int64_t endUnits = timeOffset + getSttsVal();
+                if (const int64_t next = fragStart(fragPos, fragTimed); next >= timeOffset && next < endUnits)
+                    endUnits = next;
+                go = onSample(data + used, data + used + sampleSize, toMs(timeOffset), toMs(endUnits));
+                timeOffset = endUnits;
+                used += sampleSize;
+                if (sampleSize == 0 && m_sc->oneSampleSize == 0 && indexCur >= m_sc->sampleSizes.size())
+                    break;  // a zero size with no table left cannot advance
+            }
+        }
+        sttsPos = savedSttsPos;
+        sttsCnt = savedSttsCnt;
+        fragPos = savedFragPos;
+        return true;
+    }
+
+    // Every cue of a track kept in its own form, read from the file and merged once, when the demux reads the track's
+    // first chunk: renderChunk hands each cue on with the chunk that holds the sample it starts in, its end already
+    // known from the samples after it. The samples are those the demux hands on (walkSamples); the cues still open at
+    // the end end where the last sample read ends.
+    void readCopyCues()
+    {
+        if (!m_copy || m_sc->unitsPerSecond == 0)
+            return;  // without a time scale the first chunk the demux reads stops the job, as for any text track
+        uint64_t sample = 0;  // the samples added
+        bool fits = true;
+        const auto add =
+            [this, &sample, &fits](const uint8_t* data, const uint8_t* end, const int64_t startMs, const int64_t endMs)
+        {
+            fits = m_copy->addSample(data, end, sample++, startMs, endMs);
+            return fits;
+        };
+        // where the file lies in the output, as renderChunk takes it, for the times the warnings give
+        const auto nsToMs = [](const int64_t ns) { return (ns >= 0 ? ns + 500000 : ns - 500000) / 1000000; };
+        const int64_t joinNs = m_demuxer->joinStartNs();
+        m_copy->setPlace(nsToMs(m_demuxer->textStartNs(static_cast<int32_t>(m_sc->streamPlace)) + joinNs),
+                         nsToMs(joinNs));
+        // (a track over either limit is taken as SRT text before it gets here: wvttCopyOverLimit)
+        if (!walkSamples(m_copyFile, m_demuxer->chunkSpans(static_cast<int>(m_sc->streamPlace) - 1), add))
+            THROW(ERR_MOV_PARSE, "MP4/MOV: WebVTT track #" << m_sc->streamPlace << " has more than "
+                                                           << (maxCopyBytes >> 20)
+                                                           << " MB of samples, more than keep-text keeps in memory "
+                                                              "as WebVTT.")
+        if (!fits)
+            THROW(ERR_MOV_PARSE, "MP4/MOV: WebVTT track #" << m_sc->streamPlace << " holds more than "
+                                                           << WvttCueMerger::maxCues
+                                                           << " cues, more than keep-text keeps in memory as WebVTT.")
+        m_copy->closeAll();
+    }
+
+    // units of the track's time scale in ms, rounded; 0 for a time before 0, or one whose ms would not fit
+    [[nodiscard]] int64_t unitsToMs(const int64_t units) const
+    {
+        const int64_t scale = m_sc->unitsPerSecond;
+        if (units < 0 || scale == 0 || units / scale > INT64_MAX / 1000 - 1)
+            return 0;
+        return units / scale * 1000 + (units % scale * 1000 + scale / 2) / scale;
+    }
+
+    // Where sample i starts against the track's first sample, by the decode times of the fragments (renderChunk); -1
+    // where the track is not timed by its fragments or the time is not taken
+    [[nodiscard]] int64_t fragStart(const size_t i, const bool fragTimed) const
+    {
+        if (!fragTimed || i >= m_sc->fragDts.size() || i >= m_sc->fragDur.size())
+            return -1;
+        const uint64_t at = static_cast<uint64_t>(m_sc->fragDts[i]) - static_cast<uint64_t>(m_sc->fragDts.front());
+        return at < (uint64_t{1} << 40) ? static_cast<int64_t>(at) : -1;
+    }
+
     // The samples of one chunk, as SRT cues. A chunk can hold several samples, among them samples
     // without text that only mark time, and each sample has its own duration in stts. The whole
     // chunk used to be taken as ONE sample: the text of the first sample with text got the times of
@@ -1217,10 +1370,15 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
     // pass and the copy pass see the same samples.
     std::string renderChunk(const uint8_t* buff, const uint32_t size, const bool commit)
     {
+        if (m_copy && !m_copyRead)
+        {
+            m_copyRead = true;
+            readCopyCues();
+        }
         const int64_t savedSttsPos = sttsPos;
         const int64_t savedSttsCnt = sttsCnt;
         const size_t savedFragPos = fragPos;
-        size_t indexCur = m_sc->m_indexCur;
+        size_t indexCur = m_sc->nextSample;
         int64_t timeOffset = m_timeOffset;
         int counter = m_packetCnt;
         std::string out;
@@ -1230,37 +1388,75 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         // delay in the listing, so nothing else moves it.
         // A later file of a join starts where the pictures of the files before it end: its cues came at their own
         // times, before that point, in the middle of the file before.
-        // In a file cut without re-encoding (ffmpeg -ss ... -c copy) the edit list of the text track skips the text
+        // In a file cut without re-encoding the edit list of the text track skips the text
         // before the cut, and the video keeps the pictures from the key picture before it: the cues came as if the file
         // were not cut, seconds late (#63). The text track starts as the sound does (textStartNs): less what its edit
         // list skips, plus the pictures the video keeps. In a file that is not cut both are 0.
-        const int64_t startNs = m_demuxer->textStartNs(static_cast<int32_t>(m_sc->ffindex)) + m_demuxer->joinStartNs();
-        const int64_t startMs = (startNs >= 0 ? startNs + 500000 : startNs - 500000) / 1000000;
+        const auto nsToMs = [](const int64_t ns) { return (ns >= 0 ? ns + 500000 : ns - 500000) / 1000000; };
+        const int64_t joinNs = m_demuxer->joinStartNs();
+        const int64_t startMs = nsToMs(m_demuxer->textStartNs(static_cast<int32_t>(m_sc->streamPlace)) + joinNs);
+        // ** THE SUBTITLES OF A FILE OF A JOIN STAY WHERE THE FILE PLAYS. ** A cue that the file's own edit list cuts
+        // away came back before the file, among the subtitles of the file before, where the file was not the first:
+        // only a time before the start of the output was cut. One that ends where the file starts, or before, is cut
+        // away, and one that runs over it starts there (bounds.fromMs).
+        // A file of a join whose subtitles run on past its pictures (or the pictures of the video file at its place, in
+        // a join of text alone), past its sound in a file without video, or past the edit of its text track in a file
+        // of text alone that no video file places: one that starts where the next file plays
+        // came after the first subtitles of that file, the times going back in the output (a Matroska track, a .vtt or
+        // .srt file, the pictures drawn for a disc), and --cut-end lost the ones after it. It is left out, as is every
+        // later one of the file, and one that runs over that point ends there, so that the pictures drawn for it are
+        // cleared before the next file's first subtitle (bounds.untilMs). The times compared are those the subtitles
+        // play at, after the edit list of the file's text track.
+        const int64_t nextNs = m_demuxer->nextJoinStartNs();
+        WvttCueMerger::Bounds bounds;
+        bounds.fromMs = nsToMs(joinNs);
+        bounds.untilMs = nextNs < 0 ? -1 : nsToMs(nextNs);
+        switch (m_demuxer->nextJoinBy())
+        {
+        case MovDemuxer::JoinEnd::PlacedPictures:
+            bounds.untilWhat = "the pictures of the video file at its place in the join end";
+            break;
+        case MovDemuxer::JoinEnd::Sound:
+            bounds.untilWhat = "the file's sound ends";
+            break;
+        case MovDemuxer::JoinEnd::Text:
+            bounds.untilWhat = "the file's text track ends";
+            break;
+        default:
+            bounds.untilWhat = "the file's pictures end";
+        }
+        const auto late = [&bounds](const int64_t ms)
+        { return bounds.untilMs >= 0 && (std::max)(bounds.fromMs, ms) >= bounds.untilMs; };
+        // No subtitle of the next file starts before it plays: the pictures drawn for the last subtitles of this file
+        // are decoded in time for the next file's first (SRTStreamReader::addJoint)
+        if (commit && !m_copy && bounds.untilMs >= 0 && !m_jointTold)
+        {
+            m_demuxer->addJoint(static_cast<int>(m_sc->streamPlace), bounds.untilMs);
+            m_jointTold = true;
+        }
+        uint64_t samples = m_copySamples;
         while (used < size)
         {
+            // the bytes after the last sample of the fragments belong to no sample
+            if (!m_sc->fragDur.empty() && m_sc->oneSampleSize == 0 && indexCur >= m_sc->sampleSizes.size() &&
+                peekSttsVal() < 0)
+                break;
             uint32_t sampleSize = size - used;  // without a size table, what is left, as before
-            if (m_sc->sample_size)
-                sampleSize = m_sc->sample_size;
-            else if (indexCur < m_sc->m_index.size())
-                sampleSize = m_sc->m_index[indexCur++];
+            if (m_sc->oneSampleSize)
+                sampleSize = m_sc->oneSampleSize;
+            else if (indexCur < m_sc->sampleSizes.size())
+                sampleSize = m_sc->sampleSizes[indexCur++];
             sampleSize = (std::min)(sampleSize, size - used);
             // A text track whose samples are all in fragments starts each sample at its decode time in its fragment
             // (its tfdt, ISO/IEC 14496-12, 8.8.12), from that of its first sample. The durations were added up instead,
-            // so one that runs past the next fragment's tfdt moved every later cue: the subtitles of an MP4Box DASH
-            // file, whose first empty sample lasts 6 s from 0.92 s, came 0.92 s late.
+            // so one that runs past the next fragment's tfdt moved every later cue: the subtitles of a DASH
+            // file whose first empty sample lasts 6 s from 0.92 s came 0.92 s late.
             // A sample ends at its duration, or where the next sample starts if that is earlier, so that a cue never
             // runs into the next one; the time an empty sample hands on to the text after it is where that text
             // starts. A damaged tfdt can be any 64-bit value: a time before the first sample or beyond 2^40 units
             // (12 days at 1 MHz) is not taken (-1), and the durations go on as before.
-            const bool fragTimed = m_sc->stts_data.empty() && sttsCnt == 0;
-            const auto fragAt = [this, fragTimed](const size_t i) -> int64_t
-            {
-                if (!fragTimed || i >= m_sc->fragDts.size() || i >= m_sc->fragDur.size())
-                    return -1;
-                const uint64_t at =
-                    static_cast<uint64_t>(m_sc->fragDts[i]) - static_cast<uint64_t>(m_sc->fragDts.front());
-                return at < (uint64_t{1} << 40) ? static_cast<int64_t>(at) : -1;
-            };
+            const bool fragTimed = m_sc->durationRuns.empty() && sttsCnt == 0;
+            const auto fragAt = [this, fragTimed](const size_t i) { return fragStart(i, fragTimed); };
             if (const int64_t at = fragAt(fragPos); at >= 0)
                 timeOffset = at;
             // The times are added up in the track's own time scale and only each cue's time is rounded to
@@ -1269,13 +1465,48 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
             int64_t endUnits = timeOffset + getSttsVal();
             if (const int64_t next = fragAt(fragPos); next >= timeOffset && next < endUnits)
                 endUnits = next;  // fragPos is the next sample now
-            const auto toMs = [this](const int64_t units)
-            { return (units * 1000 + m_sc->time_scale / 2) / m_sc->time_scale; };
-            const int64_t startTime = (std::max)(int64_t{0}, toMs(timeOffset) + startMs);
-            const int64_t endTime = (std::max)(int64_t{0}, toMs(endUnits) + startMs);
+            const auto toMs = [this](const int64_t units) { return ticksToMs(units, m_sc->unitsPerSecond); };
+            const int64_t startTime = (std::max)(bounds.fromMs, toMs(timeOffset) + startMs);
+            int64_t endTime = (std::max)(bounds.fromMs, toMs(endUnits) + startMs);
+            if (bounds.untilMs >= 0 && startTime < bounds.untilMs)
+                endTime = (std::min)(endTime, bounds.untilMs);
+            if (m_copy)
+            {
+                ++samples;  // the cues were read when the track was opened (readCopyCues)
+                timeOffset = endUnits;
+                used += sampleSize;
+                if (sampleSize == 0 && m_sc->oneSampleSize == 0 && indexCur >= m_sc->sampleSizes.size())
+                    break;
+                continue;
+            }
             std::string cue = m_wvtt
                                   ? webVttCueFor(buff + used, buff + used + sampleSize, startTime, endTime, counter + 1)
                                   : cueFor(buff + used, buff + used + sampleSize, startTime, endTime, counter + 1);
+            // A broken box of a WebVTT sample is left out here as where WebVTT is kept in its own form, and now with
+            // the same warning and count, once for each track of a file (it was left out without a word)
+            if (commit && m_wvtt)
+                if (const size_t broken = WvttCueMerger::brokenBoxes(buff + used, buff + used + sampleSize); broken > 0)
+                {
+                    const std::string track =
+                        "track " + std::to_string(m_sc->streamPlace) + " of " + m_demuxer->fileName();
+                    if (m_brokenBoxes == 0 && WvttCueMerger::firstBrokenTold(track, bounds.fromMs, false))
+                        LTRACE(LT_WARN, 2, WvttCueMerger::brokenBoxWarning(track, startTime, bounds.fromMs));
+                    m_brokenBoxes += broken;
+                }
+            // a cue wholly before the start of its file, cut away by the edit list of its track, is left out as such:
+            // it was taken for one that ends when it starts
+            if (!cue.empty() && toMs(timeOffset) + startMs < bounds.fromMs && toMs(endUnits) + startMs <= bounds.fromMs)
+                cue.clear();
+            else if (!cue.empty() && late(startTime))
+            {
+                if (!m_lateWarned)
+                    LTRACE(LT_WARN, 2,
+                           WvttCueMerger::lateCueWarning(
+                               "track " + std::to_string(m_sc->streamPlace) + " of " + m_demuxer->fileName(), startTime,
+                               bounds));
+                m_lateWarned = true;
+                cue.clear();
+            }
             if (!cue.empty())
             {
                 if (counter == 0)
@@ -1287,31 +1518,55 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
                 // vtte box) is followed by it at once (SRTStreamReader::addTouchingCue).
                 // One that an empty sample and then one with text follow is followed after that sample's duration
                 // (SRTStreamReader::addNextCueStart).
+                // Not by a subtitle left out as one that starts where the next file of a join plays: the one before
+                // it then stayed on the screen up to the next file's first subtitle, or the end of the track.
                 const uint32_t emptySize = m_wvtt ? 8u : 2u;
-                if (commit && m_sc->sample_size == 0 && indexCur < m_sc->m_index.size())
+                if (commit && m_sc->oneSampleSize == 0 && indexCur < m_sc->sampleSizes.size())
                 {
-                    if (m_sc->m_index[indexCur] > emptySize)
-                        m_demuxer->addTouchingCue(static_cast<int>(m_sc->ffindex), startTime);
-                    else if (indexCur + 1 < m_sc->m_index.size() && m_sc->m_index[indexCur + 1] > emptySize)
+                    if (m_sc->sampleSizes[indexCur] > emptySize)
+                    {
+                        if (!late(toMs(endUnits) + startMs))
+                            m_demuxer->addTouchingCue(static_cast<int>(m_sc->streamPlace), startTime);
+                    }
+                    else if (indexCur + 1 < m_sc->sampleSizes.size() && m_sc->sampleSizes[indexCur + 1] > emptySize)
                         if (const int64_t gap = peekSttsVal(); gap > 0)
                         {
                             const int64_t textAt = fragAt(fragPos + 1);
-                            m_demuxer->addNextCueStart(
-                                static_cast<int>(m_sc->ffindex), startTime,
-                                (std::max)(int64_t{0}, toMs(textAt >= endUnits ? textAt : endUnits + gap) + startMs));
+                            const int64_t nextAt =
+                                (std::max)(bounds.fromMs, toMs(textAt >= endUnits ? textAt : endUnits + gap) + startMs);
+                            if (!late(nextAt))
+                                m_demuxer->addNextCueStart(static_cast<int>(m_sc->streamPlace), startTime, nextAt);
                         }
                 }
             }
             timeOffset = endUnits;
             used += sampleSize;
-            if (sampleSize == 0 && m_sc->sample_size == 0 && indexCur >= m_sc->m_index.size())
+            if (sampleSize == 0 && m_sc->oneSampleSize == 0 && indexCur >= m_sc->sampleSizes.size())
                 break;  // a zero size with no table left cannot advance
         }
+        // the count of the broken boxes of a drawn WebVTT track, when its last sample is read
+        if (commit && m_brokenBoxes > 1 && !m_brokenCounted && m_sc->oneSampleSize == 0 &&
+            indexCur >= m_sc->sampleSizes.size())
+        {
+            m_brokenCounted = true;
+            const std::string track = "track " + std::to_string(m_sc->streamPlace) + " of " + m_demuxer->fileName();
+            if (WvttCueMerger::firstBrokenTold(track, bounds.fromMs, true))
+                LTRACE(LT_WARN, 2, WvttCueMerger::brokenCountWarning(track, m_brokenBoxes));
+        }
+        // the cues that start in the samples read up to the end of this chunk
+        size_t nextCue = 0;
+        if (m_copy)
+            out = m_copy->records(samples, startMs, nextCue, bounds);
         if (commit)
         {
-            m_sc->m_indexCur = indexCur;
+            m_sc->nextSample = indexCur;
             m_timeOffset = timeOffset;
             m_packetCnt = counter;
+            if (m_copy)
+            {
+                m_copySamples = samples;
+                m_copy->handedOn(nextCue);
+            }
         }
         else
         {
@@ -1502,7 +1757,7 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
     uint8_t* m_buff;
     int m_size;
     MovDemuxer* m_demuxer;
-    MOVStreamContext* m_sc;
+    MovTrack* m_sc;
     int m_packetCnt;
     int64_t sttsPos;
     int64_t sttsCnt;
@@ -1510,18 +1765,26 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
     size_t fragPos = 0;
     int64_t m_timeOffset;  // in the track's time scale
     bool m_wvtt;
+    std::optional<WvttCueMerger> m_copy;  // set when WebVTT is kept in its own form (setCopy)
+    uint64_t m_copySamples = 0;           // the samples renderChunk has gone through in that form
+    std::string m_copyFile;               // the file its cues are read from
+    bool m_copyRead = false;              // readCopyCues has run
+    bool m_lateWarned = false;  // a subtitle past the pictures of its file of a join is left out (renderChunk)
+    bool m_jointTold = false;   // where the next file of a join plays was told (MovDemuxer::addJoint)
+    size_t m_brokenBoxes = 0;   // the broken boxes of a drawn WebVTT track (renderChunk)
+    bool m_brokenCounted = false;
 };
 
 MovDemuxer::MovDemuxer(const BufferedReaderManager& readManager)
     : IOContextDemuxer(readManager), m_mdat_size(0), m_fileSize(0), m_timescale(0), fragment()
 {
-    found_moov = 0;
-    found_moof = false;
+    m_moovFound = 0;
+    m_moofFound = false;
     m_mdat_pos = 0;
-    itunes_metadata = 0;
-    moof_offset = 0;
+    m_itunesStyle = 0;
+    nextDataPos = 0;
     fileDuration = 0;
-    isom = 0;
+    m_isomBrand = 0;
     m_curChunk = 0;
     m_firstDemux = true;
     m_readerUsed = false;
@@ -1551,7 +1814,7 @@ void MovDemuxer::seekOnFreshReader(const int64_t pos)
     takeFreshReader();
     if (!m_bufferedReader->openStream(m_readerID, m_fileName.c_str()))
         THROW(ERR_FILE_NOT_FOUND, "Can't open stream " << m_fileName)
-    url_fseek(pos);
+    seekTo(pos);
 }
 
 void MovDemuxer::readClose()
@@ -1563,11 +1826,11 @@ void MovDemuxer::readClose()
     //
     // Cast back to what was allocated rather than deleting through Track*. Track has no virtual
     // destructor, so deleting through the base would be undefined and would leave the vectors
-    // inside MOVStreamContext untouched. Only mov_read_trak fills this array and it only ever
-    // puts MOVStreamContext in it.
+    // inside MovTrack untouched. Only readTrak fills this array and it only ever
+    // puts MovTrack in it.
     for (int i = 0; i < num_tracks; ++i)
     {
-        delete static_cast<MOVStreamContext*>(tracks[i]);
+        delete static_cast<MovTrack*>(tracks[i]);
         tracks[i] = nullptr;
     }
     num_tracks = 0;
@@ -1576,20 +1839,20 @@ void MovDemuxer::readClose()
 void MovDemuxer::openFile(const std::string& streamName)
 {
     m_fileName = streamName;
-    found_moov = 0;
+    m_moovFound = 0;
     // Every file of a join has its own movie header, and its own edit lists to be timed with it.
     m_timescale = 0;
     m_emptyEditUnits.clear();
     // And its own fragment defaults and media boxes: those of the file before it stayed in the lists, so a later file
     // could take its fragment defaults, or the size of a chunk, from the file before.
-    trex_data.clear();
+    m_trackExtends.clear();
     m_mdat_data.clear();
-    found_moof = false;
+    m_moofFound = false;
     m_mdat_pos = 0;
-    itunes_metadata = 0;
-    moof_offset = 0;
+    m_itunesStyle = 0;
+    nextDataPos = 0;
     fileDuration = 0;
-    isom = 0;
+    m_isomBrand = 0;
     m_curChunk = 0;
     m_firstDemux = true;
 
@@ -1621,11 +1884,13 @@ void MovDemuxer::openFile(const std::string& streamName)
     m_firstTfdt.clear();
     m_firstCompositionOffset.clear();
     m_videoMediaTime.clear();
+    m_countOnlySamples = 0;
     m_trackStartNs.clear();  // each file of a join starts its tracks on its own
     readHeaders();
-    if (found_moof)
+    if (m_moofFound)
         fragmentStartDelays();
     longFirstSamples();
+    pictureHoles();
     pictureLengths();
     aacWithoutConfig();
     if (m_mdat_pos && m_processedBytes != m_mdat_pos)
@@ -1648,7 +1913,7 @@ void MovDemuxer::openFile(const std::string& streamName)
     // Left out of the count, it made a complete mux read as stopped early once the moov was over 1 % of the file
     // (#39). Only what the walk read is counted: a file whose walk ended at its first mdat may hold more media after
     // it that is never read, and the count has to keep saying so.
-    if (!found_moof && m_headerWalkEnd > m_mdat_pos + m_mdat_size)
+    if (!m_moofFound && m_headerWalkEnd > m_mdat_pos + m_mdat_size)
         m_firstHeaderSize += m_headerWalkEnd - (m_mdat_pos + m_mdat_size);
     // What follows both the media and the last box the walk read is never read, and it holds no media of this file:
     // buildIndex refuses a chunk that lies outside the mdat boxes, and the media is read up to the end of the last
@@ -1657,7 +1922,7 @@ void MovDemuxer::openFile(const std::string& streamName)
     // were not, and a complete mux of such a file said it stopped before the source was finished: 98.0 percent read
     // with 2 % of free bytes after a second mdat, 95.0 percent with an unused mdat of 5 % after the moov, the output
     // the same byte for byte as that of the file without them.
-    if (!found_moof && m_headerWalkEnd > 0)
+    if (!m_moofFound && m_headerWalkEnd > 0)
     {
         const int64_t readEnd = (std::max)(m_headerWalkEnd, m_mdat_pos + m_mdat_size);
         if (readEnd < m_fileSize)
@@ -1665,6 +1930,192 @@ void MovDemuxer::openFile(const std::string& streamName)
             m_firstHeaderSize += m_fileSize - readEnd;
             warnUnreadBoxes(readEnd);
         }
+    }
+    applyWvttCopy();
+}
+
+// What differs between two WebVTT headers (vttC), in words: "the first line differs", "the styles and the notes
+// differ". The header is its first line (WEBVTT and what follows it), the lines after it up to the first blank line,
+// and blocks after blank lines, each a style (STYLE), a region (REGION), a note (NOTE) or another block. Empty where
+// the two differ only in a byte order mark, in their line ends or in blank lines.
+static std::string wvttHeaderDifference(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
+{
+    struct Parts
+    {
+        std::string first;
+        std::string lines;
+        std::vector<std::string> blocks[4];  // styles, regions, notes, others
+    };
+    const auto parts = [](const std::vector<uint8_t>& header)
+    {
+        std::string text(header.begin(), header.end());
+        if (text.compare(0, 3, "\xEF\xBB\xBF") == 0)
+            text.erase(0, 3);
+        Parts p;
+        std::string block;
+        bool inHeader = true;  // still in the first block: the first line and the lines after it
+        size_t lineNo = 0;
+        const auto close = [&p, &block]
+        {
+            if (block.empty())
+                return;
+            const auto starts = [&block](const std::string& word)
+            {
+                const size_t n = word.size();
+                return block.compare(0, n, word) == 0 &&
+                       (block.size() == n || block[n] == ' ' || block[n] == '\t' || block[n] == '\n');
+            };
+            p.blocks[starts("STYLE") ? 0 : starts("REGION") ? 1 : starts("NOTE") ? 2 : 3].push_back(block);
+            block.clear();
+        };
+        for (size_t at = 0; at <= text.size();)
+        {
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos)
+                end = text.size();
+            std::string line = text.substr(at, end - at);
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            at = end + 1;
+            if (lineNo++ == 0)
+                p.first = line;
+            else if (line.empty())
+            {
+                inHeader = false;
+                close();
+            }
+            else if (inHeader)
+                p.lines += line + "\n";
+            else
+                block += (block.empty() ? "" : "\n") + line;
+        }
+        close();
+        return p;
+    };
+    const Parts x = parts(a);
+    const Parts y = parts(b);
+    std::vector<std::string> differ;
+    if (x.first != y.first)
+        differ.emplace_back("the first line");
+    if (x.lines != y.lines)
+        differ.emplace_back("the lines after the first");
+    static const char* const kinds[] = {"the styles", "the regions", "the notes", "the other blocks"};
+    for (int k = 0; k < 4; ++k)
+        if (x.blocks[k] != y.blocks[k])
+            differ.emplace_back(kinds[k]);
+    std::string out;
+    for (size_t i = 0; i < differ.size(); ++i)
+        out += (i == 0 ? "" : i + 1 == differ.size() ? " and " : ", ") + differ[i];
+    if (out.empty())
+        return out;
+    return out + (differ.size() == 1 && differ[0] == "the first line" ? " differs" : " differ");
+}
+
+// As the read loop of simpleDemuxBlock sizes a chunk, before the file's end cuts it short
+std::vector<std::pair<int64_t, int64_t>> MovDemuxer::chunkSpans(const int trackIndex) const
+{
+    std::vector<std::pair<int64_t, int64_t>> spans;
+    for (size_t k = 0; k < chunks.size(); ++k)
+    {
+        if (chunks[k].second != trackIndex)
+            continue;
+        const int64_t offset = chunks[k].first;
+        const int64_t next = k + 1 < chunks.size() ? chunks[k + 1].first : m_mdat_size;
+        int64_t size =
+            m_moofFound ? fragmentChunkSize(m_mdat_pos, offset, next, k + 1 == chunks.size()) : next - offset;
+        if (!m_moofFound && k < m_chunkBytes.size() && m_chunkBytes[k] >= 0 && m_chunkBytes[k] < size)
+            size = m_chunkBytes[k];
+        const int64_t at = m_mdat_pos + offset;
+        if (m_fileSize > 0)
+            size = (std::min)(size, m_fileSize - at);
+        if (size > 0)
+            spans.emplace_back(at, size);
+    }
+    return spans;
+}
+
+std::string MovDemuxer::wvttCopyOverLimit(const int pid)
+{
+    std::vector<uint8_t> header;
+    if (!wvttCopySource(pid, header))
+        return {};
+    auto* data = dynamic_cast<MovParsedSRTTrackData*>(tracks[pid - 1]->converter.get());
+    return data->copyOverLimit(m_fileName, chunkSpans(pid - 1));
+}
+
+bool MovDemuxer::wvttCopySource(const int pid, std::vector<uint8_t>& header) const
+{
+    if (pid < 1 || pid > num_tracks || tracks[pid - 1] == nullptr)
+        return false;
+    const Track* st = tracks[pid - 1];
+    const auto* data = dynamic_cast<const MovParsedSRTTrackData*>(st->converter.get());
+    if (data == nullptr || !data->isWvtt())
+        return false;
+    // The boxes after the sample entry's fields: the vttC box holds the header as text
+    header.clear();
+    const uint8_t* p = st->codecPrivate.data();
+    const uint8_t* end = p + st->codecPrivate.size();
+    while (end - p >= 8)
+    {
+        const uint32_t len = static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | p[2] << 8 | p[3];
+        if (len < 8 || len > static_cast<uint32_t>(end - p))
+            break;
+        if (p[4] == 'v' && p[5] == 't' && p[6] == 't' && p[7] == 'C')
+        {
+            header.assign(p + 8, p + len);
+            break;
+        }
+        p += len;
+    }
+    while (!header.empty() && (header.back() == '\0' || header.back() == '\n' || header.back() == '\r'))
+        header.pop_back();
+    if (header.empty())
+    {
+        static constexpr char plain[] = "WEBVTT";
+        header.assign(plain, plain + sizeof plain - 1);
+    }
+    return true;
+}
+
+void MovDemuxer::setWvttCopy(const int pid, const bool webm)
+{
+    m_wvttCopy[pid] = webm;
+    applyWvttCopy();
+}
+
+void MovDemuxer::applyWvttCopy()
+{
+    for (const auto& [pid, webm] : m_wvttCopy)
+    {
+        std::vector<uint8_t> header;
+        if (!wvttCopySource(pid, header))
+            continue;
+        auto* data = dynamic_cast<MovParsedSRTTrackData*>(tracks[pid - 1]->converter.get());
+        if (data->isCopy())
+            continue;
+        data->setCopy(webm, pid, m_fileName);
+        // WebM has no place for the header (D_WEBVTT has no CodecPrivate): its blocks after the WEBVTT line, its
+        // styles and regions, were left out without a word
+        if (webm)
+        {
+            const auto lineEnd = std::find(header.begin(), header.end(), '\n');
+            const bool blocks = std::any_of(
+                lineEnd, header.end(), [](const uint8_t c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n'; });
+            if (blocks && m_wvttWebmHeaderWarned.insert(pid).second)
+                LTRACE(LT_WARN, 2,
+                       "Warning: track " << pid << " of " << m_fileName
+                                         << " has a WebVTT header beyond its first line (styles, regions or notes). "
+                                            "WebM has no place for a header, so it is left out.");
+            continue;
+        }
+        // The header is written once, from the first file of a join, as for a copied Matroska track
+        if (const auto [first, isNew] = m_wvttHeaders.try_emplace(pid, header); !isNew && first->second != header)
+            if (const std::string what = wvttHeaderDifference(first->second, header); !what.empty())
+                LTRACE(LT_WARN, 2,
+                       "Warning: track " << pid << " of " << m_fileName
+                                         << " has another WebVTT header than the same track of the first file of the "
+                                            "join: "
+                                         << what << ". The first file's header is kept for the whole track.");
     }
 }
 
@@ -1761,36 +2212,36 @@ void MovDemuxer::warnUnreadBoxes(const int64_t from) const
 // The byte size of each chunk of a track by its own tables: stsc gives the samples of each chunk, stsz the size of
 // each sample. -1 where they do not say: a track with one size for every sample (raw audio counts its samples in
 // units that are not bytes), or tables that run out.
-static std::vector<int64_t> ownChunkBytes(const MOVStreamContext* st)
+static std::vector<int64_t> ownChunkBytes(const MovTrack* st)
 {
-    std::vector<int64_t> bytes(st->chunk_offsets.size(), -1);
+    std::vector<int64_t> bytes(st->chunkStarts.size(), -1);
     // Linear PCM whose one sample size is the bytes of a sample of every channel counts its samples in bytes after
     // all. Read up to the next chunk, bytes between two chunks went out as sound: 3 bytes after one chunk of 16-bit
     // stereo shifted every later sample by a byte and a half, with no word.
-    const auto pcm = dynamic_cast<const MovParsedPCMTrackData*>(st->parsed_priv_data);
-    const bool pcmBytes = pcm && st->sample_size != 0 && st->sample_size == pcm->bytesPerFrame();
-    if ((st->sample_size != 0 && !pcmBytes) || st->stsc_data.empty())
+    const auto pcm = dynamic_cast<const MovParsedPCMTrackData*>(st->converter.get());
+    const bool pcmBytes = pcm && st->oneSampleSize != 0 && st->oneSampleSize == pcm->bytesPerFrame();
+    if ((st->oneSampleSize != 0 && !pcmBytes) || st->chunkRuns.empty())
         return bytes;
     size_t sample = 0;
-    for (size_t e = 0; e < st->stsc_data.size(); ++e)
+    for (size_t e = 0; e < st->chunkRuns.size(); ++e)
     {
-        const size_t first = st->stsc_data[e].first;  // 1-based
+        const size_t first = st->chunkRuns[e].first;  // 1-based
         const size_t last =
-            e + 1 < st->stsc_data.size() ? st->stsc_data[e + 1].first : st->chunk_offsets.size() + 1;  // exclusive
+            e + 1 < st->chunkRuns.size() ? st->chunkRuns[e + 1].first : st->chunkStarts.size() + 1;  // exclusive
         if (first == 0 || last < first)
             return bytes;
         for (size_t c = first; c < last && c <= bytes.size(); ++c)
         {
-            const size_t n = st->stsc_data[e].count;
+            const size_t n = st->chunkRuns[e].count;
             if (pcmBytes)
             {
-                bytes[c - 1] = static_cast<int64_t>(n) * st->sample_size;
+                bytes[c - 1] = static_cast<int64_t>(n) * st->oneSampleSize;
                 continue;
             }
-            if (sample + n > st->m_index.size())
+            if (sample + n > st->sampleSizes.size())
                 return bytes;
             int64_t sum = 0;
-            for (size_t s = sample; s < sample + n; ++s) sum += st->m_index[s];
+            for (size_t s = sample; s < sample + n; ++s) sum += st->sampleSizes[s];
             bytes[c - 1] = sum;
             sample += n;
         }
@@ -1805,16 +2256,16 @@ std::map<std::string, MovDemuxer::CutOff>& MovDemuxer::cutOffFiles()
 }
 
 // The samples of each chunk of a track, by stsc, in one pass (empty where the table is missing or broken)
-static std::vector<uint32_t> chunkSampleCounts(const MOVStreamContext* st)
+static std::vector<uint32_t> chunkSampleCounts(const MovTrack* st)
 {
-    std::vector<uint32_t> n(st->chunk_offsets.size(), 0);
-    for (size_t e = 0; e < st->stsc_data.size(); ++e)
+    std::vector<uint32_t> n(st->chunkStarts.size(), 0);
+    for (size_t e = 0; e < st->chunkRuns.size(); ++e)
     {
-        const size_t first = st->stsc_data[e].first;                                                   // 1-based
-        const size_t last = e + 1 < st->stsc_data.size() ? st->stsc_data[e + 1].first : n.size() + 1;  // exclusive
+        const size_t first = st->chunkRuns[e].first;                                                   // 1-based
+        const size_t last = e + 1 < st->chunkRuns.size() ? st->chunkRuns[e + 1].first : n.size() + 1;  // exclusive
         if (first == 0 || last < first)
             break;  // a broken entry: the counts of the entries before it are kept, as ownChunkBytes keeps its own
-        for (size_t c = first; c < last && c <= n.size(); ++c) n[c - 1] = st->stsc_data[e].count;
+        for (size_t c = first; c < last && c <= n.size(); ++c) n[c - 1] = st->chunkRuns[e].count;
     }
     return n;
 }
@@ -1822,15 +2273,15 @@ static std::vector<uint32_t> chunkSampleCounts(const MOVStreamContext* st)
 // The samples of a chunk that begins at `pos` with `count` samples, the first of them sample `first` of the track,
 // that the file holds whole; the byte the first missing one begins at goes to `missingFrom` (-1 where all are whole).
 // Without the sizes of its samples nothing is known: -1.
-static int64_t wholeSamplesOfChunk(const MOVStreamContext* st, const uint64_t first, const uint32_t count, int64_t pos,
+static int64_t wholeSamplesOfChunk(const MovTrack* st, const uint64_t first, const uint32_t count, int64_t pos,
                                    const int64_t fileSize, int64_t& missingFrom)
 {
     missingFrom = -1;
     for (uint32_t s = 0; s < count; ++s)
     {
-        const int64_t size = st->sample_size != 0             ? st->sample_size
-                             : first + s < st->m_index.size() ? st->m_index[first + s]
-                                                              : -1;
+        const int64_t size = st->oneSampleSize != 0               ? st->oneSampleSize
+                             : first + s < st->sampleSizes.size() ? st->sampleSizes[first + s]
+                                                                  : -1;
         if (size < 0)
             return -1;
         if (pos + size > fileSize)
@@ -1843,22 +2294,22 @@ static int64_t wholeSamplesOfChunk(const MOVStreamContext* st, const uint64_t fi
     return count;
 }
 
-static void recordCutOff(const std::string& fileName, int64_t fileSize, const MOVStreamContext* st, double from,
+static void recordCutOff(const std::string& fileName, int64_t fileSize, const MovTrack* st, double from,
                          int64_t missingFrom, double joinStart, bool inJoin);
 
 // From sample `sample` (from 0) on, which begins at byte `missingFrom`, a track lists data past the end of the file:
 // the time of that sample, by stts
-static void noteCutOff(const std::string& fileName, const int64_t fileSize, const MOVStreamContext* st, uint64_t sample,
+static void noteCutOff(const std::string& fileName, const int64_t fileSize, const MovTrack* st, uint64_t sample,
                        const int64_t missingFrom, const double joinStart, const bool inJoin)
 {
     uint64_t time = 0;
-    for (const auto& e : st->stts_data)
+    for (const auto& e : st->durationRuns)
     {
         const uint64_t n = (std::min)(sample, static_cast<uint64_t>(e.count));
         time += n * e.duration;
         sample -= n;
     }
-    recordCutOff(fileName, fileSize, st, st->time_scale > 0 ? static_cast<double>(time) / st->time_scale : 0,
+    recordCutOff(fileName, fileSize, st, st->unitsPerSecond > 0 ? static_cast<double>(time) / st->unitsPerSecond : 0,
                  missingFrom, joinStart, inJoin);
 }
 
@@ -1871,18 +2322,18 @@ static void noteCutOff(const std::string& fileName, const int64_t fileSize, cons
 // the cut file was refused, as the read of its listing recorded it at the start of no join; and a cut file read
 // alone on one line and in a join on another was measured from the later place, so its missing end at the earlier
 // one was muxed as successful.
-static void recordCutOff(const std::string& fileName, const int64_t fileSize, const MOVStreamContext* st,
-                         const double from, const int64_t missingFrom, const double joinStart, const bool inJoin)
+static void recordCutOff(const std::string& fileName, const int64_t fileSize, const MovTrack* st, const double from,
+                         const int64_t missingFrom, const double joinStart, const bool inJoin)
 {
     auto& cut = MovDemuxer::cutOffFiles()[fileName];
-    if (auto [it, added] = cut.tracks.emplace(st->ffindex, from); !added && from < it->second)
+    if (auto [it, added] = cut.tracks.emplace(st->streamPlace, from); !added && from < it->second)
         it->second = from;
     if (inJoin)
         cut.joinStarts.insert(joinStart);
     static std::set<std::string> warned;  // a job opens a file more than once
     if (!traceWarnings::silent && warned.insert(fileName).second)
         LTRACE(LT_WARN, 2,
-               "Warning: " << fileName << " is cut off: track " << st->ffindex << " lists data from byte "
+               "Warning: " << fileName << " is cut off: track " << st->streamPlace << " lists data from byte "
                            << missingFrom << " on, and the file ends at byte " << fileSize
                            << ". What the file holds is read; the rest is missing.");
 }
@@ -1893,7 +2344,7 @@ void MovDemuxer::buildIndex()
     chunks.clear();
     m_chunkBytes.clear();
 
-    if (num_tracks == 1 && reinterpret_cast<MOVStreamContext*>(tracks[0])->chunk_offsets.empty())
+    if (num_tracks == 1 && reinterpret_cast<MovTrack*>(tracks[0])->chunkStarts.empty())
     {
         chunks.emplace_back(0, 0);
     }
@@ -1906,25 +2357,25 @@ void MovDemuxer::buildIndex()
         // in one of them, and the media is read from the first mdat to the end of the last chunk; what lies between
         // the chunks (the header of the next mdat) is stepped over as before.
         const std::vector<std::pair<int64_t, int64_t>> mdats =
-            found_moof ? std::vector<std::pair<int64_t, int64_t>>() : topLevelMdats();
+            m_moofFound ? std::vector<std::pair<int64_t, int64_t>>() : topLevelMdats();
         int64_t mediaEnd = m_mdat_pos + m_mdat_size;
         for (int i = 0; i < num_tracks; ++i)
         {
-            const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-            const std::vector<int64_t> bytes = found_moof ? std::vector<int64_t>() : ownChunkBytes(st);
-            const std::vector<uint32_t> counts = found_moof ? std::vector<uint32_t>() : chunkSampleCounts(st);
+            const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+            const std::vector<int64_t> bytes = m_moofFound ? std::vector<int64_t>() : ownChunkBytes(st);
+            const std::vector<uint32_t> counts = m_moofFound ? std::vector<uint32_t>() : chunkSampleCounts(st);
             uint64_t firstSample = 0;  // of chunk k
             bool cutNoted = false;     // the first chunk past the end has the earliest sample; one note a track
-            for (size_t k = 0; k < st->chunk_offsets.size(); firstSample += k < counts.size() ? counts[k] : 0, ++k)
+            for (size_t k = 0; k < st->chunkStarts.size(); firstSample += k < counts.size() ? counts[k] : 0, ++k)
             {
-                const int64_t j = st->chunk_offsets[k];
+                const int64_t j = st->chunkStarts[k];
                 // ** A FILE CUT OFF INSIDE ITS MDAT. ** An mdat that runs past the end of the file is read up to the
                 // end, so a chunk at or after the end, or one whose samples run past it, counted as inside it, and a
                 // download cut off in the middle was muxed with half its pictures and "Mux successful complete"
-                // (#64): ffmpeg puts all the samples of a short file in one chunk. A chunk that begins at the end or
+                // (#64): all the samples of a short file can lie in one chunk. A chunk that begins at the end or
                 // later holds nothing; a chunk whose samples run past the end is read as far as the file goes. Both
                 // end the job saying the file is cut off, from the first sample that is missing.
-                if (!found_moof && m_fileSize > 0 && j >= m_fileSize)
+                if (!m_moofFound && m_fileSize > 0 && j >= m_fileSize)
                 {
                     if (!cutNoted)
                         noteCutOff(m_fileName, m_fileSize, st, firstSample, j, static_cast<double>(m_partStartNs) / 1e9,
@@ -1932,17 +2383,17 @@ void MovDemuxer::buildIndex()
                     cutNoted = true;
                     continue;
                 }
-                if (!found_moof && m_fileSize > 0 && !cutNoted && k < counts.size())
+                if (!m_moofFound && m_fileSize > 0 && !cutNoted && k < counts.size())
                 {
                     // the bytes of its samples: from the sample table (ownChunkBytes), or one size times their number
                     // where one sample is one frame of a codec read frame by frame (AC-3, E-AC-3, the mp4a sound,
-                    // MovParsedAudioTrackData), as ffmpeg writes CBR AC-3. QuickTime sound descriptions count other
+                    // MovParsedAudioTrackData), as CBR AC-3 can be written. QuickTime sound descriptions count other
                     // units (IMA4, MP3 in a MOV: a size of 1, or the bytes of a packet of many samples), and a whole
                     // file of that kind was taken for one cut off.
-                    const bool frames = dynamic_cast<const MovParsedAudioTrackData*>(st->parsed_priv_data) != nullptr;
+                    const bool frames = dynamic_cast<const MovParsedAudioTrackData*>(st->converter.get()) != nullptr;
                     const int64_t own = k < bytes.size() && bytes[k] >= 0 ? bytes[k]
-                                        : frames && st->sample_size > 1
-                                            ? static_cast<int64_t>(counts[k]) * st->sample_size
+                                        : frames && st->oneSampleSize > 1
+                                            ? static_cast<int64_t>(counts[k]) * st->oneSampleSize
                                             : -1;
                     int64_t missingFrom = -1;
                     if (own > 0 && j + own > m_fileSize)
@@ -1956,7 +2407,7 @@ void MovDemuxer::buildIndex()
                             cutNoted = true;
                         }
                 }
-                if (!found_moof && (j < m_mdat_pos || j > m_mdat_pos + m_mdat_size))
+                if (!m_moofFound && (j < m_mdat_pos || j > m_mdat_pos + m_mdat_size))
                 {
                     const auto in = std::find_if(mdats.begin(), mdats.end(), [j](const auto& m)
                                                  { return j >= m.first && j <= m.first + m.second; });
@@ -1975,7 +2426,7 @@ void MovDemuxer::buildIndex()
                     ownBytes[chunks.back()] = bytes[k];
             }
         }
-        if (!found_moof)
+        if (!m_moofFound)
             m_mdat_size = mediaEnd - m_mdat_pos;
         sort(chunks.begin(), chunks.end());
         for (const auto& c : chunks)
@@ -1986,19 +2437,6 @@ void MovDemuxer::buildIndex()
     }
 }
 
-void MovDemuxer::readHeaders()
-{
-    // check MOV header
-    MOVAtom atom;
-    atom.size = LLONG_MAX;
-    m_mdat_pos = 0;
-    m_headerWalkEnd = 0;
-    if (mov_read_default(atom) < 0)
-        THROW(ERR_MOV_PARSE, "error reading header")
-    if (!found_moov)
-        THROW(ERR_MOV_PARSE, "moov atom not found")
-}
-
 int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize)
 {
     for (int acceptedPID : acceptedPIDs) demuxedData[acceptedPID];
@@ -2007,6 +2445,13 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
     if (m_firstDemux)
     {
         m_firstDemux = false;
+        if (m_holeFound)
+        {
+            findHoles(&acceptedPIDs);  // the sound that is muxed is known now
+            pictureLengths();          // a long hole may be closed without it
+        }
+        if (m_moofFound)
+            fragmentHoles();
         const int64_t beforeHeadersPos = m_processedBytes;
         if (m_mdat_pos == 0)
         {
@@ -2021,7 +2466,7 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
         if (!chunks.empty())
         {
             discardSize += chunks[m_curChunk].first;
-            skip_bytes(chunks[m_curChunk].first);
+            skipAhead(chunks[m_curChunk].first);
         }
     }
     const int64_t startPos = m_processedBytes;
@@ -2034,58 +2479,62 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
         // file it returned end of stream from above the code that asks the file list for the next name.
         const int64_t next = m_curChunk < chunks.size() - 1 ? chunks[m_curChunk + 1].first : m_mdat_size;
         auto chunkSize = static_cast<int>(
-            found_moof ? fragmentChunkSize(m_mdat_pos, offset, next, m_curChunk + 1 == chunks.size()) : next - offset);
+            m_moofFound ? fragmentChunkSize(m_mdat_pos, offset, next, m_curChunk + 1 == chunks.size()) : next - offset);
         // A chunk ends where its own samples end when its track's tables say so and that comes first. The distance to
         // the next chunk of any track alone took in the data of a track whose tables were lost (a damaged box before
         // them), and the AAC reader then stopped the job with "Out of index". The bytes up to the next chunk are
         // skipped below.
         const int trackId = static_cast<int>(chunks[m_curChunk].second);
-        if (!found_moof && m_curChunk < m_chunkBytes.size() && m_chunkBytes[m_curChunk] >= 0 &&
+        if (!m_moofFound && m_curChunk < m_chunkBytes.size() && m_chunkBytes[m_curChunk] >= 0 &&
             m_chunkBytes[m_curChunk] < chunkSize)
         {
-            const auto sc = reinterpret_cast<MOVStreamContext*>(tracks[trackId]);
+            const auto sc = reinterpret_cast<MovTrack*>(tracks[trackId]);
             static std::set<std::pair<std::string, int>> told;  // the file is opened more than once in a job
-            if (m_curChunk + 1 < chunks.size() && dynamic_cast<MovParsedPCMTrackData*>(sc->parsed_priv_data) &&
+            if (m_curChunk + 1 < chunks.size() && dynamic_cast<MovParsedPCMTrackData*>(sc->converter.get()) &&
                 !traceWarnings::silent && told.emplace(m_fileName, trackId).second)
                 LTRACE(LT_WARN, 2,
-                       "Warning: audio track #" << sc->ffindex << " of the MP4 file has "
+                       "Warning: audio track #" << sc->streamPlace << " of the MP4 file has "
                                                 << chunkSize - m_chunkBytes[m_curChunk]
                                                 << " bytes after the samples of a chunk; they are left out.");
             chunkSize = static_cast<int>(m_chunkBytes[m_curChunk]);
         }
+        // the place of the chunk among those of its track, for a track with a lost fragment (fragmentRun)
+        size_t chunkOfTrack = 0;
+        if (m_moofFound && !reinterpret_cast<MovTrack*>(tracks[trackId])->fragHoles.empty())
+            chunkOfTrack = m_runsHanded[trackId + 1]++;
         auto filterItr = m_pidFilters.find(trackId + 1);
         if (filterItr == m_pidFilters.end() && acceptedPIDs.find(trackId + 1) == acceptedPIDs.end())
         {
             discardSize += chunkSize;
-            skip_bytes(chunkSize);
+            skipAhead(chunkSize);
         }
         else if (chunkSize)
         {
             MemoryBlock& vect = demuxedData[trackId + 1];
-            const auto st = reinterpret_cast<MOVStreamContext*>(tracks[trackId]);
+            const auto st = reinterpret_cast<MovTrack*>(tracks[trackId]);
             const size_t oldSize = vect.size();
-            if (st->parsed_priv_data)
+            if (st->converter)
             {
                 if (static_cast<size_t>(chunkSize) > m_tmpChunkBuffer.size())
                     m_tmpChunkBuffer.resize(chunkSize);
-                const unsigned readed = get_buffer(m_tmpChunkBuffer.data(), chunkSize);
+                const unsigned readed = readInto(m_tmpChunkBuffer.data(), chunkSize);
                 if (readed == 0)
                     break;
-                // Parse what arrived, not what was asked for. get_buffer fills what it can and
+                // Parse what arrived, not what was asked for. readInto fills what it can and
                 // returns the count, and the branches below all check it. This one did not, so a
                 // chunk that ran past the end of the data was parsed together with whatever the
                 // shared buffer still held from the chunk before it, and those bytes were read as
                 // NAL lengths.
                 const auto usable = static_cast<int>(readed);
-                m_deliveredPacket.size =
-                    static_cast<int32_t>(st->parsed_priv_data->newBufferSize(m_tmpChunkBuffer.data(), usable));
-                if (m_deliveredPacket.size)
+                m_deliveredPacket.payloadSize =
+                    static_cast<int32_t>(st->converter->newBufferSize(m_tmpChunkBuffer.data(), usable));
+                if (m_deliveredPacket.payloadSize)
                 {
                     if (filterItr != m_pidFilters.end())
                     {
-                        m_filterBuffer.resize(m_deliveredPacket.size);
-                        m_deliveredPacket.data = m_filterBuffer.data();
-                        st->parsed_priv_data->extractData(&m_deliveredPacket, m_tmpChunkBuffer.data(), usable);
+                        m_filterBuffer.resize(m_deliveredPacket.payloadSize);
+                        m_deliveredPacket.payload = m_filterBuffer.data();
+                        st->converter->extractData(&m_deliveredPacket, m_tmpChunkBuffer.data(), usable);
                         const int demuxed =
                             filterItr->second->demuxPacket(demuxedData, acceptedPIDs, m_deliveredPacket);
                         discardSize +=
@@ -2093,10 +2542,17 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
                     }
                     else
                     {
-                        discardSize += static_cast<int64_t>(chunkSize) - m_deliveredPacket.size;
-                        vect.grow(m_deliveredPacket.size);
-                        m_deliveredPacket.data = vect.data() + oldSize;
-                        st->parsed_priv_data->extractData(&m_deliveredPacket, m_tmpChunkBuffer.data(), usable);
+                        if (!st->fragHoles.empty())
+                            fragmentRun(trackId, chunkOfTrack);
+                        const bool holes = m_holeMarks.find(trackId + 1) != m_holeMarks.end();
+                        if (holes)
+                            holeRun(trackId);
+                        discardSize += static_cast<int64_t>(chunkSize) - m_deliveredPacket.payloadSize;
+                        vect.grow(m_deliveredPacket.payloadSize);
+                        m_deliveredPacket.payload = vect.data() + oldSize;
+                        st->converter->extractData(&m_deliveredPacket, m_tmpChunkBuffer.data(), usable);
+                        if (!st->fragHoles.empty() || holes)
+                            m_handedBytes[trackId + 1] += m_deliveredPacket.payloadSize;
                     }
                 }
                 else
@@ -2109,20 +2565,20 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
                 if (filterItr != m_pidFilters.end())
                 {
                     m_filterBuffer.resize(chunkSize);
-                    const int readed = static_cast<int>(get_buffer(m_filterBuffer.data(), chunkSize));
+                    const int readed = static_cast<int>(readInto(m_filterBuffer.data(), chunkSize));
                     if (readed < chunkSize)
                         m_filterBuffer.grow(readed - chunkSize);
                     if (readed == 0)
                         break;
-                    m_deliveredPacket.data = m_filterBuffer.data();
-                    m_deliveredPacket.size = static_cast<int>(m_filterBuffer.size());
+                    m_deliveredPacket.payload = m_filterBuffer.data();
+                    m_deliveredPacket.payloadSize = static_cast<int>(m_filterBuffer.size());
                     const int demuxed = filterItr->second->demuxPacket(demuxedData, acceptedPIDs, m_deliveredPacket);
                     discardSize += static_cast<int64_t>(chunkSize) - demuxed + filterItr->second->takeReframedBytes();
                 }
                 else
                 {
                     vect.grow(chunkSize);
-                    const int readed = static_cast<int>(get_buffer(vect.data() + oldSize, chunkSize));
+                    const int readed = static_cast<int>(readInto(vect.data() + oldSize, chunkSize));
                     if (readed < chunkSize)
                     {
                         vect.grow(readed - chunkSize);
@@ -2137,27 +2593,32 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
         if (m_curChunk < chunks.size() - 1 && next - offset > chunkSize)
         {
             discardSize += next - offset - chunkSize;
-            skip_bytes(next - offset - chunkSize);
+            skipAhead(next - offset - chunkSize);
         }
         // After the last chunk the mdat may still hold bytes no sample uses, which a writer can leave there. They are
         // never read, and left out of the count they made a complete mux read as stopped early once they were over
         // 1 % of the file.
-        else if (!found_moof && m_curChunk == chunks.size() - 1 && next - offset > chunkSize)
+        else if (!m_moofFound && m_curChunk == chunks.size() - 1 && next - offset > chunkSize)
             discardSize += next - offset - chunkSize;
         m_curChunk++;
         // What follows the last chunk of a fragmented file (an mfra) holds no media when the walk read every box up to
         // the end of the file, so it counts as read. A walk that stopped short leaves it out.
-        if (m_curChunk == chunks.size() && found_moof && m_headerWalkEnd >= m_fileSize && m_processedBytes < m_fileSize)
+        if (m_curChunk == chunks.size() && m_moofFound && m_headerWalkEnd >= m_fileSize &&
+            m_processedBytes < m_fileSize)
             discardSize += m_fileSize - m_processedBytes;
     }
 
     if (m_processedBytes > startPos)
         return 0;
-    if (m_fileIterator)
+    // (not after a read the system refused: the job ends with an error, as in BufferedReader::thread_main)
+    auto* reader = dynamic_cast<BufferedReader*>(m_bufferedReader);
+    if (m_fileIterator && (reader == nullptr || !reader->readFailed(m_readerID)))
     {
         const std::string nextName = m_fileIterator->getNextName();
         if (!nextName.empty())
         {
+            m_soundParts.push_back(
+                {std::move(m_soundPauses), std::move(m_pictureHoles), m_pictureStartNs, partStartNs()});
             accountJoinPart();
             ++m_joinPart;
             openFile(nextName);
@@ -2182,40 +2643,56 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
 
 // The samples of a track. A track whose samples all have one size (AC-3, for instance) has no table of their sizes,
 // and its samples are counted from its table of times.
-static int64_t sampleCount(const MOVStreamContext* st)
+static int64_t sampleCount(const MovTrack* st)
 {
-    if (!st->m_index.empty())
-        return static_cast<int64_t>(st->m_index.size());
+    if (!st->sampleSizes.empty())
+        return static_cast<int64_t>(st->sampleSizes.size());
     int64_t n = 0;
-    for (const auto& e : st->stts_data) n += e.count;
+    for (const auto& e : st->durationRuns) n += e.count;
     return n;
 }
 
-static int64_t usualDuration(const MOVStreamContext* st);
+static int64_t usualDuration(const MovTrack* st);
+
+// How long the samples of the time table (stts) last, in ticks; of a damaged table no more than a quarter of what 64
+// bits hold, so that the callers may add to it
+static int64_t lengthOfTable(const MovTrack* st)
+{
+    constexpr uint64_t most = INT64_MAX / 4;
+    uint64_t ticks = 0;
+    for (const auto& e : st->durationRuns)
+    {
+        const uint64_t duration = e.duration;
+        if (duration > 0 && e.count > (most - ticks) / duration)
+            return static_cast<int64_t>(most);
+        ticks += e.count * duration;
+    }
+    return static_cast<int64_t>(ticks);
+}
 
 // Opus whose packets the framed reader hands on (Opus from MP4 has no reader of its own that counts frames)
-static MovParsedFramedTrackData* joinOpus(const MOVStreamContext* st)
+static MovParsedFramedTrackData* joinOpus(const MovTrack* st)
 {
-    return st->isOpus ? dynamic_cast<MovParsedFramedTrackData*>(st->parsed_priv_data) : nullptr;
+    return st->isOpus ? dynamic_cast<MovParsedFramedTrackData*>(st->converter.get()) : nullptr;
 }
 
 // The samples after the end of a track's edit, which only fill its last frame (the padding of Opus and Vorbis)
-static int64_t endPaddingTicks(const MOVStreamContext* st)
+static int64_t endPaddingTicks(const MovTrack* st)
 {
     if (st->editDuration <= 0)
         return 0;
     int64_t media = 0;
-    for (const auto& e : st->stts_data) media += static_cast<int64_t>(e.count) * e.duration;
+    media += lengthOfTable(st);
     for (const int64_t d : st->fragDur) media += d;
     return (std::max)(media - st->editMediaTime - st->editDuration, int64_t{0});
 }
 
 // The pre-skip of an Opus track, the encoder's start-up samples, from its dOps (big endian, 48 kHz)
-static int64_t opusPreSkip(const MOVStreamContext* st)
+static int64_t opusPreSkip(const MovTrack* st)
 {
-    if (!st->codec_priv || st->codec_priv_size < 4)
+    if (st->codecPrivate.size() < 4)
         return 0;
-    const auto* p = reinterpret_cast<const uint8_t*>(st->codec_priv);
+    const uint8_t* p = st->codecPrivate.data();
     return static_cast<int64_t>(p[2]) << 8 | p[3];
 }
 
@@ -2225,20 +2702,28 @@ static int64_t opusPreSkip(const MOVStreamContext* st)
 // For the first file of a join this is what METADemuxer::addStream moves the track by.
 int64_t MovDemuxer::soundOffsetNs(const int index) const
 {
-    const auto st = reinterpret_cast<const MOVStreamContext*>(tracks[index]);
-    return trackStartFromVideoNs(index + 1) - ticksToNs(st->editMediaTime, st->time_scale) + m_videoLeadNs;
+    const auto st = reinterpret_cast<const MovTrack*>(tracks[index]);
+    return trackStartFromVideoNs(index + 1) - ticksToNs(st->editMediaTime, st->unitsPerSecond) + m_videoLeadNs;
+}
+
+bool MovDemuxer::hasSound() const
+{
+    for (int i = 0; i < num_tracks; ++i)
+        if (tracks[i]->kind == IOContextTrackType::AUDIO)
+            return true;
+    return false;
 }
 
 int64_t MovDemuxer::videoLengthNs() const
 {
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<const MOVStreamContext*>(tracks[i]);
-        if (st->type != IOContextTrackType::VIDEO)
+        const auto st = reinterpret_cast<const MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::VIDEO)
             continue;
         const int64_t usual = usualDuration(st);
-        if (usual > 0 && st->time_scale > 0)
-            return ticksToNs(sampleCount(st) * usual, st->time_scale);
+        if (usual > 0 && st->unitsPerSecond > 0)
+            return ticksToNs(sampleCount(st) * usual, st->unitsPerSecond);
         break;
     }
     return -1;
@@ -2250,18 +2735,104 @@ int64_t MovDemuxer::partVideoNs(const int audioIndex) const
 {
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<const MOVStreamContext*>(tracks[i]);
-        if (st->type != IOContextTrackType::VIDEO)
+        const auto st = reinterpret_cast<const MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::VIDEO)
             continue;
         const int64_t usual = usualDuration(st);
-        if (usual > 0 && st->time_scale > 0)
-            return ticksToNs(sampleCount(st) * usual, st->time_scale);
+        if (usual > 0 && st->unitsPerSecond > 0)
+            return ticksToNs(sampleCount(st) * usual, st->unitsPerSecond);
         break;
     }
-    const auto st = reinterpret_cast<const MOVStreamContext*>(tracks[audioIndex]);
-    const int64_t content =
-        st->editDuration > 0 ? st->editDuration : sampleCount(st) * usualDuration(st) - st->editMediaTime;
-    return ticksToNs(content, st->time_scale);
+    // (a pause in the times of its samples is no sound: its reader counts its frames, and the next file follows them)
+    const auto st = reinterpret_cast<const MovTrack*>(tracks[audioIndex]);
+    const int64_t frames = sampleCount(st) * usualDuration(st) - st->editMediaTime;
+    return ticksToNs(st->editDuration > 0 ? (std::min)(st->editDuration, frames) : frames, st->unitsPerSecond);
+}
+
+// How long the open file lasts in a join of sound alone: the longest of its sound tracks
+int64_t MovDemuxer::partSoundNs() const
+{
+    int64_t soundNs = 0;
+    for (int i = 0; i < num_tracks; ++i)
+        if (tracks[i]->kind == IOContextTrackType::AUDIO)
+            soundNs = (std::max)(soundNs, partVideoNs(i));
+    return soundNs;
+}
+
+// How long the open file lasts in a join of text alone: to where its longest text track ends on the file's timeline,
+// its start (an empty edit, a first tfdt) and then what its edit plays, or its samples after what the edit skips; no
+// later than LATEST_SUBTITLE_MS
+int64_t MovDemuxer::partTextNs() const
+{
+    constexpr int64_t latestNs = LATEST_SUBTITLE_MS * 1000000;
+    int64_t textNs = 0;
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<const MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::SUBTITLE || st->unitsPerSecond <= 0)
+            continue;
+        // the samples, in the track's time scale, no more than 2^62 units (a damaged table cannot run over 64 bits)
+        static constexpr uint64_t far = uint64_t{1} << 62;
+        uint64_t media = 0;
+        const auto add = [&media](const int64_t count, const int64_t duration)
+        {
+            if (count > 0 && duration > 0)
+                media += static_cast<uint64_t>(duration) > far / static_cast<uint64_t>(count)
+                             ? far
+                             : static_cast<uint64_t>(count) * static_cast<uint64_t>(duration);
+            media = (std::min)(media, far);
+        };
+        if (st->durationRuns.empty() && !st->fragDts.empty() && st->fragDur.size() == st->fragDts.size())
+        {
+            // timed by the fragments: from the first decode time to the end of the last sample
+            const uint64_t span =
+                static_cast<uint64_t>(st->fragDts.back()) - static_cast<uint64_t>(st->fragDts.front());
+            add(1, span < far ? static_cast<int64_t>(span) : 0);
+            add(1, st->fragDur.back());
+        }
+        else
+        {
+            for (const auto& e : st->durationRuns) add(e.count, e.duration);
+            for (const int64_t d : st->fragDur) add(1, d);
+        }
+        const int64_t played = st->editDuration > 0
+                                   ? st->editDuration
+                                   : static_cast<int64_t>(media) - (std::max)(st->editMediaTime, int64_t{0});
+        if (played <= 0)
+            continue;
+        const auto start = m_trackStartNs.find(i + 1);
+        const int64_t startNs = start != m_trackStartNs.end() ? (std::max)(start->second, int64_t{0}) : 0;
+        const int64_t playedNs = (std::min)(ticksToMs(played, st->unitsPerSecond), LATEST_SUBTITLE_MS) * 1000000;
+        textNs = (std::max)(textNs, (std::min)(startNs, latestNs) + playedNs);
+    }
+    return (std::min)(textNs, latestNs);
+}
+
+int64_t MovDemuxer::nextJoinStartNs() const
+{
+    const auto next = static_cast<size_t>(m_joinPart) + 1;
+    if (!m_joinStartsNs.empty())
+        return next < m_joinStartsNs.size() ? m_joinStartsNs[next] : -1;
+    // the next file starts where the pictures of the open one end, where its sound ends in a file without video, or
+    // where its text ends in a file of text alone (accountJoinPart)
+    const auto* list = dynamic_cast<const FileListIterator*>(m_fileIterator);
+    if (list == nullptr || next >= list->getFiles().size())
+        return -1;
+    if (const int64_t videoNs = videoLengthNs(); videoNs > 0)
+        return m_partStartNs + videoNs;
+    if (const int64_t soundNs = partSoundNs(); soundNs > 0)
+        return m_partStartNs + soundNs;
+    const int64_t textNs = partTextNs();
+    return textNs > 0 ? m_partStartNs + textNs : -1;
+}
+
+MovDemuxer::JoinEnd MovDemuxer::nextJoinBy() const
+{
+    if (!m_joinStartsNs.empty())
+        return JoinEnd::PlacedPictures;
+    if (videoLengthNs() > 0)
+        return JoinEnd::Pictures;
+    return partSoundNs() > 0 ? JoinEnd::Sound : JoinEnd::Text;
 }
 
 // The audio tracks of the part of a join that has just been read: the frames handed on so far, and where the
@@ -2274,30 +2845,29 @@ void MovDemuxer::accountJoinPart()
         m_joinStartNs += videoNs;
         m_partStartNs += videoNs;
     }
-    else
-    {
-        int64_t soundNs = 0;  // a join of sound alone: the longest of its sound tracks
-        for (int i = 0; i < num_tracks; ++i)
-            if (tracks[i]->type == IOContextTrackType::AUDIO)
-                soundNs = (std::max)(soundNs, partVideoNs(i));
+    else if (const int64_t soundNs = partSoundNs(); soundNs > 0)
         m_partStartNs += soundNs;
-    }
+    // ** A FILE OF TEXT ALONE THAT NO VIDEO FILE PLACES ** (no video in the job, or a video join of another number of
+    // files: setJoinStarts) ends where its text does. Every later file started at 0 again, its subtitles among those
+    // of the files before, the times going back in the output.
+    else if (m_joinStartsNs.empty())
+        m_partStartNs = (std::min)(m_partStartNs + partTextNs(), LATEST_SUBTITLE_MS * 1000000);
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        const auto* audio = dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data);
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        const auto* audio = dynamic_cast<MovParsedAudioTrackData*>(st->converter.get());
         const int64_t frameLen = audio || joinOpus(st) ? usualDuration(st) : 0;
-        if (frameLen <= 0 || st->time_scale == 0)
+        if (frameLen <= 0 || st->unitsPerSecond == 0)
             continue;
         JoinAudio& j = m_joinAudio[i + 1];
-        j.padNs = joinOpus(st) ? ticksToNs(endPaddingTicks(st), st->time_scale) : 0;
+        j.padNs = joinOpus(st) ? ticksToNs(endPaddingTicks(st), st->unitsPerSecond) : 0;
         if (m_joinPart == 0)
         {
-            j.timeScale = st->time_scale;
+            j.timeScale = st->unitsPerSecond;
             j.frameLen = frameLen;
             j.firstOffsetNs = soundOffsetNs(i);
         }
-        else if (j.timeScale != st->time_scale || j.frameLen != frameLen)
+        else if (j.timeScale != st->unitsPerSecond || j.frameLen != frameLen)
         {
             j.timeScale = 0;  // a part with another sample rate or frame length: not kept in step
             continue;
@@ -2332,28 +2902,28 @@ void MovDemuxer::dropJoinPriming()
 {
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        auto* audio = dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data);
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        auto* audio = dynamic_cast<MovParsedAudioTrackData*>(st->converter.get());
         auto* opus = joinOpus(st);
         const int64_t frameLen = audio || opus ? usualDuration(st) : 0;
-        if (frameLen <= 0 || st->time_scale == 0)
+        if (frameLen <= 0 || st->unitsPerSecond == 0)
             continue;
         const auto j = m_joinAudio.find(i + 1);
         const int64_t frames = sampleCount(st);
         int64_t drop = opus ? 0 : st->editMediaTime / frameLen;  // the priming, whole frames
-        if (j != m_joinAudio.end() && j->second.timeScale == st->time_scale && j->second.frameLen == frameLen)
+        if (j != m_joinAudio.end() && j->second.timeScale == st->unitsPerSecond && j->second.frameLen == frameLen)
         {
             // where the next frame of the join plays, and where this file's first frame should; readerNs is where it
             // comes on the clock of the track's reader, the frames handed on and the gaps put in so far
-            const int64_t readerNs = ticksToNs(j->second.frames * frameLen, st->time_scale) + j->second.gapNs;
+            const int64_t readerNs = ticksToNs(j->second.frames * frameLen, st->unitsPerSecond) + j->second.gapNs;
             const int64_t soundNs = j->second.firstOffsetNs + readerNs;
             const int64_t dueNs = j->second.videoEndNs + soundOffsetNs(i);
-            const int64_t frameNs = ticksToNs(frameLen, st->time_scale);
+            const int64_t frameNs = ticksToNs(frameLen, st->unitsPerSecond);
             // Opus: what is not sound at the joint, the padding of the file before and the pre-skip of this one, in
             // samples as its reader counts them; whether the reader leaves the last packet of the file before out
             // for them, with what is left from the joints before (without a gap) or alone (with one)
             int64_t notSound = 0, leftOutNs = 0, gapLeftOutNs = 0;
-            const int64_t packetSamples = frameLen * 48000 / st->time_scale;
+            const int64_t packetSamples = frameLen * 48000 / st->unitsPerSecond;
             if (opus)
             {
                 notSound = (j->second.padNs * 48000 + 500000000) / 1000000000 + opusPreSkip(st);
@@ -2401,6 +2971,14 @@ void MovDemuxer::dropJoinPriming()
     }
 }
 
+std::vector<int64_t> MovDemuxer::takeJoints(const int pid)
+{
+    std::vector<int64_t> joints;
+    if (const auto it = m_joints.find(pid); it != m_joints.end())
+        joints.swap(it->second);
+    return joints;
+}
+
 std::vector<int64_t> MovDemuxer::takeTouchingCues(const int pid)
 {
     std::vector<int64_t> cues;
@@ -2417,6 +2995,16 @@ std::vector<std::pair<int64_t, int64_t>> MovDemuxer::takeNextCueStarts(const int
     return cues;
 }
 
+std::vector<AbstractDemuxer::TimeJump> MovDemuxer::takeTimeJumps(const int pid)
+{
+    const auto it = m_lossJumps.find(pid);
+    if (it == m_lossJumps.end())
+        return {};
+    std::vector<TimeJump> jumps;
+    jumps.swap(it->second);
+    return jumps;
+}
+
 std::vector<std::pair<int64_t, int64_t>> MovDemuxer::takeTimeGaps(const int pid)
 {
     const auto it = m_timeGaps.find(pid);
@@ -2431,34 +3019,34 @@ void MovDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
 {
     for (int i = 0; i < num_tracks; i++)
     {
-        const auto mst = reinterpret_cast<MOVStreamContext*>(tracks[i]);
+        const auto mst = reinterpret_cast<MovTrack*>(tracks[i]);
         if (mst->trackId &&
             std::find(m_chapterTrackIds.begin(), m_chapterTrackIds.end(), mst->trackId) != m_chapterTrackIds.end())
             continue;  // chapter titles (tref chap), read as chapters
-        if (tracks[i]->type != IOContextTrackType::CONTROL)
+        if (tracks[i]->kind != IOContextTrackType::CONTROL)
         {
             trackList.insert(
-                std::make_pair(i + 1, TrackInfo(tracks[i]->type == IOContextTrackType::SUBTITLE
+                std::make_pair(i + 1, TrackInfo(tracks[i]->kind == IOContextTrackType::SUBTITLE
                                                     ? TRACKTYPE_SRT
-                                                    : reinterpret_cast<MOVStreamContext*>(tracks[i])->containerDataType,
-                                                tracks[i]->language, 0)));
+                                                    : reinterpret_cast<MovTrack*>(tracks[i])->containerDataType,
+                                                tracks[i]->language.c_str(), 0)));
             if (const auto delay = m_codecDelayNs.find(i + 1); delay != m_codecDelayNs.end() && delay->second > 0)
                 trackList[i + 1].m_srcParams["srccodecdelay"] = std::to_string(delay->second);
-            if (dynamic_cast<MovParsedAV1TrackData*>(mst->parsed_priv_data))
+            if (dynamic_cast<MovParsedAV1TrackData*>(mst->converter.get()))
                 trackList[i + 1].m_av1Declared = true;
-            if (tracks[i]->type == IOContextTrackType::AUDIO && m_videoLeadNs > 0)
+            if (tracks[i]->kind == IOContextTrackType::AUDIO && m_videoLeadNs > 0)
                 trackList[i + 1].m_srcParams["srcvideolead"] = std::to_string(m_videoLeadNs);
             // Where the track starts against the first video track (the listing's Stream delay), for the mux
             // (METADemuxer::addStream). A text track's times are moved by its reader (MovParsedSRTTrackData).
-            if (tracks[i]->type == IOContextTrackType::AUDIO || tracks[i]->type == IOContextTrackType::VIDEO)
+            if (tracks[i]->kind == IOContextTrackType::AUDIO || tracks[i]->kind == IOContextTrackType::VIDEO)
                 if (const int64_t start = trackStartFromVideoNs(i + 1); start != 0)
                     trackList[i + 1].m_srcParams["srcstartdelay"] = std::to_string(start);
             // The start of a sound track is measured where the file has video: a demux then names the sound file with
             // its delay, 0 as well (#259)
             // (a track without a start of its own in the file starts at 0: trackStartFromVideoNs)
-            if (tracks[i]->type == IOContextTrackType::AUDIO)
+            if (tracks[i]->kind == IOContextTrackType::AUDIO)
                 for (int k = 0; k < num_tracks; k++)
-                    if (tracks[k]->type == IOContextTrackType::VIDEO)
+                    if (tracks[k]->kind == IOContextTrackType::VIDEO)
                     {
                         trackList[i + 1].m_srcParams["srcstartknown"] = "1";
                         break;
@@ -2468,32 +3056,36 @@ void MovDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
             // Matroska output played them: 648 samples of Opus, 256 of Vorbis, 512 of AAC, and a join of Opus files
             // from MP4 played each file's. For AAC only where they lie within the last frame, as an edit list that
             // ends earlier cuts the file rather than its padding.
-            const auto* aacTrack = dynamic_cast<MovParsedAudioTrackData*>(mst->parsed_priv_data);
+            const auto* aacTrack = dynamic_cast<MovParsedAudioTrackData*>(mst->converter.get());
             const bool aac = aacTrack && aacTrack->isAAC;
             if ((mst->isOpus || mst->containerDataType == TRACKTYPE_VORBIS || aac) && mst->editDuration > 0)
             {
                 int64_t media = 0;
-                for (const auto& e : mst->stts_data) media += static_cast<int64_t>(e.count) * e.duration;
+                media += lengthOfTable(mst);
                 for (const int64_t d : mst->fragDur) media += d;
                 if (const int64_t pad = media - mst->editMediaTime - mst->editDuration;
                     pad > 0 && (!aac || pad < usualDuration(mst)))
-                    trackList[i + 1].m_srcParams["srcendpadding"] = std::to_string(ticksToNs(pad, mst->time_scale));
+                    trackList[i + 1].m_srcParams["srcendpadding"] = std::to_string(ticksToNs(pad, mst->unitsPerSecond));
             }
-            if (mst->isOpus && mst->codec_priv && mst->codec_priv_size >= 4)
+            if (mst->isOpus && mst->codecPrivateSize() >= 4)
             {
-                const auto* p = reinterpret_cast<const uint8_t*>(mst->codec_priv);
+                const uint8_t* p = mst->codecPrivate.data();
                 const int64_t preSkip = static_cast<int64_t>(p[2]) << 8 | p[3];  // dOps: big endian, 48 kHz
                 trackList[i + 1].m_srcParams["srcopusskip"] = std::to_string(preSkip * 1000000000LL / 48000);
             }
-            if (!mst->name.empty())
-                trackList[i + 1].m_srcParams["srcname"] = mst->name;
+            if (!mst->title.empty())
+                trackList[i + 1].m_srcParams["srcname"] = mst->title;
             // HE-AAC that the esds names (srcaacsbr), for a Matroska output to keep
-            if (const auto* audio = dynamic_cast<MovParsedAudioTrackData*>(mst->parsed_priv_data);
-                audio && audio->isAAC)
-                if (const std::string sbr =
-                        AACCodec::sbrParam(reinterpret_cast<const uint8_t*>(mst->codec_priv), mst->codec_priv_size);
+            if (const auto* audio = dynamic_cast<MovParsedAudioTrackData*>(mst->converter.get()); audio && audio->isAAC)
+                if (const std::string sbr = AACCodec::sbrParam(mst->codecPrivate.data(), mst->codecPrivateSize());
                     !sbr.empty())
                     trackList[i + 1].m_srcParams["srcaacsbr"] = sbr;
+            // and AAC that an ADTS header cannot describe is refused on a meta line (srcleftout), as it would be
+            // written as another kind; the listing keeps it, so that it can be converted
+            if (const auto* audio = dynamic_cast<MovParsedAudioTrackData*>(mst->converter.get()); audio && audio->isAAC)
+                if (const std::string why = AACCodec::adtsProblem(mst->codecPrivate.data(), mst->codecPrivateSize());
+                    !why.empty())
+                    trackList[i + 1].m_srcParams["srcleftout"] = why + AACCodec::ADTS_WAY_OUT;
             if (!mst->leftOut.empty())
                 trackList[i + 1].m_srcParams["srcleftout"] = mst->leftOut;
             // and a meta line that names such a track is refused with what it is (srcleftout)
@@ -2521,7 +3113,7 @@ int64_t MovDemuxer::getContainerTrackNumber(const int pid) const
 {
     if (pid <= 0 || pid > num_tracks || !tracks[pid - 1])
         return -1;
-    const uint32_t id = reinterpret_cast<const MOVStreamContext*>(tracks[pid - 1])->trackId;
+    const uint32_t id = reinterpret_cast<const MovTrack*>(tracks[pid - 1])->trackId;
     return id != 0 ? static_cast<int64_t>(id) : -1;
 }
 
@@ -2534,298 +3126,8 @@ const uint8_t* MovDemuxer::getTrackCodecPrivate(const int32_t pid, int& size)
         return nullptr;
     }
     const Track* track = tracks[pid - 1];
-    size = track->codec_priv_size;
-    return track->codec_priv;
-}
-
-int MovDemuxer::ParseTableEntry(MOVAtom atom)
-{
-    // The boxes that describe a track are read into the last track a trak box opened. In a damaged file one can stand
-    // before any trak, and its reader took the track before the first, tracks[-1]. Such a box describes no track and
-    // is stepped over.
-    if (num_tracks < 1)
-        switch (atom.type)
-        {
-        case MKTAG('t', 'k', 'h', 'd'):
-        case MKTAG('m', 'd', 'h', 'd'):
-        case MKTAG('s', 't', 's', 'd'):
-        case MKTAG('s', 't', 't', 's'):
-        case MKTAG('c', 't', 't', 's'):
-        case MKTAG('s', 't', 's', 'c'):
-        case MKTAG('s', 't', 's', 'z'):
-        case MKTAG('s', 't', 's', 's'):
-        case MKTAG('s', 't', 'c', 'o'):
-        case MKTAG('c', 'o', '6', '4'):
-        case MKTAG('e', 'l', 's', 't'):
-        case MKTAG('e', 's', 'd', 's'):
-        case MKTAG('a', 'v', 's', 's'):
-        case MKTAG('a', 'l', 'a', 'c'):
-        case MKTAG('f', 'i', 'e', 'l'):
-        case MKTAG('j', 'p', '2', 'h'):
-        case MKTAG('a', 'v', '1', 'C'):
-        case MKTAG('a', 'v', 'c', 'C'):
-        case MKTAG('g', 'l', 'b', 'l'):
-        case MKTAG('m', 'v', 'c', 'C'):
-        case MKTAG('h', 'v', 'c', 'C'):
-        case MKTAG('v', 'v', 'c', 'C'):
-        case MKTAG('d', 'O', 'p', 's'):
-        case MKTAG('p', 'c', 'm', 'C'):
-        case MKTAG('c', 'o', 'l', 'r'):
-        case MKTAG('m', 'd', 'c', 'v'):
-        case MKTAG('c', 'l', 'l', 'i'):
-        case MKTAG('C', 'o', 'L', 'L'):
-        case MKTAG('p', 'a', 's', 'p'):
-        case MKTAG('v', 'p', 'c', 'C'):
-            return 0;
-        default:
-            break;
-        }
-    switch (atom.type)
-    {
-    case MKTAG('a', 'v', 's', 's'):
-        return mov_read_extradata(atom);
-    case MKTAG('c', 'm', 'o', 'v'):
-        return mov_read_cmov(atom);
-    case MKTAG('c', 'o', '6', '4'):
-        return mov_read_stco(atom);
-    case MKTAG('c', 't', 't', 's'):
-        return mov_read_ctts(atom);
-    case MKTAG('d', 'i', 'n', 'f'):
-    case MKTAG('e', 'd', 't', 's'):
-    case MKTAG('m', 'd', 'i', 'a'):
-    case MKTAG('m', 'i', 'n', 'f'):
-    case MKTAG('m', 'v', 'e', 'x'):
-    case MKTAG('s', 't', 'b', 'l'):
-    case MKTAG('t', 'r', 'a', 'f'):
-    case MKTAG('u', 'd', 't', 'a'):
-        return mov_read_default(atom);
-    case MKTAG('d', 'r', 'e', 'f'):
-        return mov_read_dref(atom);
-    case MKTAG('e', 'l', 's', 't'):
-        return mov_read_elst(atom);
-    case MKTAG('e', 's', 'd', 's'):
-        return mov_read_esds(atom);
-    case MKTAG('a', 'l', 'a', 'c'):
-    case MKTAG('f', 'i', 'e', 'l'):
-    case MKTAG('j', 'p', '2', 'h'):
-        return mov_read_extradata(atom);
-    case MKTAG('f', 't', 'y', 'p'):
-        return mov_read_ftyp(atom);
-    case MKTAG('a', 'v', '1', 'C'):
-    case MKTAG('a', 'v', 'c', 'C'):
-    case MKTAG('g', 'l', 'b', 'l'):
-    case MKTAG('m', 'v', 'c', 'C'):
-    case MKTAG('h', 'v', 'c', 'C'):
-        return mov_read_glbl(atom);
-    case MKTAG('v', 'v', 'c', 'C'):
-        return mov_read_vvcc(atom);
-    case MKTAG('m', 'e', 't', 'a'):
-        return mov_read_meta(atom);
-    case MKTAG('i', 'l', 's', 't'):
-        return mov_read_ilst(atom);
-    case MKTAG('c', 'o', 'v', 'r'):
-        return m_inIlst ? mov_read_covr(atom) : 0;
-    case MKTAG('c', 'h', 'p', 'l'):
-        return mov_read_chpl(atom);
-    case MKTAG('t', 'r', 'e', 'f'):
-        return mov_read_default(atom);
-    case MKTAG('c', 'h', 'a', 'p'):
-        return mov_read_tref_chap(atom);
-    case MKTAG('t', 'f', 'd', 't'):
-        return mov_read_tfdt(atom);
-    case MKTAG('c', 'o', 'l', 'r'):
-    case MKTAG('m', 'd', 'c', 'v'):
-    case MKTAG('c', 'l', 'l', 'i'):
-    case MKTAG('C', 'o', 'L', 'L'):
-    case MKTAG('p', 'a', 's', 'p'):
-    case MKTAG('v', 'p', 'c', 'C'):
-        return mov_read_colour(atom);
-    case MKTAG('d', 'O', 'p', 's'):  // OpusSpecificBox
-    case MKTAG('p', 'c', 'm', 'C'):  // PCMConfigurationBox, ISO/IEC 23003-5
-        return mov_read_glbl(atom);
-    // srat (ISO/IEC 14496-12, 12.2.3): the sample rate of an audio sample entry of version 1, whose 16.16 field
-    // cannot hold a rate above 65535 Hz. It was not read, and PCM of 96 kHz in an MP4 was read as 48 kHz: the sound
-    // of every output played at half speed.
-    case MKTAG('s', 'r', 'a', 't'):
-    {
-        if (num_tracks < 1 || atom.size < 8)
-            return 0;
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-        get_be32();  // version and flags
-        const uint32_t rate = get_be32();
-        if (st->type == IOContextTrackType::AUDIO && rate > 0 && rate <= INT_MAX)
-            st->sample_rate = static_cast<int>(rate);
-        return 0;
-    }
-    case MKTAG('e', 'n', 'd', 'a'):  // QuickTime: the byte order of in24 and in32
-    {
-        if (num_tracks < 1 || atom.size < 2)
-            return 0;
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-        st->pcmBigEndian = get_be16() == 0;
-        return 0;
-    }
-    case MKTAG('h', 'd', 'l', 'r'):
-        return mov_read_hdlr(atom);
-    case MKTAG('m', 'd', 'a', 't'):
-        return mov_read_mdat(atom);
-    case MKTAG('m', 'd', 'h', 'd'):
-        return mov_read_mdhd(atom);
-    case MKTAG('m', 'o', 'o', 'f'):
-        return mov_read_moof(atom);
-    case MKTAG('m', 'o', 'o', 'v'):
-        return mov_read_moov(atom);
-    case MKTAG('m', 'v', 'h', 'd'):
-        return mov_read_mvhd(atom);
-    case MKTAG('s', 't', 'c', 'o'):
-        return mov_read_stco(atom);
-    case MKTAG('s', 't', 's', 'c'):
-        return mov_read_stsc(atom);
-    case MKTAG('s', 't', 's', 'd'):
-        return mov_read_stsd(atom);
-    case MKTAG('s', 't', 's', 's'):
-        return mov_read_stss(atom);
-    case MKTAG('s', 't', 's', 'z'):
-        return mov_read_stsz(atom);
-    case MKTAG('s', 't', 't', 's'):
-        return mov_read_stts(atom);
-    case MKTAG('t', 'k', 'h', 'd'):
-        return mov_read_tkhd(atom);
-    case MKTAG('t', 'f', 'h', 'd'):
-        return mov_read_tfhd(atom);
-    case MKTAG('t', 'r', 'a', 'k'):
-        return mov_read_trak(atom);
-    case MKTAG('t', 'r', 'e', 'x'):
-        return mov_read_trex(atom);
-    case MKTAG('t', 'r', 'k', 'n'):
-        return mov_read_trkn(atom);
-    case MKTAG('t', 'r', 'u', 'n'):
-        return mov_read_trun(atom);
-    case MKTAG('w', 'a', 'v', 'e'):
-        return mov_read_wave(atom);
-    case MKTAG('w', 'i', 'd', 'e'):
-        return mov_read_wide(atom);
-    default:
-        break;
-    }
-
-    // Apple QuickTime tags
-    if ((atom.type & 0xff) == 0xa9)
-        return mov_read_udta_string(atom);
-
-    return 0;
-}
-
-int MovDemuxer::mov_read_default(MOVAtom atom)
-{
-    int64_t total_size = 0;
-    MOVAtom a;
-    int err = 0;
-
-    a.offset = atom.offset;
-    if (atom.size < 0)
-        atom.size = LLONG_MAX;
-
-    while (total_size + 8 < atom.size && !m_isEOF && !err)
-    {
-        a.size = atom.size;
-        a.type = 0;
-        if (atom.size >= 8)
-        {
-            a.size = get_be32();
-            a.type = get_le32();
-        }
-        total_size += 8;
-        a.offset += 8;
-        if (a.size == 1)
-        {  // 64 bit extended size
-            a.size = get_be64() - 8;
-            a.offset += 8;
-            total_size += 8;
-        }
-        // A size of 0 is a box that runs to the end of the file (ISO/IEC 14496-12, 4.2). At the top level the
-        // parent's size is "unknown" (LLONG_MAX), so it ran to there instead: the walk read past the end of the file,
-        // the reader was left at its end and the demux stopped part way through the media, and that box's end, far
-        // past the file, counted as read, so the stopped mux said it was complete (#42). The same for a size that
-        // reaches past the end. Both end where the file ends now.
-        const int64_t toFileEnd = m_fileSize > 0 ? m_fileSize - m_processedBytes + 8 : LLONG_MAX;
-        if (a.size == 0)
-        {
-            a.size = (std::min)(atom.size - total_size + 8, toFileEnd);
-            if (a.size <= 8)
-                break;
-        }
-        else if (a.size > toFileEnd)
-        {
-            // A job opens a file more than once (its tracks are asked for, then read): the warning comes once a box
-            static std::set<std::pair<std::string, int64_t>> warned;
-            if (m_pastEndWarnings++ == 0 && !traceWarnings::silent &&
-                warned.emplace(m_fileName, m_processedBytes - 8).second)
-                LTRACE(LT_WARN, 2,
-                       "Warning: the MP4 box '" << std::string(reinterpret_cast<const char*>(&a.type), 4)
-                                                << "' at byte " << m_processedBytes - 8 << " says it is " << a.size
-                                                << " bytes long, " << a.size - toFileEnd
-                                                << " more than the file holds; it is read up to the end of the file.");
-            a.size = toFileEnd;
-        }
-        a.size -= 8;
-        if (a.size < 0)
-            break;
-        a.size = FFMIN(a.size, atom.size - total_size);
-
-        const int64_t start_pos = m_processedBytes;
-        err = ParseTableEntry(a);
-        const int64_t left = a.size - m_processedBytes + start_pos;
-
-        // A plain file is read up to its first mdat once its moov is known. A moov with an mvex box announces movie
-        // fragments, and those come AFTER the first mdat when the moov describes the first fragment itself (what an
-        // encoder writes for fragments without an empty moov): stopping there left every moof unread, and only the
-        // first fragment was muxed, 25 of 250 pictures. So with an mvex the walk goes on to the end of the file, as it
-        // does for a file whose moov describes no samples.
-        if ((!found_moof && m_mdat_pos && found_moov && trex_data.empty()) ||
-            (found_moof && m_processedBytes + left >= m_fileSize))
-        {
-            m_headerWalkEnd = start_pos + a.size;
-            return 0;
-        }
-
-        // A movie whose index (moov) follows its media data (mdat) had every byte of the media read just to step
-        // over it, and the mux then read it all again: minutes for a large file on a network drive (#718, #733,
-        // #779). A long step inside the file is a seek now. A short one, and one that would end past the end of
-        // the file, are read as before.
-        static constexpr int64_t SEEK_RATHER_THAN_READ = 4 * 1024 * 1024;
-        // A box whose parser read more than the box holds (a size written too small) left a negative rest, which
-        // the skip took as a huge unsigned count: it read to the end of the file, and every box after it, the
-        // later tracks included, was lost. The walk goes back to where the box says it ends.
-        if (left < 0)
-        {
-            if (m_overreadWarnings++ == 0)
-                LTRACE(LT_WARN, 2,
-                       "Warning: the MP4 box '" << std::string(reinterpret_cast<const char*>(&a.type), 4)
-                                                << "' at byte " << start_pos - 8 << " holds less than its contents; "
-                                                << "reading goes on where the box says it ends.");
-            if (m_memoryOnly)  // a compressed header: back to where the box ends, in memory
-            {
-                m_curPos -= m_processedBytes - (start_pos + a.size);
-                m_processedBytes = start_pos + a.size;
-            }
-            else
-                seekOnFreshReader(start_pos + a.size);
-        }
-        else if (left > SEEK_RATHER_THAN_READ && !m_memoryOnly && m_fileSize > 0 &&
-                 m_processedBytes + left < m_fileSize)
-            seekOnFreshReader(m_processedBytes + left);
-        else
-            skip_bytes(left);
-
-        a.offset += a.size;
-        total_size += a.size;
-    }
-
-    if (!err && total_size < atom.size && atom.size < 0x7ffff)
-        skip_bytes(atom.size - total_size);
-
-    return err;
+    size = track->codecPrivateSize();
+    return track->codecPrivate.data();
 }
 
 // The length of the first n bytes of s without a UTF-8 character at their end that lacks its last bytes: a string cut
@@ -2844,152 +3146,6 @@ static size_t wholeUtf8(const char* s, const size_t n)
     const auto lead = static_cast<uint8_t>(s[i - 1]);
     const int need = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
     return lead >= 0xC0 && need > follow ? i - 1 : n;
-}
-
-int MovDemuxer::mov_read_udta_string(MOVAtom atom)
-{
-    // A string is read whole up to 64 KB: 1023 bytes were kept, which cut a long title, in the middle of a character
-    // as often as not.
-    std::vector<char> str(65536);
-    char key[4]{0}, language[4]{0};
-    unsigned str_size;
-
-    if (itunes_metadata)
-    {
-        const unsigned data_size = get_be32();
-        const unsigned tag = get_le32();
-        if (tag == MKTAG('d', 'a', 't', 'a'))
-        {
-            get_be32();  // type
-            get_be32();  // unknown
-            str_size = data_size - 16;
-            atom.size -= 16;
-        }
-        else
-            return 0;
-    }
-    else
-    {
-        str_size = get_be16();  // string length
-        ff_mov_lang_to_iso639(get_be16(), language);
-        atom.size -= 4;
-    }
-    if (atom.size < 0)
-        return -1;
-
-    key[0] = static_cast<char>(atom.type >> 8);
-    key[1] = static_cast<char>(atom.type >> 16);
-    key[2] = static_cast<char>(atom.type >> 24);
-
-    const bool cut = str_size > str.size() - 1;
-    str_size = static_cast<unsigned>(FFMIN(FFMIN(static_cast<int64_t>(str.size() - 1), str_size), atom.size));
-    get_buffer(reinterpret_cast<uint8_t*>(str.data()), str_size);
-    str[cut ? wholeUtf8(str.data(), str_size) : str_size] = 0;
-    // The title of a track (trak/udta) is that track's name when its handler gave none, not the title of the file
-    if (m_inTrak)
-    {
-        if (num_tracks > 0 && strcmp(key, "nam") == 0 && str[0])
-            if (const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]); st->name.empty())
-            {
-                st->name = str.data();
-                diagReport::addName(st->name, "track name");
-            }
-        return 0;
-    }
-    metaData[key] = str.data();
-    diagReport::addName(metaData[key], strcmp(key, "nam") == 0 ? "title" : "tag");
-    return 0;
-}
-
-// A compressed movie header (QuickTime): cmov holds dcom, the method, and cmvd, the size of the header and the header
-// compressed. Only zlib was ever used. It was refused; the header is now unpacked and read from memory as an ordinary
-// moov, which leaves the file where the cmov box ends.
-int MovDemuxer::mov_read_cmov(MOVAtom atom)
-{
-    const int64_t end = m_processedBytes + atom.size;
-    uint32_t method = 0;
-    std::vector<uint8_t> packed;
-    uint32_t unpackedSize = 0;
-    while (m_processedBytes + 8 <= end)
-    {
-        const uint32_t size = get_be32();
-        const uint32_t type = get_le32();
-        if (size < 8 || m_processedBytes - 8 + size > end)
-            break;
-        if (type == MKTAG('d', 'c', 'o', 'm') && size >= 12)
-        {
-            method = get_le32();
-            skip_bytes(size - 12);
-        }
-        else if (type == MKTAG('c', 'm', 'v', 'd') && size >= 12)
-        {
-            unpackedSize = get_be32();
-            packed.resize(size - 12);
-            get_buffer(packed.data(), static_cast<unsigned>(packed.size()));
-        }
-        else
-            skip_bytes(size - 8);
-    }
-    skip_bytes(end - m_processedBytes);
-    if (method != MKTAG('z', 'l', 'i', 'b'))
-        THROW(ERR_MOV_PARSE,
-              "MP4/MOV error: the movie header is compressed with a method other than zlib, which "
-              "tsMuxeR cannot unpack")
-    if (unpackedSize < 8 || unpackedSize > (256u << 20))
-        THROW(ERR_MOV_PARSE, "MP4/MOV error: the compressed movie header gives a size of " << unpackedSize)
-    std::vector<uint8_t> moov(unpackedSize);
-    uLongf outLen = unpackedSize;
-    if (uncompress(moov.data(), &outLen, packed.data(), static_cast<uLong>(packed.size())) != Z_OK ||
-        outLen != unpackedSize)
-        THROW(ERR_MOV_PARSE, "MP4/MOV error: the compressed movie header could not be unpacked")
-    const uint32_t boxSize = static_cast<uint32_t>(moov[0]) << 24 | moov[1] << 16 | moov[2] << 8 | moov[3];
-    if (memcmp(moov.data() + 4, "moov", 4) != 0 || boxSize < 8 || boxSize > unpackedSize)
-        THROW(ERR_MOV_PARSE, "MP4/MOV error: the unpacked movie header is not a moov box")
-
-    // Read it from memory, with offsets counted from its start, then go back to the file where the cmov box ended
-    uint8_t* const savedCur = m_curPos;
-    uint8_t* const savedEnd = m_bufEnd;
-    const int64_t savedProcessed = m_processedBytes;
-    const bool savedEof = m_isEOF;
-    const int64_t savedFileSize = m_fileSize;
-    m_curPos = moov.data() + 8;
-    m_bufEnd = moov.data() + boxSize;
-    m_processedBytes = 8;
-    m_fileSize = (std::max)(m_fileSize, static_cast<int64_t>(boxSize));
-    m_memoryOnly = true;
-    MOVAtom inner;
-    inner.type = MKTAG('m', 'o', 'o', 'v');
-    inner.offset = 8;
-    inner.size = boxSize - 8;
-    const int rez = mov_read_default(inner);
-    m_memoryOnly = false;
-    m_curPos = savedCur;
-    m_bufEnd = savedEnd;
-    m_processedBytes = savedProcessed;
-    m_isEOF = savedEof;
-    m_fileSize = savedFileSize;
-    return rez;
-}
-
-int MovDemuxer::mov_read_wide(MOVAtom atom)
-{
-    if (atom.size < 8)
-        return 0;  // continue
-    if (get_be32() != 0)
-    {  // 0 sized mdat atom... use the 'wide' atom size
-        skip_bytes(atom.size - 4);
-        return 0;
-    }
-    atom.type = get_le32();
-    atom.offset += 8;
-    atom.size -= 8;
-    if (atom.type != MKTAG('m', 'd', 'a', 't'))
-    {
-        skip_bytes(atom.size);
-        return 0;
-    }
-    const int err = mov_read_mdat(atom);
-    return err;
 }
 
 // In a fragmented file every track run of every fragment is a chunk, and every mdat holds the runs of its fragment.
@@ -3017,182 +3173,85 @@ int MovDemuxer::fragmentChunkSize(const int64_t mdatPos, const int64_t offset, c
     return static_cast<int>(end - at);
 }
 
-// this atom contains actual media data
-int MovDemuxer::mov_read_mdat(MOVAtom atom)
+// Whether the samples of a fragment run are not checked against the end of the file: its size is not known, or
+// the boxes are read from an unpacked compressed header
+bool MovDemuxer::cutOffNotChecked() const { return m_memoryOnly || m_fileSize <= 0; }
+
+// A sample of a fragment run, from byte offset on, whose bytes run past the end of the file: the file is recorded
+// as cut off from it on, once per run (cutNoted is set)
+void MovDemuxer::runSampleCutOff(const MovTrack* sc, const int64_t offset, const unsigned sampleSize, bool& cutNoted)
 {
-    if (atom.size == 0)  // wrong one (MP4)
-        return 0;
-    if (m_mdat_pos == 0)
+    if (!cutNoted && offset + sampleSize > m_fileSize)
     {
-        m_mdat_pos = m_processedBytes;
-        m_mdat_size = atom.size;
+        // from the track's first sample: the decode times of a fragment count from its tfdt, which may be hours
+        recordCutOff(m_fileName, m_fileSize, sc,
+                     sc->unitsPerSecond > 0
+                         ? static_cast<double>(sc->fragDts.back() - sc->fragDts.front()) / sc->unitsPerSecond
+                         : 0,
+                     offset, static_cast<double>(m_partStartNs) / 1e9, m_fileIterator != nullptr);
+        MovDemuxer::cutOffFiles()[m_fileName].fragmented = true;
+        cutNoted = true;
     }
-    m_mdat_data.emplace_back(m_processedBytes, atom.size);
-    return 0;  // now go for moov
-}
-
-int MovDemuxer::mov_read_trun(MOVAtom atom)
-{
-    MOVFragment* frag = &fragment;
-    unsigned data_offset = 0;
-
-    if (frag->track_id <= 0 || frag->track_id > num_tracks)
-        return -1;
-    Track* st = tracks[frag->track_id - 1];
-    const auto sc = reinterpret_cast<MOVStreamContext*>(st);
-    if (sc->pseudo_stream_id + 1 != frag->stsd_id)
-        return 0;
-    const int version = get_byte();  // 1: the composition offsets are signed
-    const unsigned flags = get_be24();
-    const unsigned entries = get_be32();
-    if (flags & 0x001)
-        data_offset = get_be32();
-    if (flags & 0x004)
-        get_be32();  // first_sample_flags
-    // As for the tables (atomLeft): each sample takes 4 bytes per field the flags give it. A run whose samples have no
-    // field of their own is a count only, and 2^24 samples are far more than a fragment holds.
-    const int64_t sampleBytes =
-        4 * (((flags & 0x100) != 0) + ((flags & 0x200) != 0) + ((flags & 0x400) != 0) + ((flags & 0x800) != 0));
-    if (sampleBytes > 0 ? entries > atomLeft(atom) / sampleBytes : entries > (1u << 24))
-        return -1;
-    // A run that gives no data offset follows the data of the run before it in the track fragment; only the first
-    // run starts at the base. Every later run without an offset was read from the base again, so a fragment of two
-    // runs gave the samples of the first run twice and lost those of the second.
-    int64_t offset = (flags & 0x001) || frag->runs == 0 ? frag->base_data_offset + data_offset : frag->moof_offset;
-    frag->runs++;
-    // A track whose samples begin in a fragment with no tfdt starts at decode time 0, the sum of the durations before
-    // it (ISO/IEC 14496-12, 8.8.12). Such a track was not timed in fragmentStartDelays, so the lead of mov_read_moov
-    // stood: its whole edit list start, as the moov has no composition offsets. The sound and subtitles of such a
-    // file (MP4Box -frag) came 80 ms late for two B pictures.
-    if (sc->chunk_offsets.empty() && m_firstTfdt.find(frag->track_id) == m_firstTfdt.end())
-        m_firstTfdt[frag->track_id] = sc->fragNextDts;
-    sc->chunk_offsets.push_back(offset);
-    // ** A FRAGMENT CUT OFF. ** A fragmented file cut off inside the mdat of a fragment, as an interrupted download
-    // leaves it, was read up to its end and muxed with "Mux successful complete", the rest of the fragment's samples
-    // missing without a word (#64, the same in an ordinary MP4). The first sample of a run whose bytes run past the end
-    // of the file ends the job saying the file is cut off, from that sample on; what the file holds is read.
-    bool cutNoted = m_memoryOnly || m_fileSize <= 0;
-    for (size_t i = 0; i < entries; i++)
-    {
-        unsigned sample_size = frag->size;
-
-        const unsigned duration = flags & 0x100 ? get_be32() : frag->duration;  // sample_duration
-        sc->fragDts.push_back(sc->fragNextDts);
-        sc->fragDur.push_back(duration);
-        sc->fragNextDts += duration;
-        if (flags & 0x200)
-            sample_size = get_be32();
-        if (flags & 0x400)
-            get_be32();  // sample_flags
-        if (flags & 0x800)
-        {
-            sc->ctts_data.emplace_back();
-            sc->ctts_data[sc->ctts_count].count = 1;
-            sc->ctts_data[sc->ctts_count].duration = get_be32();
-            if (i == 0 && m_firstTfdt.find(frag->track_id) != m_firstTfdt.end() &&
-                m_firstCompositionOffset.find(frag->track_id) == m_firstCompositionOffset.end())
-                m_firstCompositionOffset[frag->track_id] =
-                    version == 0 ? static_cast<int64_t>(static_cast<uint32_t>(sc->ctts_data[sc->ctts_count].duration))
-                                 : static_cast<int64_t>(static_cast<int32_t>(
-                                       static_cast<uint32_t>(sc->ctts_data[sc->ctts_count].duration)));
-            sc->ctts_count++;
-        }
-
-        // assert(sample_duration % sc->time_rate == 0);
-        // The size of each sample, as stsz gives it for an ordinary file: the audio and text readers cut a chunk into
-        // its samples by it. A fragmented file's stsz is empty, so its AAC had no sizes to go by and was not read.
-        sc->m_index.push_back(sample_size);
-        if (!cutNoted && offset + sample_size > m_fileSize)
-        {
-            // from the track's first sample: the decode times of a fragment count from its tfdt, which may be hours
-            recordCutOff(
-                m_fileName, m_fileSize, sc,
-                sc->time_scale > 0 ? static_cast<double>(sc->fragDts.back() - sc->fragDts.front()) / sc->time_scale : 0,
-                offset, static_cast<double>(m_partStartNs) / 1e9, m_fileIterator != nullptr);
-            MovDemuxer::cutOffFiles()[m_fileName].fragmented = true;
-            cutNoted = true;
-        }
-        offset += sample_size;
-    }
-    frag->moof_offset = offset;
-    return 0;
-}
-
-int MovDemuxer::mov_read_trkn(MOVAtom atom)
-{
-    get_be32();  // type
-    get_be32();  // unknown
-    metaData["track"] = int32uToStr(get_be32());
-    return 0;
-}
-
-int MovDemuxer::mov_read_trex(MOVAtom atom)
-{
-    trex_data.emplace_back();
-    MOVTrackExt& trex = trex_data[trex_data.size() - 1];
-    get_byte();  // version
-    get_be24();  // flags
-    trex.track_id = static_cast<int>(get_be32());
-    trex.stsd_id = get_be32();
-    trex.duration = get_be32();
-    trex.size = get_be32();
-    trex.flags = get_be32();
-    return 0;
-}
-
-int MovDemuxer::mov_read_trak(MOVAtom atom)
-{
-    // Check before allocating. The other order leaked the context every time the limit was hit,
-    // and said less than the Matroska path does about what went wrong.
-    if (num_tracks >= MAX_STREAMS)
-        THROW(ERR_SOURCE, "Too many tracks. Max supported tracks count: " << MAX_STREAMS)
-    const auto sc = new MOVStreamContext();
-    Track* st = tracks[num_tracks] = sc;
-    num_tracks++;
-    st->type = IOContextTrackType::DATA;
-    sc->ffindex = num_tracks;  // st->index;
-    m_inTrak = true;
-    const int result = mov_read_default(atom);
-    m_inTrak = false;
-    // Every subtitle time of a text track is a count of its media header's time scale, so a text track whose scale
-    // is 0, or that has no media header, cannot be timed. It refused the whole file, even when the track was left
-    // out of the mux and when the file was only listed, and the arm64 build, where a division by 0 does not stop
-    // the program, read such files. The track is left out now, on every build, and the other tracks are read as
-    // usual. Checked once the whole track is read, as the boxes inside it may come in any order.
-    if (st->type == IOContextTrackType::SUBTITLE && sc->time_scale == 0 && sc->parsed_priv_data)
-    {
-        LTRACE(LT_WARN, 2,
-               "Warning: text track #" << sc->ffindex
-                                       << " has no time scale in its media header (mdhd), so its subtitles cannot "
-                                          "be timed. The track is left out.");
-        delete sc->parsed_priv_data;
-        sc->parsed_priv_data = nullptr;
-        st->type = IOContextTrackType::DATA;
-        sc->leftOut = "it is a text track with no time scale in its media header, so its subtitles cannot be timed";
-    }
-    return result;
 }
 
 // tfdt: where the track fragment starts on its track's timeline, in the track's time scale. Only the first of each
 // track is kept: it is where the track starts.
-int MovDemuxer::mov_read_tfdt(MOVAtom atom)
+int MovDemuxer::readTfdt(BoxHeader atom)
 {
     if (atom.size < 8)
         return 0;
-    const int version = get_byte();
-    get_be24();  // flags
+    const int version = readByte();
+    readBE24();  // flags
     if (version == 1 && atom.size < 12)
         return 0;
     const int64_t baseMediaDecodeTime =
-        version == 1 ? static_cast<int64_t>(get_be64()) : static_cast<int64_t>(get_be32());
+        version == 1 ? static_cast<int64_t>(readBE64()) : static_cast<int64_t>(readBE32());
+    // A decode time past 2^62 units or 2^62 ns (146 years), or more than 100 days from the end of the track's fragment
+    // samples before it, belongs to no recording, and its times ran past 64 bits further on in the mux. It is not used:
+    // the track goes on from the samples before it, from 0 in its first fragment.
+    if (fragment.track_id > 0 && fragment.track_id <= num_tracks)
+    {
+        const auto sc = reinterpret_cast<MovTrack*>(tracks[fragment.track_id - 1]);
+        static constexpr int64_t LIMIT = int64_t{1} << 62;
+        bool far = baseMediaDecodeTime < 0 || baseMediaDecodeTime > LIMIT ||
+                   ticksToNs(baseMediaDecodeTime, sc->unitsPerSecond) > LIMIT;
+        if (!far && !sc->fragDur.empty() && sc->unitsPerSecond > 0)
+        {
+            const auto t = static_cast<uint64_t>(baseMediaDecodeTime);
+            const auto next = static_cast<uint64_t>(sc->fragNextDts);
+            const uint64_t gap = baseMediaDecodeTime >= sc->fragNextDts ? t - next : next - t;
+            far = gap > uint64_t{100} * 86400 * sc->unitsPerSecond;
+        }
+        if (far)
+        {
+            static std::mutex farMtx;
+            static std::set<std::string> farWarned;  // a job opens a file more than once
+            const std::lock_guard<std::mutex> lock(farMtx);
+            if (!traceWarnings::silent && farWarned.insert(m_fileName + "|" + std::to_string(fragment.track_id)).second)
+                LTRACE(LT_WARN, 2,
+                       "Warning: a fragment of track " << fragment.track_id << " of " << m_fileName
+                                                       << " gives a start time far from the rest of the track. It "
+                                                          "is ignored.");
+            return 0;
+        }
+    }
     // A track whose samples begin in the moov (a file whose moov describes its first fragment) starts there, as an
     // ordinary file does; its first tfdt is that of its second fragment.
     if (fragment.track_id > 0 && fragment.track_id <= num_tracks &&
         m_firstTfdt.find(fragment.track_id) == m_firstTfdt.end() &&
-        reinterpret_cast<MOVStreamContext*>(tracks[fragment.track_id - 1])->chunk_offsets.empty())
+        reinterpret_cast<MovTrack*>(tracks[fragment.track_id - 1])->chunkStarts.empty())
         m_firstTfdt[fragment.track_id] = baseMediaDecodeTime;
     if (fragment.track_id > 0 && fragment.track_id <= num_tracks)
-        reinterpret_cast<MOVStreamContext*>(tracks[fragment.track_id - 1])->fragNextDts = baseMediaDecodeTime;
+    {
+        const auto sc = reinterpret_cast<MovTrack*>(tracks[fragment.track_id - 1]);
+        // a decode time ahead of the samples before it by more than a sample and a half: a fragment of the track is
+        // missing (fragmentHoles); less is what a writer that guesses the length of a fragment's last sample leaves.
+        // Text is left as it is: its writers let a sample run past the next tfdt.
+        if ((sc->kind == IOContextTrackType::VIDEO || sc->kind == IOContextTrackType::AUDIO) && !sc->fragDur.empty() &&
+            sc->fragDur.back() > 0 && 2 * (baseMediaDecodeTime - sc->fragNextDts) > 3 * sc->fragDur.back())
+            sc->fragHoles.emplace_back(sc->fragRunFirst.size(), baseMediaDecodeTime - sc->fragNextDts);
+        sc->fragNextDts = baseMediaDecodeTime;
+    }
     return 0;
 }
 
@@ -3205,35 +3264,62 @@ int MovDemuxer::mov_read_tfdt(MOVAtom atom)
 void MovDemuxer::fragmentStartDelays()
 {
     // That start already takes the whole video edit list start off a video track whose samples begin in fragments,
-    // so the pre-roll of a cut file is counted there. The lead of mov_read_moov counted it again: its moov holds no
+    // so the pre-roll of a cut file is counted there. The lead of readMoov counted it again: its moov holds no
     // samples, so the first composition offset was taken as 0 and the whole edit list start became the lead. The
     // sound of such a file (an MP4 written with an empty moov after its first fragment) came late by that much, 83 ms
     // for two B pictures, and a cut one by the pre-roll on top. Such a track has no lead.
     if (m_videoLeadTrack > 0 && m_firstTfdt.find(m_videoLeadTrack) != m_firstTfdt.end())
         m_videoLeadNs = 0;
+    std::map<int32_t, int64_t> starts;
     for (const auto& [track, tfdt] : m_firstTfdt)
     {
         if (track <= 0 || track > num_tracks)
             continue;
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[track - 1]);
-        if (st->time_scale == 0)
+        const auto st = reinterpret_cast<MovTrack*>(tracks[track - 1]);
+        if (st->unitsPerSecond == 0)
             continue;
         int64_t start = tfdt;
         if (const auto ct = m_firstCompositionOffset.find(track); ct != m_firstCompositionOffset.end())
             start += ct->second;
         if (const auto mt = m_videoMediaTime.find(track); mt != m_videoMediaTime.end())
             start -= mt->second;
-        m_trackStartNs[track] += ticksToNs(start, st->time_scale);
+        starts[track] = ticksToNs(start, st->unitsPerSecond);
+    }
+    // A track that starts more than 100 days from the video (with no video, from the earliest track) belongs to no
+    // recording, and the delay between them ran past 64 bits further on in the mux: it is taken to start with the
+    // video. A recording timed by the clock has every track there.
+    static constexpr int64_t FAR_NS = 100LL * 86400 * 1000000000;
+    int64_t ref = INT64_MAX;
+    for (int i = 0; i < num_tracks && ref == INT64_MAX; i++)
+        if (const auto it = starts.find(i + 1); it != starts.end() && tracks[i]->kind == IOContextTrackType::VIDEO)
+            ref = it->second;
+    if (ref == INT64_MAX)
+        for (const auto& entry : starts) ref = (std::min)(ref, entry.second);
+    for (const auto& [track, ns] : starts)
+    {
+        const bool far = ns - ref > FAR_NS || ref - ns > FAR_NS;
+        if (far)
+        {
+            static std::mutex farMtx;
+            static std::set<std::string> farWarned;  // a job opens a file more than once
+            const std::lock_guard<std::mutex> lock(farMtx);
+            if (!traceWarnings::silent && farWarned.insert(m_fileName + "|" + std::to_string(track)).second)
+                LTRACE(LT_WARN, 2,
+                       "Warning: track " << track << " of " << m_fileName
+                                         << " starts more than 100 days away from the other tracks. It is taken to "
+                                            "start with them.");
+        }
+        m_trackStartNs[track] += far ? ref : ns;
     }
     m_firstTfdt.clear();
     m_firstCompositionOffset.clear();
 }
 
 // The durations of a track's first samples, at most n: those of its table of times, then those of its fragments
-static std::vector<int64_t> firstDurations(const MOVStreamContext* st, const size_t n)
+static std::vector<int64_t> firstDurations(const MovTrack* st, const size_t n)
 {
     std::vector<int64_t> d;
-    for (const auto& e : st->stts_data)
+    for (const auto& e : st->durationRuns)
         for (uint32_t i = 0; i < e.count && d.size() < n; ++i) d.push_back(e.duration);
     for (size_t i = 0; i < st->fragDur.size() && d.size() < n; ++i) d.push_back(st->fragDur[i]);
     return d;
@@ -3241,7 +3327,7 @@ static std::vector<int64_t> firstDurations(const MOVStreamContext* st, const siz
 
 // The length most of a track's samples have, from its first ones, the first and the last left out (the first may
 // hold a start offset, the last is often only what was left); 0 when there are too few to tell
-static int64_t usualDuration(const MOVStreamContext* st)
+static int64_t usualDuration(const MovTrack* st)
 {
     const std::vector<int64_t> d = firstDurations(st, 64);
     std::map<int64_t, int> counts;
@@ -3269,15 +3355,15 @@ void MovDemuxer::longFirstSamples()
 {
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        if (st->hasEditList || st->time_scale == 0 ||
-            (st->type != IOContextTrackType::AUDIO && st->type != IOContextTrackType::VIDEO))
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->hasEditList || st->unitsPerSecond == 0 ||
+            (st->kind != IOContextTrackType::AUDIO && st->kind != IOContextTrackType::VIDEO))
             continue;
         const std::vector<int64_t> d = firstDurations(st, 2);
         const int64_t usual = d.size() > 1 && d[1] > 0 ? d[1] : usualDuration(st);
         if (d.empty() || usual <= 0 || d[0] <= usual)
             continue;
-        m_trackStartNs[i + 1] += ticksToNs(d[0] - usual, st->time_scale);
+        m_trackStartNs[i + 1] += ticksToNs(d[0] - usual, st->unitsPerSecond);
     }
 }
 
@@ -3287,14 +3373,14 @@ void MovDemuxer::aacWithoutConfig()
 {
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        auto* audio = dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data);
-        if (!audio || !audio->isAAC || audio->hasConfig() || st->time_scale == 0 || st->sample_rate <= 0)
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        auto* audio = dynamic_cast<MovParsedAudioTrackData*>(st->converter.get());
+        if (!audio || !audio->isAAC || audio->hasConfig() || st->unitsPerSecond == 0 || st->samplesPerSecond <= 0)
             continue;
         const int64_t usual = usualDuration(st);
         if (usual <= 0)
             continue;
-        const int64_t samples = usual * st->sample_rate / st->time_scale;
+        const int64_t samples = usual * st->samplesPerSecond / st->unitsPerSecond;
         if (audio->setFrameSamplesWithoutConfig(samples))
             continue;
         static std::mutex warnMtx;
@@ -3315,7 +3401,7 @@ int64_t MovDemuxer::trackStartFromVideoNs(const int32_t pid) const
 {
     int64_t videoStart = 0;
     for (int i = 0; i < num_tracks; i++)
-        if (tracks[i]->type == IOContextTrackType::VIDEO)
+        if (tracks[i]->kind == IOContextTrackType::VIDEO)
         {
             if (const auto it = m_trackStartNs.find(i + 1); it != m_trackStartNs.end())
                 videoStart = it->second;
@@ -3323,102 +3409,6 @@ int64_t MovDemuxer::trackStartFromVideoNs(const int32_t pid) const
         }
     const auto it = m_trackStartNs.find(pid);
     return (it != m_trackStartNs.end() ? it->second : 0) - videoStart;
-}
-
-int MovDemuxer::mov_read_tfhd(MOVAtom atom)
-{
-    MOVFragment* frag = &fragment;
-    const MOVTrackExt* trex = nullptr;
-
-    get_byte();  // version
-    const int flags = get_be24();
-
-    // The header names its track by the track_ID of the track's tkhd, which need not be the track's place in the file:
-    // the one audio track of a fragmented file is often track 2 or 101. It was taken as the place, so such a file
-    // could not even be listed. The place is looked up; trex names the track by its track_ID as well.
-    const int fileTrackId = static_cast<int>(get_be32());
-    int track_id = 0;
-    for (int i = 0; i < num_tracks && track_id == 0; ++i)
-        if (reinterpret_cast<MOVStreamContext*>(tracks[i])->trackId == static_cast<uint32_t>(fileTrackId))
-            track_id = i + 1;
-    if (track_id == 0 && fileTrackId > 0 && fileTrackId <= num_tracks &&
-        reinterpret_cast<MOVStreamContext*>(tracks[fileTrackId - 1])->trackId == 0)
-        track_id = fileTrackId;  // a track without a tkhd track_ID: its place, as before
-    if (track_id == 0)
-        return -1;
-    frag->track_id = track_id;
-    frag->runs = 0;
-    for (const auto& i : trex_data)
-        if (i.track_id == fileTrackId)
-        {
-            trex = &i;
-            break;
-        }
-    if (!trex)
-        THROW(ERR_SOURCE, "could not find corresponding trex")
-
-    // Where this track fragment's data offsets count from: the offset the header gives, else the start of the moof
-    // when the header says so (default-base-is-moof, which CMAF and DASH fragments use), else the end of the data of
-    // the track fragment before it, which mov_read_trun leaves in moof_offset. That last value used to be taken in
-    // the second case as well, so the second track of such a fragment was read from the wrong place: its offsets
-    // counted from the end of the first track's data instead of from the moof.
-    if (flags & 0x01)
-        frag->base_data_offset = get_be64();
-    else if (flags & 0x020000)
-        frag->base_data_offset = frag->moof_start;
-    else
-        frag->base_data_offset = frag->moof_offset;
-    if (flags & 0x02)
-        frag->stsd_id = get_be32();
-    else
-        frag->stsd_id = trex->stsd_id;
-
-    frag->duration = flags & 0x08 ? get_be32() : trex->duration;
-    frag->size = flags & 0x10 ? get_be32() : trex->size;
-    frag->flags = flags & 0x20 ? get_be32() : trex->flags;
-    return 0;
-}
-
-int MovDemuxer::mov_read_tkhd(MOVAtom atom)
-{
-    if (num_tracks < 1 || atom.size < 24)
-        return 0;
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    const int version = get_byte();
-    get_be24();  // flags
-    if (version == 1)
-    {
-        get_be64();  // creation time
-        get_be64();  // modification time
-    }
-    else
-    {
-        get_be32();
-        get_be32();
-    }
-    st->trackId = get_be32();
-    skip_bytes(atom.size - (m_processedBytes - atom.offset));
-    return 0;
-}
-
-int MovDemuxer::mov_read_ctts(MOVAtom atom)
-{
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    get_byte();  // version
-    get_be24();  // flags
-    const unsigned entries = get_be32();
-    if (entries > atomLeft(atom) / 8)
-        return -1;
-    st->ctts_data.resize(entries);
-    st->ctts_data.shrink_to_fit();
-    st->ctts_count = 0;
-    for (unsigned i = 0; i < entries; i++)
-    {
-        st->ctts_data[i].count = get_be32();
-        st->ctts_data[i].duration = get_be32();
-        // st->time_rate= av_gcd(st->time_rate, abs(st->ctts_data[i].duration));
-    }
-    return 0;
 }
 
 // A track's frame rate from its whole table of sample durations: the average over every sample but the last, whose
@@ -3429,10 +3419,11 @@ int MovDemuxer::mov_read_ctts(MOVAtom atom)
 // The NEAREST standard rate is taken. The first one within 0.1 % used to win, and 24 lies exactly 0.1 % above 23.976
 // (30 above 29.97, and so on), so a true 24 fps track came out as 23.976 or 24 by the rounding of the average alone:
 // 0.1 % slower, 3.6 s an hour behind the sound, at the usual time scales 12288 and 90000.
-static double fpsFromStts(const std::vector<MOVStts>& stts, const int64_t timeScale)
+// pauseClosed: a pause of the picture and its sound is taken out of the times.
+static double fpsFromStts(const std::vector<TimeRun>& stts, const int64_t timeScale, const bool pauseClosed = false)
 {
     uint64_t total = 0;
-    for (const MOVStts& e : stts) total += e.count;
+    for (const TimeRun& e : stts) total += e.count;
     uint64_t samples = 0;
     double ticks = 0.0;
     for (size_t i = 0; i < stts.size(); ++i)
@@ -3459,20 +3450,39 @@ static double fpsFromStts(const std::vector<MOVStts>& stts, const int64_t timeSc
                 nearest = r;
         return std::fabs(rate - nearest) <= nearest * 0.001 ? nearest : 0.0;
     };
-    if (const double standard = snap(average); standard > 0)
-        return standard;
-    // Not one rate on average, as with one picture held for 2 s in a 25 fps file: the average, 20.83, retimed every
-    // picture, and the pictures drifted from the sound by up to 1.9 s. The duration most pictures have gives the rate
-    // when it is a standard one; the pictures of other lengths are warned about (MovDemuxer::pictureLengths). Only
-    // when the others are LONGER (stills, pauses): with a burst of shorter pictures, 100 at 50 fps in a 25 fps file,
-    // the common rate put every picture after the burst 2 s late, to the end of the file; the average, as
-    // 2.20.0 took it, keeps the end in place.
     std::map<int64_t, uint64_t> byDuration;
     for (size_t i = 0; i < stts.size(); ++i)
         if (stts[i].duration > 0 && (i + 1 < stts.size() || stts[i].count > 1))  // the last picture alone left out
             byDuration[stts[i].duration] += stts[i].count;
     const auto mostCommon = std::max_element(byDuration.begin(), byDuration.end(),
                                              [](const auto& a, const auto& b) { return a.second < b.second; });
+    if (const double standard = snap(average); standard > 0)
+    {
+        if (!pauseClosed)
+            return standard;
+        // A second pause that is not told leaves its length in the average, which can then be another standard rate: 25
+        // fps with 2.5 s of it in a minute is 24 on average. Without the pictures held ten times as long as most and
+        // longer, it is the rate of the others. Not where no pause is closed: long pictures beside sound that runs on
+        // put the picture ahead of it by all their length then, and the average keeps the end in place.
+        double steadyTicks = 0.0;
+        uint64_t steadySamples = 0;
+        for (const auto& [duration, count] : byDuration)
+            if (duration < 10 * mostCommon->first)
+            {
+                steadySamples += count;
+                steadyTicks += static_cast<double>(duration) * static_cast<double>(count);
+            }
+        const double steady =
+            steadyTicks > 0.0 ? snap(static_cast<double>(timeScale) * static_cast<double>(steadySamples) / steadyTicks)
+                              : 0.0;
+        return steady > 0 && std::fabs(steady - standard) > standard * 0.01 ? steady : standard;
+    }
+    // Not one rate on average, as with one picture held for 2 s in a 25 fps file: the average, 20.83, retimed every
+    // picture, and the pictures drifted from the sound by up to 1.9 s. The duration most pictures have gives the rate
+    // when it is a standard one; the pictures of other lengths are warned about (MovDemuxer::pictureLengths). Only
+    // when the others are LONGER (stills, pauses): with a burst of shorter pictures, 100 at 50 fps in a 25 fps file,
+    // the common rate put every picture after the burst 2 s late, to the end of the file; the average, as
+    // 2.20.0 took it, keeps the end in place.
     if (mostCommon != byDuration.end() && mostCommon->second * 2 > total && mostCommon == byDuration.begin())
         if (const double standard = snap(static_cast<double>(timeScale) / static_cast<double>(mostCommon->first));
             standard > 0)
@@ -3480,25 +3490,36 @@ static double fpsFromStts(const std::vector<MOVStts>& stts, const int64_t timeSc
     return average;
 }
 
-int MovDemuxer::mov_read_stts(MOVAtom atom)
+// The rate the track is muxed at when the meta line gives no fps=, from its time-to-sample runs and its time scale
+// as known when they are read
+static void setRateFromRuns(MovTrack* st) { st->fps = fpsFromStts(st->durationRuns, st->unitsPerSecond); }
+
+// The runs of sample lengths with the samples of a hole (pictureHoles) at the length of the pictures around it
+static std::vector<TimeRun> evenedRuns(const std::vector<TimeRun>& runs, const std::map<size_t, int64_t>& samples)
 {
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    get_byte();  // version
-    get_be24();  // flags
-    const unsigned entries = get_be32();
-    if (entries > atomLeft(atom) / 8)
-        return -1;
-    st->stts_data.resize(entries);
-    for (unsigned i = 0; i < entries; i++)
+    std::vector<TimeRun> evened;
+    const auto put = [&](const uint32_t count, const int64_t duration)
     {
-        st->stts_data[i].count = get_be32();
-        st->stts_data[i].duration = get_be32();
+        if (!evened.empty() && evened.back().duration == duration)
+            evened.back().count += count;
+        else
+            evened.push_back({count, duration});
+    };
+    size_t sample = 0;
+    for (const auto& e : runs)
+    {
+        const auto in = samples.lower_bound(sample);
+        if (in == samples.end() || in->first >= sample + e.count)
+            put(e.count, e.duration);
+        else
+            for (uint32_t k = 0; k < e.count; ++k)
+            {
+                const auto c = samples.find(sample + k);
+                put(1, c != samples.end() ? c->second : e.duration);
+            }
+        sample += e.count;
     }
-    // The rate the track is muxed at when the meta line gives no fps=. It used to be the FIRST entry alone, which is
-    // not the rate wherever the durations alternate: the first entry of a 90 kHz 23.976 track gave 23.9808 or
-    // 23.9744, and a 29.97 track at 16000 gave 30.303, and every picture was retimed by it, 80 s over two hours.
-    st->fps = fpsFromStts(st->stts_data, st->time_scale);
-    return 0;
+    return evened;
 }
 
 // ** VIDEO IS TIMED AT ONE RATE. ** A picture much longer than one frame time, a still or a pause, is shown for one
@@ -3514,10 +3535,10 @@ void MovDemuxer::pictureLengths()
     static std::set<std::string> warned;
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        if (st->type != IOContextTrackType::VIDEO || st->time_scale == 0)
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::VIDEO || st->unitsPerSecond == 0 || m_lengthsWait.count(i) != 0)
             continue;
-        std::vector<MOVStts> runs = st->stts_data;
+        std::vector<TimeRun> runs = st->durationRuns;
         if (runs.empty())
         {
             for (const int64_t d : st->fragDur)
@@ -3526,10 +3547,14 @@ void MovDemuxer::pictureLengths()
                 else
                     runs.push_back({1, d});
             if (st->fps == 0)
-                st->fps = fpsFromStts(runs, st->time_scale);
+                st->fps = fpsFromStts(runs, st->unitsPerSecond);
         }
         if (st->fps <= 0)
             continue;
+        // a hole the reader keeps, or says it cannot (pictureHoles), is not said here: its samples count at the length
+        // of the pictures around it
+        if (const auto hole = m_holeSamples.find(i); hole != m_holeSamples.end())
+            runs = evenedRuns(runs, hole->second);
         uint64_t total = 0;
         for (const auto& e : runs) total += e.count;
         int64_t longest = 0, shortest = INT64_MAX;
@@ -3548,10 +3573,11 @@ void MovDemuxer::pictureLengths()
             }
             first += e.count;
         }
-        const double frameTicks = static_cast<double>(st->time_scale) / st->fps;
+        const double frameTicks = static_cast<double>(st->unitsPerSecond) / st->fps;
         if (shortest == INT64_MAX ||
             (static_cast<double>(longest) <= 1.25 * frameTicks && static_cast<double>(shortest) >= 0.8 * frameTicks))
             continue;
+        m_saidLengths.insert(i + 1);
         {
             const std::lock_guard<std::mutex> lock(warnedMtx);
             if (traceWarnings::silent || !warned.insert(m_fileName + "|" + std::to_string(i + 1)).second)
@@ -3561,11 +3587,12 @@ void MovDemuxer::pictureLengths()
         // file of 60 fps that drops to 30 fps halfway came out 5 s short, with only "does not keep in step" said.
         double mediaTicks = 0;
         for (const auto& e : runs) mediaTicks += static_cast<double>(e.count) * static_cast<double>(e.duration);
-        const double drift = (static_cast<double>(total) * frameTicks - mediaTicks) / st->time_scale;
+        const double drift = (static_cast<double>(total) * frameTicks - mediaTicks) / st->unitsPerSecond;
         LTRACE(LT_WARN, 2,
                "Warning: video track " << i + 1 << " of " << m_fileName << " has pictures of different lengths, from "
-                                       << shortest * 1000 / st->time_scale << " to " << longest * 1000 / st->time_scale
-                                       << " ms. Its pictures are timed at " << doubleToStr(st->fps, 3)
+                                       << shortest * 1000 / st->unitsPerSecond << " to "
+                                       << longest * 1000 / st->unitsPerSecond << " ms. Its pictures are timed at "
+                                       << doubleToStr(st->fps, 3)
                                        << " fps, so where their lengths differ from that, the video does not keep in "
                                           "step with the sound: by its end it is "
                                        << doubleToStr(std::fabs(drift), 1) << " s "
@@ -3573,87 +3600,1061 @@ void MovDemuxer::pictureLengths()
     }
 }
 
-int MovDemuxer::mov_read_stsz(MOVAtom atom)
+void MovDemuxer::keepSourceTimes(const int pid)
 {
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    get_byte();  // version
-    get_be24();  // flags
-    st->sample_size = get_be32();
-    const unsigned int entries = get_be32();
-    if (st->sample_size)
-        return 0;
-    if (entries > atomLeft(atom) / 4)
-        return -1;
-    for (size_t i = 0; i < entries; i++) st->m_index.push_back(get_be32());
-    return 0;
+    if (m_sourceTimes.count(pid) != 0)
+        return;
+    AbstractDemuxer::keepSourceTimes(pid);
+    noteTableTimes(pid);
 }
 
-int MovDemuxer::mov_read_stss(MOVAtom atom)
+// The times the tables of the open file give the pictures of a track, for a scan
+void MovDemuxer::noteTableTimes(const int pid)
 {
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    get_byte();  // version
-    get_be24();  // flags
-
-    const unsigned int entries = get_be32();
-    if (st->sample_size)
-        return 0;
-    if (entries > atomLeft(atom) / 4)
-        return -1;
-    for (size_t i = 0; i < entries; i++) st->keyframes.push_back(get_be32());
-    return 0;
-}
-
-int MovDemuxer::mov_read_extradata(MOVAtom atom)
-{
-    if (num_tracks < 1)  // will happen with jp2 files
-        return 0;
-    Track* st = tracks[num_tracks - 1];
-
-    // ISO 14496-12: use extended (16-byte) box header when the total box size
-    // (header + payload) exceeds what the compact 4-byte size field can hold.
-    const bool useExtendedSize = (static_cast<uint64_t>(atom.size) + 8 > UINT32_MAX);
-    const int headerSize = useExtendedSize ? 16 : 8;
-
-    const int64_t newSize = st->codec_priv_size + atom.size + headerSize;
-    if (newSize > INT_MAX || atom.size < 0)
-        return -1;
-
-    const int64_t oldSize = st->codec_priv_size;
-    const auto tmp = new uint8_t[static_cast<size_t>(oldSize)];
-    if (oldSize > 0)
-        memcpy(tmp, st->codec_priv, static_cast<size_t>(oldSize));
-    delete[] st->codec_priv;
-    st->codec_priv = new uint8_t[static_cast<size_t>(newSize)];
-    memcpy(st->codec_priv, tmp, static_cast<size_t>(oldSize));
-    delete[] tmp;
-    uint8_t* buf = st->codec_priv + oldSize;
-
-    if (useExtendedSize)
+    if (pid < 1 || pid > num_tracks)
+        return;
+    const auto st = reinterpret_cast<MovTrack*>(tracks[pid - 1]);
+    if (st->kind != IOContextTrackType::VIDEO || st->unitsPerSecond == 0)
+        return;
+    const auto timeScale = static_cast<int64_t>(st->unitsPerSecond);
+    const int64_t tick = (std::max)(ticksToNs(1, timeScale), int64_t{1});
+    const size_t total = st->sampleSizes.size();
+    size_t run = 0;
+    uint32_t inRun = 0;
+    const auto offset = [&]() -> int64_t
     {
-        // Extended size box: [size=1][type][64-bit extended size][data]
-        AV_WB32(buf, 1);
-        AV_WB32(buf + 4, my_htonl(atom.type));
-        AV_WB64(buf + 8, static_cast<uint64_t>(atom.size) + 16);
+        while (run < st->offsetRuns.size() && inRun >= st->offsetRuns[run].count)
+        {
+            ++run;
+            inRun = 0;
+        }
+        if (run >= st->offsetRuns.size())
+            return 0;
+        ++inRun;
+        return static_cast<int32_t>(static_cast<uint32_t>(st->offsetRuns[run].duration));
+    };
+    int64_t time = 0;
+    size_t given = 0;
+    for (const auto& e : st->durationRuns)
+        for (uint32_t k = 0; k < e.count && given < total; ++k, ++given)
+        {
+            noteSourceTime(pid, ticksToNs(time + offset(), timeScale), tick, m_joinPart);
+            time += e.duration;
+        }
+    for (size_t k = 0; k < st->fragDts.size() && given < total; ++k, ++given)
+        noteSourceTime(pid, ticksToNs(st->fragDts[k] + st->fragCto[k], timeScale), tick, m_joinPart);
+}
+
+// ** A HOLE IN THE SOURCE'S PICTURE TIMES. ** Where a recorder left out pictures, the times of an H.264, HEVC or VVC
+// track step on by the pictures left out, and its reader, which counts its pictures, closed the hole: every picture
+// after it came early against the sound by what was left out, to the end, with only the warning of pictures of
+// different lengths. The samples around such a hole are marked for the reader as around a lost fragment, as a clean
+// hole, and it goes on at the time of the track from the first picture after it (MPEGStreamReader::keepHole), or, for
+// an uneven stretch, says how far it stands from it (PictureHoles). The rate of the track and the warning of pictures
+// of different lengths leave the samples of a clean hole out. In one plain file, not a fragmented one or a join.
+void MovDemuxer::pictureHoles()
+{
+    for (const auto& kept : m_sourceTimes) noteTableTimes(kept.first);
+    findHoles(nullptr);
+}
+
+// ** HOW LONG A FRAME OF A SOUND TRACK'S CODEC IS **, in ns; 0 where that cannot be told. Its size may be one of a few
+// (1024 or 2048 samples of AAC). By the mean of the whole track, short clips with pauses as long as they are looked
+// like frames twice as long. So the samples are taken 32 in a row, and the size that the lengths of most of these rows
+// give is taken, if a fifth of them do, else by rows of 128 and of 512. A row with a pause in it is too long, and where
+// late sound is caught up rows are too short, but not most of them. A row ends where a group written with one time
+// ends, and the shortest, of 8 samples or more, after a second: 32 frames of 8 kHz are 4 s, longer than many a clip.
+double MovDemuxer::frameOf(const MovTrack* st, const std::vector<SoundPauses::Run>& runs, const int64_t timeScale)
+{
+    if (st->samplesPerSecond <= 0)
+        return 0;
+    const auto sizeOf = [st, timeScale](const double ticks, const double samples)
+    {
+        const double mean = ticks * 1e9 / static_cast<double>(timeScale) / samples;
+        double best = 0;
+        for (const int size : st->frameSizes)
+            if (const double frame = size * 1e9 / st->samplesPerSecond; mean > frame * .9 && mean < frame * 1.25)
+                best = frame;
+        return best;
+    };
+    for (const int64_t row : {32, 128, 512})
+    {
+        std::map<double, int64_t> votes;
+        int64_t rows = 0;
+        int64_t taken = 0;
+        double length = 0;
+        for (const auto& run : runs)
+        {
+            const auto step = static_cast<double>(run.length);
+            if (run.length <= 0)  // in a group: its last sample has the length of all of it
+                taken += run.count;
+            for (int64_t left = run.length > 0 ? run.count : 0; left > 0;)
+            {
+                int64_t part = (std::max)(row - taken, int64_t{1});
+                if (row == 32 && length < static_cast<double>(timeScale))
+                {
+                    const double second = std::ceil((static_cast<double>(timeScale) - length) / step);
+                    if (second < static_cast<double>(part))
+                        part = (std::max)(static_cast<int64_t>(second), (std::min)(part, 8 - taken));
+                }
+                else if (row == 32)
+                    part = (std::min)(part, (std::max)(8 - taken, int64_t{1}));
+                // (the whole rows within a run at once)
+                const int64_t times = taken == 0 && left >= part ? left / part : 1;
+                const int64_t more = (std::min)(left, part);
+                taken += more;
+                left -= more * times;
+                length += static_cast<double>(more) * step;
+                if (more < part)
+                    break;
+                votes[sizeOf(length, static_cast<double>(taken))] += times;
+                rows += times;
+                taken = 0;
+                length = 0;
+            }
+        }
+        double found = 0;
+        int64_t most = 0;
+        for (const auto& [frame, count] : votes)  // (the shortest size first)
+            if (frame > 0 && count > most)
+            {
+                found = frame;
+                most = count;
+            }
+        if (most > 0 && most * 5 >= rows)
+            return found;
     }
+    double length = 0;
+    double count = 0;
+    for (const auto& run : runs)
+    {
+        length += static_cast<double>(run.length) * static_cast<double>(run.count);
+        count += static_cast<double>(run.count);
+    }
+    return count > 0 ? sizeOf(length, count) : 0;
+}
+
+// The sound tracks that are muxed: where each ends, and its samples
+void MovDemuxer::findSoundPauses(const PIDSet* taken)
+{
+    m_soundPauses.clear();
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::AUDIO || st->unitsPerSecond == 0 || st->durationRuns.empty() ||
+            (taken != nullptr && taken->count(i + 1) == 0))
+            continue;
+        SoundPauses sound;
+        sound.track = i + 1;
+        sound.timeScale = static_cast<int64_t>(st->unitsPerSecond);
+        const auto start = m_trackStartNs.find(i + 1);
+        // (of a damaged table what is over some three years is left out)
+        constexpr int64_t LONGEST = 100000000;
+        const int64_t startNs =
+            (std::max)((std::min)((start != m_trackStartNs.end() ? start->second : 0), LONGEST * 1000000000) -
+                           ticksToNs(st->editMediaTime, sound.timeScale),
+                       -LONGEST * 1000000000);
+        sound.tick = ticksToNs(1, sound.timeScale) + 1;
+        int64_t time = 0;
+        for (const auto& e : st->durationRuns)
+        {
+            const auto length = static_cast<int64_t>(e.duration);
+            if (length > 0 && e.count > (LONGEST * sound.timeScale - time) / length)
+                break;
+            if (e.count > 0)
+            {
+                // (a table may list each sample by itself)
+                if (!sound.runs.empty() && sound.runs.back().length == length)
+                    sound.runs.back().count += e.count;
+                else
+                    sound.runs.push_back({startNs + ticksToNs(time, sound.timeScale), length, e.count, sound.count});
+                sound.count += e.count;
+            }
+            time += length * e.count;
+        }
+        sound.end = startNs + ticksToNs(time, sound.timeScale);
+        sound.frame = frameOf(st, sound.runs, sound.timeScale);
+        sound.findLevels();
+        m_soundPauses.push_back(std::move(sound));
+    }
+}
+
+int64_t MovDemuxer::SoundPauses::timeOf(const Run& run, const int64_t k) const
+{
+    return run.from + ticksToNs(k * run.length, timeScale);
+}
+
+// Which sample of the run is the first not before this time (its count: none of them is)
+int64_t MovDemuxer::SoundPauses::firstFrom(const Run& run, const int64_t time) const
+{
+    if (run.from >= time)
+        return 0;
+    if (run.length <= 0)
+        return run.count;
+    const double guess =
+        static_cast<double>(time - run.from) * static_cast<double>(timeScale) / 1e9 / static_cast<double>(run.length);
+    auto k = guess < static_cast<double>(run.count) ? static_cast<int64_t>(guess) : run.count;
+    while (k > 0 && timeOf(run, k - 1) >= time) --k;
+    while (k < run.count && timeOf(run, k) < time) ++k;
+    return k;
+}
+
+// The first sample of the track not before this time; after the last one, the end of the track
+MovDemuxer::SoundPauses::Sample MovDemuxer::SoundPauses::sampleFrom(const int64_t time) const
+{
+    auto run =
+        std::lower_bound(runs.begin(), runs.end(), time, [](const Run& r, const int64_t t) { return r.from < t; });
+    if (run != runs.begin())
+    {
+        const Run& before = *(run - 1);
+        if (const int64_t k = firstFrom(before, time); k < before.count)
+            return {before.number + k, timeOf(before, k)};
+    }
+    return run != runs.end() ? Sample{run->number, run->from} : Sample{count, end};
+}
+
+// The sample with this number, which the track has
+MovDemuxer::SoundPauses::Place MovDemuxer::SoundPauses::placeOf(const int64_t number) const
+{
+    const auto run =
+        std::upper_bound(runs.begin(), runs.end(), number, [](const int64_t n, const Run& r) { return n < r.number; }) -
+        1;
+    return {static_cast<size_t>(run - runs.begin()), number - run->number};
+}
+
+// The last sample of the group that the one at this place begins: those after it that follow each other by less than
+// a quarter of the usual step, up to half of it. The place is that of the first sample after it (end of the runs:
+// none).
+MovDemuxer::SoundPauses::Sample MovDemuxer::SoundPauses::groupAt(Place& place, const int64_t usual) const
+{
+    const Run* run = &runs[place.run];
+    const Sample first{run->number + place.k, timeOf(*run, place.k)};
+    Sample last = first;
+    for (;;)
+    {
+        // (samples of one length are gone over together)
+        const int64_t step = ticksToNs(run->length, timeScale);
+        if (step < usual / 4)
+        {
+            int64_t more = run->count - 1 - place.k;
+            if (step > 0)
+                more = (std::min)(more, (std::max)((first.time + usual / 2 - last.time - 1) / step, int64_t{0}));
+            place.k += more;
+            last = {run->number + place.k, timeOf(*run, place.k)};
+        }
+        if (++place.k >= run->count)
+        {
+            place.k = 0;
+            if (++place.run >= runs.size())
+                return last;
+            run = &runs[place.run];
+        }
+        const Sample next{run->number + place.k, timeOf(*run, place.k)};
+        if (next.time - last.time >= usual / 4 || next.time - first.time >= usual / 2)
+            return last;
+        last = next;
+    }
+}
+
+// The samples from one time up to another. Some thousands tell as much as all of them. A recorder may give the sound of
+// one buffer one time, or nearly one: samples that follow each other by much less than the others do are one here.
+MovDemuxer::SoundPauses::Side MovDemuxer::SoundPauses::side(const int64_t from, const int64_t to) const
+{
+    Side found;
+    const Sample begin = sampleFrom(from);
+    const Sample finish = sampleFrom(to);
+    if (finish.number <= begin.number)
+        return found;
+    const int64_t apart = (std::max)((finish.number - begin.number) / 2000, int64_t{1});
+    const int64_t usual = (finish.time - begin.time) / (finish.number - begin.number);
+    int64_t number = begin.number;
+    bool begins = false;  // a group begins with this number
+    while (number < finish.number)
+    {
+        Place place = placeOf(number);
+        if (!begins && number > 0)
+        {
+            // (the group that the one before it is in is left out)
+            Place before = placeOf(number - 1);
+            groupAt(before, usual);
+            if (before.run >= runs.size())
+                break;
+            place = before;
+        }
+        const Run& run = runs[place.run];
+        const Sample first{run.number + place.k, timeOf(run, place.k)};
+        if (first.time >= to)
+            break;
+        const Sample last = groupAt(place, usual);
+        found.first.push_back(first);
+        found.last.push_back(last);
+        const int64_t size = last.number - first.number + 1;
+        begins = size >= apart;
+        number = first.number + (std::max)(size, apart);
+        found.all += (std::max)(apart / size, int64_t{1});
+    }
+    return found;
+}
+
+// The edge of the lower hull of the times over the numbers, at the middle of them
+bool MovDemuxer::SoundPauses::lineUnder(const Sample* first, const Sample* last, Line& line)
+{
+    if (last - first < 2)
+        return false;
+    const auto rise = [](const Sample& a, const Sample& b)
+    { return static_cast<double>(b.time - a.time) / static_cast<double>(b.number - a.number); };
+    std::vector<Sample> hull;
+    for (const Sample* next = first; next != last; ++next)
+    {
+        while (hull.size() > 1 && rise(hull[hull.size() - 2], hull.back()) >= rise(hull[hull.size() - 2], *next))
+            hull.pop_back();
+        hull.push_back(*next);
+    }
+    const int64_t middle = first->number + (last[-1].number - first->number) / 2;
+    size_t k = 1;
+    while (k + 1 < hull.size() && hull[k].number < middle) ++k;
+    line = {rise(hull[k - 1], hull[k]), hull[k - 1]};
+    return true;
+}
+
+// The part of a side next to the hole that has one step all along, and the lines under it; after: the side after the
+// hole. Samples that are late, in places or all along, do not change the step of the earliest ones, but the fewer there
+// are, the further off it may be.
+bool MovDemuxer::SoundPauses::evenBy(Side& side, const bool after, Told& told) const
+{
+    std::vector<Sample>& all = side.first;
+    const auto latest = [](const Sample* s, const Sample* end, const Line& line)
+    {
+        double late = 0;
+        for (; s != end; ++s) late = (std::max)(late, static_cast<double>(s->time) - line.at(s->number));
+        return late;
+    };
+    while (all.size() >= 16)
+    {
+        const size_t half = all.size() / 2;
+        const Sample* middle = all.data() + half;
+        Line a{};
+        Line b{};
+        if (!lineUnder(all.data(), middle, a) || !lineUnder(middle, all.data() + all.size(), b))
+            return false;
+        const auto steps = static_cast<double>(all.back().number - all.front().number);
+        const double sixteenth = std::fabs(a.step) * steps / 32;
+        if (std::fabs(a.step - b.step) * steps / 2 <=
+            (std::max)(2 * static_cast<double>(tick), (std::min)(latest(all.data(), middle, a), sixteenth)))
+            break;
+        const size_t before = all.size();
+        for (std::vector<Sample>* samples : {&side.first, &side.last})
+            if (after)
+                samples->resize(half);
+            else
+                samples->erase(samples->begin(), samples->begin() + static_cast<std::ptrdiff_t>(half));
+        side.all = side.all * static_cast<int64_t>(all.size()) / static_cast<int64_t>(before);
+    }
+    if (all.size() < 8 || !lineUnder(all.data(), all.data() + all.size(), told.first) ||
+        !lineUnder(side.last.data(), side.last.data() + side.last.size(), told.last))
+        return false;
+    told.off = latest(all.data(), all.data() + all.size(), told.first) * 3 / static_cast<double>(side.all);
+    return true;
+}
+
+// ** A PAUSE IS A STEP BETWEEN TWO LINES. ** The sound is late from a hole of the picture on where it paused with it,
+// and samples that come late for themselves, or are rounded, or are timed in groups, are none: the line under the
+// earliest samples on each side of the hole tells the time there, and the pause is how far the two lines are apart at
+// the hole. Sides of two seconds and of one, from .35 s off the hole, as the sound may pause beside it: the shorter
+// pause counts, and that of the last samples of the groups where it is shorter, as either may have the time of all.
+// Where the samples of the two sides are not of one length, a pause cannot be told.
+bool MovDemuxer::SoundPauses::pausesBy(const int64_t from, const int64_t to, const int64_t length,
+                                       const Between& between) const
+{
+    constexpr int64_t SECOND = 1000000000;
+    constexpr int64_t BESIDE = SECOND * 35 / 100;
+    // half of the hole; one of a step and a half of the track's times or less cannot be told
+    const double least = static_cast<double>((std::max)(length, 3 * tick)) / 2;
+    bool told = false;
+    for (const int64_t wide : {2 * SECOND, SECOND})
+    {
+        // (up to the next hole of the picture, where the sound may have paused as well)
+        Side sideA = side((std::max)(from - wide, between.from) - (between.from < from - wide ? BESIDE : -BESIDE),
+                          from - BESIDE);
+        Side sideB = side(to + BESIDE, (std::min)(to + wide, between.to) + (between.to > to + wide ? BESIDE : -BESIDE));
+        Told a{};
+        Told b{};
+        if (!evenBy(sideA, false, a) || !evenBy(sideB, true, b))
+            continue;
+        const auto fewer = static_cast<double>((std::min)(sideA.all, sideB.all));
+        if (std::fabs(a.first.step - b.first.step) * fewer >
+            (std::max)(3 * static_cast<double>(tick), static_cast<double>(length) / 4))
+            return false;
+        const int64_t first = sideB.first.front().number;
+        const int64_t last = sideB.last.front().number;
+        // (and at the step of the side after it)
+        const Line same{b.first.step, a.first.through};
+        const double pause = (std::min)({b.first.at(first) - a.first.at(first), b.last.at(last) - a.last.at(last),
+                                         b.first.at(first) - same.at(first)});
+        // one much longer than the hole is none of it
+        if (pause - a.off - b.off < least ||
+            pause > static_cast<double>(length) * 1.5 + static_cast<double>(SECOND) / 10)
+            return false;
+        told = true;
+    }
+    return told && levelStays(from, to, least);
+}
+
+// The least late samples of each two seconds
+void MovDemuxer::SoundPauses::findLevels()
+{
+    constexpr int64_t WIDE = 2000000000;
+    if (runs.empty() || frame <= 0 || (end - runs.front().from) / WIDE > 1000000)
+    {
+        frame = 0;
+        return;
+    }
+    for (const Run& run : runs)
+        for (int64_t k = 0; k < run.count;)
+        {
+            const int64_t time = timeOf(run, k);
+            if (levels.empty() || time >= levels.back().time + WIDE)
+                levels.push_back({time, lateOf({run.number + k, time})});
+            // (of samples of one length the first or the last is the least late)
+            const int64_t next = (std::max)(firstFrom(run, levels.back().time + WIDE), k + 1);
+            for (const int64_t one : {k, next - 1})
+                levels.back().late = (std::min)(levels.back().late, lateOf({run.number + one, timeOf(run, one)}));
+            k = next;
+        }
+}
+
+bool MovDemuxer::SoundPauses::leastLate(const int64_t from, const int64_t to, double& late) const
+{
+    const Side samples = side(from, to);
+    if (samples.first.empty())
+        return false;
+    late = lateOf(samples.first.front());
+    for (const std::vector<Sample>* some : {&samples.first, &samples.last})
+        for (const Sample& sample : *some) late = (std::min)(late, lateOf(sample));
+    return true;
+}
+
+// ** A PAUSE PUTS THE SOUND LATE FOR GOOD. ** Counted in frames of its codec, sound that paused is later than it ever
+// was before, and stays so. Sample lengths that are rounded, and set right by a jump now and then, are late up to the
+// same level again and again, and a recorder that comes late at a hole and makes up for it is back at the old level.
+// As far as five minutes on either side; a clock that is off by up to a tenth of a thousandth is let pass.
+bool MovDemuxer::SoundPauses::levelStays(const int64_t from, const int64_t to, const double least) const
+{
+    constexpr int64_t SECOND = 1000000000;
+    constexpr int64_t BESIDE = SECOND * 35 / 100;
+    constexpr int64_t FAR_OFF = 300 * SECOND;
+    constexpr double DRIFT = 1e-4;
+    double before;
+    double after;
+    if (frame <= 0 || !leastLate(from - BESIDE - 2 * SECOND, from - BESIDE, before) ||
+        !leastLate(to + BESIDE, to + BESIDE + 2 * SECOND, after))
+        return false;
+    const auto place = [this](const int64_t time)
+    {
+        return std::lower_bound(levels.begin(), levels.end(), time,
+                                [](const Level& level, const int64_t t) { return level.time < t; });
+    };
+    for (auto level = place(to); level != levels.end() && level->time <= to + FAR_OFF; ++level)
+        if (level->time >= to + BESIDE)
+            after = (std::min)(after, level->late + static_cast<double>(level->time - to) * DRIFT);
+    for (auto level = place(from - FAR_OFF); level != levels.end() && level->time < from; ++level)
+        if (level->time + 2 * SECOND <= from - BESIDE)
+            before = (std::max)(before, level->late - static_cast<double>(from - level->time) * DRIFT);
+    return after - before >= least;
+}
+
+// Whether the sound paused at a hole of the picture or ran on; Silent: that cannot be told
+SoundTimes::Answer MovDemuxer::SoundPauses::at(const int64_t from, const int64_t to, const int64_t length,
+                                               const Between& between) const
+{
+    constexpr int64_t AROUND = 10000000000;
+    if (pausesBy(from, to, length, between))
+        return SoundTimes::Answer::Paused;
+    double before;
+    double after;
+    if (frame > 0 && leastLate(from - AROUND, from, before) && leastLate(to, to + AROUND, after) &&
+        after - before < static_cast<double>(length) / 4)
+        return SoundTimes::Answer::RunsOn;
+    return SoundTimes::Answer::Silent;
+}
+
+// The holes next to the one from one time to another. Asked for by the picture of another file that lies off this one,
+// it is the hole here that shares an eighth of it or more, or else the next one of about its length within a second:
+// taken for one beside it, it left no sound to compare.
+void MovDemuxer::HoleLengths::limit(const int64_t from, const int64_t to, Between& between) const
+{
+    constexpr int64_t SECOND = 1000000000;
+    const int64_t length = to - from;
+    const auto shares = [&](const std::pair<int64_t, int64_t>& hole)
+    {
+        const int64_t common = (std::min)(to, hole.first + hole.second) - (std::max)(from, hole.first);
+        return common > 0 && common >= (std::min)(length, hole.second) / 8;
+    };
+    auto first = std::lower_bound(holes.begin(), holes.end(), std::pair{from, int64_t{0}});
+    auto last = first;
+    while (first != holes.begin() && shares(*(first - 1))) --first;
+    while (last != holes.end() && shares(*last)) ++last;
+    if (first == last)
+    {
+        int64_t nearest = SECOND;
+        for (auto hole = std::lower_bound(holes.begin(), holes.end(), std::pair{from - SECOND, int64_t{0}});
+             hole != holes.end() && hole->first < from + SECOND; ++hole)
+            if (std::abs(hole->second - length) <= length / 4 && std::abs(hole->first - from) < nearest)
+            {
+                nearest = std::abs(hole->first - from);
+                first = hole;
+                last = hole + 1;
+            }
+    }
+    if (first != holes.begin())
+        between.from = (std::max)(between.from, (std::min)((first - 1)->first + (first - 1)->second, from));
+    if (last != holes.end())
+        between.to = (std::min)(between.to, (std::max)(last->first, to));
+}
+
+// (Silent: of a track it cannot be told, and no other one runs on)
+SoundTimes::Answer MovDemuxer::soundOver(const std::vector<SoundPauses>& tracks, const int64_t from, const int64_t to,
+                                         const int64_t length, const Between& between, const PIDSet* taken)
+{
+    auto answer = SoundTimes::Answer::None;
+    for (const SoundPauses& sound : tracks)
+    {
+        if (sound.end <= from || (taken != nullptr && taken->count(sound.track) == 0))
+            continue;  // it ended before
+        const auto one = sound.at(from, to, length, between);
+        if (one == SoundTimes::Answer::RunsOn)
+            return one;
+        if (answer != SoundTimes::Answer::Silent)
+            answer = one;
+    }
+    return answer;
+}
+
+SoundTimes::Answer MovDemuxer::soundAround(const HoleAsked& hole, const PIDSet& taken, const bool noMore) const
+{
+    const auto reading = static_cast<size_t>(m_joinPart);
+    size_t part = hole.part;
+    int64_t from = hole.from;
+    if (hole.parts != soundFiles())  // by the time on the timeline of the join
+    {
+        if (hole.start == INT64_MIN)
+            return SoundTimes::Answer::None;
+        from += hole.start;
+        int64_t start = partStartNs();
+        int64_t end = 0;
+        for (const SoundPauses& sound : m_soundPauses) end = (std::max)(end, sound.end);
+        part = from < start + end ? reading : reading + 1;
+        for (size_t before = reading; before-- > 0 && from < start;)
+        {
+            part = before;
+            start = m_soundParts[before].start;
+        }
+        from -= start;
+    }
+    if (part > reading)
+        return part < soundFiles() ? SoundTimes::Answer::Unknown : SoundTimes::Answer::None;
+    const bool read = part < reading;
+    from += read ? m_soundParts[part].pictureStart : m_pictureStartNs;
+    const int64_t to = from + hole.to - hole.from;
+    Between between;
+    for (const HoleLengths& track : read ? m_soundParts[part].holes : m_pictureHoles) track.limit(from, to, between);
+    const auto answer =
+        soundOver(read ? m_soundParts[part].sound : m_soundPauses, from, to, hole.length, between, &taken);
+    // (as beside a picture of this file: where its sound cannot tell, a hole of more than 2 s is closed)
+    if (answer == SoundTimes::Answer::Silent)
+        return hole.to - hole.from > INT64_C(2000000000) ? SoundTimes::Answer::None : SoundTimes::Answer::RunsOn;
+    return answer;
+}
+
+size_t MovDemuxer::soundFiles() const
+{
+    const auto* list = dynamic_cast<const FileListIterator*>(m_fileIterator);
+    return list != nullptr ? (std::max)(list->getFiles().size(), size_t{1}) : 1;
+}
+
+int64_t MovDemuxer::partStartNs() const
+{
+    const auto part = static_cast<size_t>(m_joinPart);
+    return part < m_joinStartsNs.size() ? m_joinStartsNs[part] : m_partStartNs;
+}
+
+// The first time shown of the first picture track on the timeline of the file (0: it has none)
+int64_t MovDemuxer::firstPictureNs() const
+{
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<const MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::VIDEO || st->unitsPerSecond == 0 || st->durationRuns.empty())
+            continue;
+        constexpr size_t ENOUGH = 64;  // no picture is shown before one decoded so far before it
+        std::vector<int64_t> times;
+        int64_t time = 0;
+        for (const auto& e : st->durationRuns)
+            for (uint32_t k = 0; k < e.count && times.size() < ENOUGH; ++k)
+            {
+                times.push_back(time);
+                time += e.duration;
+            }
+        if (times.empty())
+            continue;
+        size_t at = 0;
+        for (const auto& e : st->offsetRuns)
+            for (uint32_t k = 0; k < e.count && at < times.size(); ++k)
+                times[at++] += static_cast<int32_t>(static_cast<uint32_t>(e.duration));
+        const auto start = m_trackStartNs.find(i + 1);
+        return (start != m_trackStartNs.end() ? start->second : 0) +
+               ticksToNs(*std::min_element(times.begin(), times.end()) - st->editMediaTime, st->unitsPerSecond);
+    }
+    return 0;
+}
+
+// Sound of another file, with times, is muxed beside this one: the mean that gives the rate of a picture leaves a long
+// hole out as well, which that sound tells about later on. The picture was timed too slow by it from the first picture
+// on, and the hole kept on top. Told before anything is read for the mux. Whether a rate may be another one now.
+bool MovDemuxer::soundElsewhereMuxed(const PIDSet& taken)
+{
+    if (!m_holeFound || m_soundElsewhere)
+        return false;
+    m_soundElsewhere = true;
+    findHoles(&taken);
+    return true;
+}
+
+void MovDemuxer::findHoles(const PIDSet* taken)
+{
+    findSoundPauses(taken);
+    m_pictureStartNs = firstPictureNs();
+    m_holeFound = false;
+    m_pictureHoles.clear();
+    m_waitingHoles.clear();
+    m_lengthsWait.clear();
+    m_holeMarks.clear();
+    m_holeSamples.clear();
+    if (m_fileIterator != nullptr || m_moofFound)
+        return;
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::VIDEO || st->unitsPerSecond == 0 || st->durationRuns.empty() ||
+            dynamic_cast<const MovParsedH264TrackData*>(st->converter.get()) == nullptr)
+            continue;
+        // the decoding and presentation times of each sample, in the order of decoding, for as many as the sizes give
+        const size_t total = st->oneSampleSize != 0 ? st->oneSizeCount : st->sampleSizes.size();
+        std::vector<int64_t> dts;
+        std::vector<int64_t> pts;
+        int64_t time = 0;
+        for (const auto& e : st->durationRuns)
+            for (uint32_t k = 0; k < e.count && dts.size() < total; ++k)
+            {
+                dts.push_back(time);
+                time += e.duration;
+            }
+        pts = dts;
+        size_t at = 0;
+        for (const auto& e : st->offsetRuns)
+            for (uint32_t k = 0; k < e.count && at < pts.size(); ++k)
+                pts[at++] += static_cast<int32_t>(static_cast<uint32_t>(e.duration));
+        struct Sample
+        {
+            int64_t pts;
+            size_t index;
+        };
+        const auto timeScale = static_cast<int64_t>(st->unitsPerSecond);
+        // two steps are even within 2 ticks and a thousandth of a second, but within a quarter of the step: at a
+        // time scale of 25 that was two frames, and no hole was ever found
+        std::vector<int64_t> lengths;
+        for (size_t k = 0; k + 1 < dts.size(); ++k) lengths.push_back(dts[k + 1] - dts[k]);
+        int64_t usual = 0;
+        if (!lengths.empty())
+        {
+            std::nth_element(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(lengths.size() / 2),
+                             lengths.end());
+            usual = lengths[lengths.size() / 2];
+        }
+        const int64_t within = (std::min)(2 + timeScale / 1000, (std::max)(usual / 4, int64_t{0}));
+        PictureHoles<Sample> holes(8, within, 2 * timeScale);
+        // longer ones, up to 10 s, where the sound runs on
+        PictureHoles<Sample> longHoles(8, within, 10 * timeScale);
+        const auto start = m_trackStartNs.find(i + 1);
+        const int64_t startNs =
+            (start != m_trackStartNs.end() ? start->second : 0) - ticksToNs(st->editMediaTime, timeScale);
+        std::vector<int64_t> shown;  // in the order of showing
+        std::map<size_t, std::pair<int64_t, int64_t>> marks;
+        std::map<size_t, int64_t> samples;
+        std::map<size_t, int64_t> notRated;  // those the rate leaves out
+        bool pauseClosed = false;
+        std::vector<PictureHoles<Sample>::Found> all;
+        for (size_t k = 0; k < pts.size(); ++k)
+        {
+            PictureHoles<Sample>::Found next;
+            if (holes.add(Sample{pts[k], k}, next))
+                do all.push_back(next);
+                while (holes.more(next));  // the further clean holes of a stretch split
+            if (longHoles.add(Sample{pts[k], k}, next))
+                do
+                    if ((next.clean || next.longerBy > next.step / 2) && next.to - next.from > 2 * timeScale)
+                        all.push_back(next);
+                while (longHoles.more(next));
+        }
+        m_holeFound = m_holeFound || !all.empty();
+        // whether the sound pauses at one is told with the others around it
+        HoleLengths lengthsOfHoles;
+        for (const PictureHoles<Sample>::Found& found : all)
+            if (found.clean || found.longerBy > found.step / 2)
+                lengthsOfHoles.holes.emplace_back(startNs + ticksToNs(found.from, timeScale),
+                                                  ticksToNs(found.longerBy, timeScale));
+        std::sort(lengthsOfHoles.holes.begin(), lengthsOfHoles.holes.end());
+        // the samples whose lengths make a clean hole: those of another length than the step around it, from the time
+        // shown before it to the one after it, and as many on either side as the times were settled through (the
+        // decoding times step where the times shown do, up to that many pictures on)
+        const auto holeLengths = [&](const PictureHoles<Sample>::Found& found, std::map<size_t, int64_t>& into)
+        {
+            if (shown.empty())
+            {
+                shown = pts;
+                std::sort(shown.begin(), shown.end());
+            }
+            const auto from =
+                static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.from) - shown.begin());
+            const auto to = static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.to) - shown.begin());
+            for (size_t s = from >= 8 ? from - 8 : 0; s < to + 8 && s + 1 < dts.size(); ++s)
+                if (const int64_t length = dts[s + 1] - dts[s];
+                    length - found.step > within || found.step - length > within)
+                    into[s] = found.step;
+        };
+        for (const PictureHoles<Sample>::Found& found : all)
+        {
+            auto sound = SoundTimes::Answer::None;
+            if (found.clean || found.longerBy > found.step / 2)
+            {
+                const int64_t holeFrom = startNs + ticksToNs(found.from, timeScale);
+                const int64_t holeTo = startNs + ticksToNs(found.to, timeScale);
+                Between between;
+                lengthsOfHoles.limit(holeFrom, holeTo, between);
+                sound =
+                    soundOver(m_soundPauses, holeFrom, holeTo, ticksToNs(found.longerBy, timeScale), between, nullptr);
+            }
+            const bool isLong = found.to - found.from > 2 * timeScale;
+            if (m_soundElsewhere && isLong && found.clean && sound == SoundTimes::Answer::None)
+                holeLengths(found, notRated);
+            // (a filter that splits the track into two hands no mark on, so no hole is kept: the lengths are said)
+            if (getPidFilter(i + 1) != nullptr &&
+                (isLong ? sound != SoundTimes::Answer::Paused : sound == SoundTimes::Answer::RunsOn))
+                continue;
+            const bool waits = sound == SoundTimes::Answer::None && taken != nullptr && m_otherSound &&
+                               (found.clean || (!isLong && found.longerBy > found.step / 2));
+            std::map<size_t, std::pair<int64_t, int64_t>> waiting;
+            // (which sound is muxed, and from which files, is not known yet when the file is opened; the looks a mux
+            // job takes at it before the mux, which are not told of the other files, do not say it either)
+            if (isLong && found.clean && (waits || ((taken == nullptr || !m_otherSound) && METADemuxer::jobOpen())))
+                m_lengthsWait.insert(i);
+            if (sound == SoundTimes::Answer::Paused)
+            {
+                pauseClosed = true;
+                noteClosed(i + 1, ticksToNs(found.from, timeScale), ticksToNs(found.to, timeScale),
+                           ticksToNs(found.longerBy, timeScale));
+            }
+            else if (isLong && !waits && (sound != SoundTimes::Answer::RunsOn || !found.clean))
+                continue;
+            const int64_t kind = found.clean ? MPEGStreamReader::LOSS_MARK_CLEAN : MPEGStreamReader::LOSS_MARK_UNEVEN;
+            const auto mark = [&](const Sample& sample, const int64_t of)
+            {
+                // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
+                const int64_t cto =
+                    (std::max)((std::min)(pts[sample.index] - dts[sample.index], 10 * timeScale), int64_t{0});
+                const int64_t lead =
+                    (std::min)((std::max)(ticksToNs(cto, timeScale) * 9 / 100000, int64_t{0}), int64_t{10 * 90000});
+                if (const auto earlier = m_waitingHoles.find(i + 1); !waits && earlier != m_waitingHoles.end())
+                    for (WaitingHole& hole : earlier->second) hole.marks.erase(sample.index);
+                (waits ? waiting : marks)[sample.index] = {of + kind + lead * MPEGStreamReader::LOSS_MARK_DTS,
+                                                           ticksToNs(sample.pts, timeScale)};
+            };
+            // (and the step of the times around the first, for the reader to tell the rate they step at:
+            // MPEGStreamReader::judgeMarkScale; under a key no sample has, holeRun)
+            if (sound != SoundTimes::Answer::Paused)
+            {
+                if (found.step > 0)
+                    (waits ? waiting : marks)
+                        .emplace(SIZE_MAX,
+                                 std::pair{MPEGStreamReader::LOSS_MARK_STEP, ticksToNs(found.step, timeScale)});
+                for (const Sample& before : found.before) mark(before, MPEGStreamReader::LOSS_MARK_BEFORE);
+                for (size_t a = 0; a < found.after.size(); ++a)
+                    mark(found.after[a], a == 0 ? MPEGStreamReader::LOSS_MARK_AFTER : MPEGStreamReader::LOSS_MARK_TIME);
+            }
+            if (waits)
+            {
+                const int64_t firstNs = ticksToNs(*std::min_element(pts.begin(), pts.end()), timeScale);
+                m_waitingHoles[i + 1].push_back({ticksToNs(found.from, timeScale) - firstNs,
+                                                 ticksToNs(found.to, timeScale) - firstNs,
+                                                 firstNs,
+                                                 ticksToNs(found.longerBy, timeScale),
+                                                 isLong,
+                                                 found.before.empty() ? 0 : waiting.begin()->first,
+                                                 std::move(waiting),
+                                                 {}});
+            }
+            // (those of a long one that waits count once its sound has told: closed without it, they are said)
+            if (found.clean || sound == SoundTimes::Answer::Paused)
+                holeLengths(found, waits && isLong ? m_waitingHoles[i + 1].back().lengths : samples);
+        }
+        m_pictureHoles.push_back(std::move(lengthsOfHoles));
+        // the rate of the track, which took a hole kept into the mean of its lengths: its pictures were timed too slow
+        // (23.6 fps for 23.976 with a hole of three pictures in 8 s)
+        notRated.insert(samples.begin(), samples.end());
+        if (!notRated.empty())
+            st->fps = fpsFromStts(evenedRuns(st->durationRuns, notRated), st->unitsPerSecond, pauseClosed);
+        if (!marks.empty() || m_waitingHoles.count(i + 1) != 0)
+            m_holeMarks[i + 1] = std::move(marks);
+        if (!samples.empty())
+            m_holeSamples[i] = std::move(samples);
+    }
+}
+
+// The holes whose marks begin up to this sample: kept, or closed where the sound of another file pauses with them
+void MovDemuxer::askOtherSound(const int pid, const size_t sample)
+{
+    const auto holes = m_waitingHoles.find(pid);
+    if (holes == m_waitingHoles.end())
+        return;
+    for (auto& waiting = holes->second; !waiting.empty(); waiting.pop_front())
+    {
+        WaitingHole& hole = waiting.front();
+        if (hole.first > sample)
+            return;
+        const auto sound = m_otherSound({hole.from, hole.to, hole.length});
+        if (!hole.lengths.empty() && (sound == SoundTimes::Answer::Paused || sound == SoundTimes::Answer::RunsOn))
+            m_holeSamples[pid - 1].insert(hole.lengths.begin(), hole.lengths.end());
+        if (sound == SoundTimes::Answer::Paused)
+            noteClosed(pid, hole.firstNs + hole.from, hole.firstNs + hole.to, hole.length);
+        else if (!hole.onlyOver || sound == SoundTimes::Answer::RunsOn)
+            // (holes a few pictures apart share samples: the mark of the later hole stands, and the step of the first)
+            for (const auto& [index, mark] : hole.marks)
+            {
+                if (index == SIZE_MAX)
+                    m_holeMarks[pid].emplace(index, mark);
+                else
+                    m_holeMarks[pid][index] = mark;
+            }
+    }
+    if (m_lengthsWait.erase(pid - 1) != 0)
+        pictureLengths();
+}
+
+// The marks of the samples of the chunk of a picture track with a hole (pictureHoles), where each begins in its data
+void MovDemuxer::holeRun(const int trackIndex)
+{
+    const auto st = reinterpret_cast<MovTrack*>(tracks[trackIndex]);
+    const auto marks = m_holeMarks.find(trackIndex + 1);
+    const auto* data = dynamic_cast<const MovParsedH264TrackData*>(st->converter.get());
+    if (marks == m_holeMarks.end() || data == nullptr)
+        return;
+    if (!data->sampleStarts().empty())
+        askOtherSound(trackIndex + 1, data->sampleStarts().back().first);
+    const int64_t at = m_handedBytes[trackIndex + 1];
+    if (const auto step = marks->second.find(SIZE_MAX); step != marks->second.end())
+    {
+        m_lossJumps[trackIndex + 1].push_back(TimeJump{at, step->second.second, step->second.first, PES_MARK});
+        marks->second.erase(step);
+    }
+    for (const auto& [sample, offset] : data->sampleStarts())
+        if (const auto mark = marks->second.find(sample); mark != marks->second.end())
+        {
+            m_lossJumps[trackIndex + 1].push_back(
+                TimeJump{at + static_cast<int64_t>(offset), mark->second.second, mark->second.first, PES_MARK});
+            marks->second.erase(mark);
+        }
+}
+
+// ** A LOST FRAGMENT IS A HOLE IN EVERY TRACK IT HELD. ** Each track fragment gives the decode time of its first
+// sample (tfdt), but only text was timed by it: every picture and sound track was timed by counting its samples, so
+// where a fragment was lost, the picture or the sound closed the hole and came early by it to the end, while the text
+// kept its time: subtitles a second late, or picture and sound a second apart, with no word. A tfdt ahead of the
+// samples before it by more than a sample and a half says the samples between are missing (in a whole file the two
+// agree to the tick, as the decode time is the sum of the durations before). The sound now goes on after a gap of that
+// length, as at a joint of a join (takeTimeGaps), and the picture at its own time from the first key picture after the
+// hole, as after a loss in a transport stream (fragmentRun, MPEGStreamReader::addTimeJump); it is said once for each
+// track. A join of such files is muxed straight on as before, and said so.
+void MovDemuxer::fragmentHoles()
+{
+    static std::mutex warnedMtx;
+    static std::set<std::string> warned;
+    m_handedBytes.clear();
+    m_runsHanded.clear();
+    m_runBefore.clear();
+    m_lossJumps.clear();
+    // Whether the picture keeps its time after a hole: H.264, HEVC, VVC and AV1 by their reader (not through a filter,
+    // which is set after the file is opened: this is done where its data are first read), a copied picture track by
+    // the times of its fragments. Any other picture closes the hole, and where one of them lost a fragment, the sound
+    // of the file closes its holes too, as before, so that the two stay together.
+    bool picturesKeep = true;
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->kind == IOContextTrackType::VIDEO && !st->fragHoles.empty() && !keepsFragmentTimes(i))
+            picturesKeep = false;
+    }
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->fragHoles.empty() || st->unitsPerSecond == 0)
+            continue;
+        const bool keeps =
+            m_fileIterator == nullptr && (st->kind == IOContextTrackType::AUDIO ? picturesKeep : keepsFragmentTimes(i));
+        if (m_fileIterator == nullptr)
+            m_timeGaps.erase(i + 1);  // the file read again: its gaps are given once
+        int64_t moovTicks = 0;        // the samples of the moov, before those of the fragments
+        moovTicks += lengthOfTable(st);
+        int64_t firstAtNs = 0;
+        int64_t lostNs = 0;
+        for (const auto& [run, step] : st->fragHoles)
+        {
+            const size_t sample = run < st->fragRunFirst.size() ? st->fragRunFirst[run] : st->fragDur.size();
+            int64_t before = moovTicks;
+            for (size_t k = 0; k < sample && k < st->fragDur.size(); ++k) before += st->fragDur[k];
+            // on the reader's clock, which the gaps before it moved on
+            const int64_t atNs = ticksToNs(before, st->unitsPerSecond) + lostNs;
+            const int64_t gapNs = ticksToNs(step, st->unitsPerSecond);
+            if (lostNs == 0)
+                firstAtNs = atNs;
+            if (keeps && st->kind == IOContextTrackType::AUDIO)
+                m_timeGaps[i + 1].emplace_back(atNs, gapNs);
+            lostNs += gapNs;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(warnedMtx);
+            if (traceWarnings::silent || !warned.insert(m_fileName + "|" + std::to_string(i + 1)).second)
+                continue;
+        }
+        LTRACE(LT_WARN, 2,
+               "Warning: track " << i + 1 << " of " << m_fileName << " lacks " << st->fragHoles.size()
+                                 << (st->fragHoles.size() == 1 ? " fragment" : " fragments") << ", the first before "
+                                 << floatToTime(static_cast<double>(firstAtNs) / 1e9, ',') << ", " << lostNs / 1000000
+                                 << " ms in all. "
+                                 << (keeps ? "The track goes on at its own time after each."
+                                           : "Its samples after each are muxed straight on, that much earlier than "
+                                             "the file's times."));
+    }
+}
+
+// A picture track that keeps its time after a lost fragment (fragmentHoles)
+bool MovDemuxer::keepsFragmentTimes(const int index) const
+{
+    const auto st = reinterpret_cast<const MovTrack*>(tracks[index]);
+    if (m_pidFilters.find(index + 1) != m_pidFilters.end())
+        return false;
+    if (dynamic_cast<const MovParsedVideoCopyData*>(st->converter.get()))
+        return true;
+    return takesLossMarks(st);
+}
+
+// ** AND SO DO VVC AND AV1. ** Their readers counted their pictures, and a picture track of either that lost a
+// fragment closed the hole, with the sound, while the text kept its time: the text then stood late against both by what
+// was lost. The H.264, HEVC, VVC and AV1 readers take the marks of fragmentRun: they go on at the time of the run
+// after a hole.
+bool MovDemuxer::takesLossMarks(const MovTrack* st)
+{
+    return st->converter != nullptr && (dynamic_cast<const MovParsedH264TrackData*>(st->converter.get()) != nullptr ||
+                                        dynamic_cast<const MovParsedAV1TrackData*>(st->converter.get()) != nullptr);
+}
+
+// A run of a picture track with a lost fragment is handed on (chunk: its place among the chunks of the track): the
+// time of the run before a hole, of the run after it and of the runs up to 10 s on are handed to the reader where each
+// begins in its data, as the PES times of a transport stream are after a loss (TSDemuxer::noteVideoLoss)
+void MovDemuxer::fragmentRun(const int trackIndex, const size_t chunk)
+{
+    const auto st = reinterpret_cast<MovTrack*>(tracks[trackIndex]);
+    const int pid = trackIndex + 1;
+    if (m_fileIterator != nullptr || st->kind != IOContextTrackType::VIDEO || st->unitsPerSecond == 0 ||
+        !takesLossMarks(st))
+        return;
+    const size_t moovChunks = st->chunkStarts.size() - st->fragRunFirst.size();
+    if (chunk < moovChunks || chunk - moovChunks >= st->fragRunFirst.size())
+        return;
+    const size_t run = chunk - moovChunks;
+    const size_t sample = st->fragRunFirst[run];
+    if (sample >= st->fragDts.size() || sample >= st->fragCto.size())
+        return;
+    const int64_t ptsNs = ticksToNs(st->fragDts[sample] + st->fragCto[sample], st->unitsPerSecond);
+    // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
+    const int64_t cto = (std::max)((std::min)(st->fragCto[sample], int64_t{10} * st->unitsPerSecond), int64_t{0});
+    const int64_t lead =
+        (std::min)((std::max)(ticksToNs(cto, st->unitsPerSecond) * 9 / 100000, int64_t{0}), int64_t{10 * 90000}) *
+        MPEGStreamReader::LOSS_MARK_DTS;
+    const int64_t at = m_handedBytes[pid];
+    RunAt& follow = m_runBefore[pid];
+    std::vector<TimeJump>& jumps = m_lossJumps[pid];
+    const auto holeAt = [st](const size_t r)
+    { return std::any_of(st->fragHoles.begin(), st->fragHoles.end(), [r](const auto& h) { return h.first == r; }); };
+    if (holeAt(run + 1))
+        jumps.push_back(TimeJump{at, ptsNs, MPEGStreamReader::LOSS_MARK_BEFORE + lead, PES_MARK});
+    if (holeAt(run))
+    {
+        jumps.push_back(TimeJump{at, ptsNs, MPEGStreamReader::LOSS_MARK_AFTER + lead, PES_MARK});
+        follow.followNs = ptsNs + 10000000000LL;
+    }
+    else if (follow.followNs >= 0 && ptsNs <= follow.followNs)
+        jumps.push_back(TimeJump{at, ptsNs, MPEGStreamReader::LOSS_MARK_TIME + lead, PES_MARK});
     else
-    {
-        // Compact box: [32-bit size][type][data]
-        AV_WB32(buf, static_cast<uint32_t>(atom.size + headerSize));
-        AV_WB32(buf + 4, my_htonl(atom.type));
-    }
-    get_buffer(buf + headerSize, static_cast<int>(atom.size));
-    st->codec_priv_size = static_cast<int>(newSize);
-    if (st->parsed_priv_data)
-        st->parsed_priv_data->setPrivData(st->codec_priv, st->codec_priv_size);
-    return 0;
+        follow.followNs = -1;
 }
 
-int MovDemuxer::mov_read_moov(MOVAtom atom)
+// The steps at the end of each moov, in this order: edit lists far from the start, leading delays, edit lists
+// played in parts, first edit media times, the video lead, first edit durations, tracks without an edit list
+void MovDemuxer::endOfMoov()
 {
-    if (mov_read_default(atom) < 0)
-        return -1;
-    found_moov = 1;
-    // The start delays of the edit lists, now that the movie header has been read wherever it stood (mov_read_elst).
+    dropFarEdits();
+    applyLeadingDelays();
+    warnPlayedParts();
+    applyEditMediaTimes();
+    findVideoLead();
+    applyEditDurations();
+    startsWithoutEditList();
+}
+
+void MovDemuxer::dropFarEdits()
+{
+    // An edit list that starts a track, or starts in its media, more than 100 days from the start belongs to no
+    // recording, and its times ran past 64 bits on their way through the mux: such a track's edit list is ignored, none
+    // of its times are used.
+    static constexpr int64_t FAR_NS = 100LL * 86400 * 1000000000;
+    const auto farIn = [this](const int32_t track, const int64_t mediaTime)
+    {
+        if (track <= 0 || track > num_tracks)
+            return false;
+        const int64_t ns = ticksToNs(mediaTime, reinterpret_cast<MovTrack*>(tracks[track - 1])->unitsPerSecond);
+        return ns > FAR_NS || ns < -FAR_NS;
+    };
+    std::set<int32_t> far;
+    for (const auto& [track, units] : m_emptyEditUnits)
+        if (m_timescale != 0 && ticksToNs(units, m_timescale) > FAR_NS)
+            far.insert(track);
+    for (const auto& [track, mediaTime] : m_editMediaTime)
+        if (farIn(track, mediaTime))
+            far.insert(track);
+    for (const auto& [track, edits] : m_playedEdits)
+        for (const auto& edit : edits)
+            if (farIn(track, edit.second))
+                far.insert(track);
+    static std::mutex farMtx;
+    static std::set<std::string> farWarned;  // a job opens a file more than once
+    for (const int32_t track : far)
+    {
+        m_emptyEditUnits.erase(track);
+        m_editMediaTime.erase(track);
+        m_editDuration.erase(track);
+        m_playedEdits.erase(track);
+        const std::lock_guard<std::mutex> lock(farMtx);
+        if (!traceWarnings::silent && farWarned.insert(m_fileName + "|" + std::to_string(track)).second)
+            LTRACE(LT_WARN, 2,
+                   "Warning: the edit list of track " << track << " of " << m_fileName
+                                                      << " gives a time more than 100 days from the start. It is "
+                                                         "ignored.");
+    }
+}
+
+void MovDemuxer::applyLeadingDelays()
+{
+    // The start delays of the edit lists, now that the movie header has been read wherever it stood (readElst).
     for (const auto& [track, units] : m_emptyEditUnits)
     {
         if (m_timescale == 0)
@@ -3662,6 +4663,10 @@ int MovDemuxer::mov_read_moov(MOVAtom atom)
         m_trackStartNs[track] = ticksToNs(units, m_timescale);
     }
     m_emptyEditUnits.clear();
+}
+
+void MovDemuxer::warnPlayedParts()
+{
     // An edit list can play a track in parts: 0 to 5 s and then 10 to 15 s. Only where the first part starts is
     // used, so the output holds the track from there to its end, the parts left out as well, and nothing said so.
     // Parts that follow on from each other are one part.
@@ -3669,14 +4674,18 @@ int MovDemuxer::mov_read_moov(MOVAtom atom)
     {
         if (edits.size() < 2 || track <= 0 || track > num_tracks || m_timescale == 0)
             continue;
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[track - 1]);
-        if (st->time_scale == 0)
+        const auto st = reinterpret_cast<MovTrack*>(tracks[track - 1]);
+        if (st->unitsPerSecond == 0)
             continue;
         bool parts = false;
         for (size_t k = 1; k < edits.size(); ++k)
         {
-            const int64_t end = edits[k - 1].second + edits[k - 1].first * st->time_scale / m_timescale;
-            if (std::llabs(edits[k].second - end) > st->time_scale / 100)
+            // (a part longer than 2^62 ticks is as long as one of 2^62 for this)
+            const int64_t part = (std::max)(
+                (std::min)(scaleTicks(edits[k - 1].first, st->unitsPerSecond, m_timescale), int64_t{1} << 62),
+                -(int64_t{1} << 62));
+            const int64_t end = edits[k - 1].second + part;
+            if (std::llabs(edits[k].second - end) > st->unitsPerSecond / 100)
                 parts = true;
         }
         static std::mutex partsMtx;
@@ -3689,21 +4698,29 @@ int MovDemuxer::mov_read_moov(MOVAtom atom)
                                                          "part starts to its end, the parts left out as well.");
     }
     m_playedEdits.clear();
+}
+
+void MovDemuxer::applyEditMediaTimes()
+{
     // An audio track's edit list start in its own time scale, in nanoseconds, for a Matroska output's CodecDelay. It
     // was not read, so the priming came out as sound at the start of the track.
     for (const auto& [track, mediaTime] : m_editMediaTime)
     {
         if (track > 0 && track <= num_tracks)
-            reinterpret_cast<MOVStreamContext*>(tracks[track - 1])->editMediaTime = mediaTime;
-        if (track > 0 && track <= num_tracks && tracks[track - 1]->type == IOContextTrackType::VIDEO)
+            reinterpret_cast<MovTrack*>(tracks[track - 1])->editMediaTime = mediaTime;
+        if (track > 0 && track <= num_tracks && tracks[track - 1]->kind == IOContextTrackType::VIDEO)
             m_videoMediaTime[track] = mediaTime;
-        if (track <= 0 || track > num_tracks || tracks[track - 1]->type != IOContextTrackType::AUDIO)
+        if (track <= 0 || track > num_tracks || tracks[track - 1]->kind != IOContextTrackType::AUDIO)
             continue;
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[track - 1]);
-        if (st->time_scale > 0)
-            m_codecDelayNs[track] = mediaTime * 1000000000LL / st->time_scale;
+        const auto st = reinterpret_cast<MovTrack*>(tracks[track - 1]);
+        if (st->unitsPerSecond > 0)
+            m_codecDelayNs[track] = ticksToNs(mediaTime, st->unitsPerSecond);
     }
     m_editMediaTime.clear();
+}
+
+void MovDemuxer::findVideoLead()
+{
     // ** THE PRE-ROLL OF A CUT FILE'S VIDEO. ** A file cut without re-encoding starts its video at the key frame before
     // the cut, and its edit lists start every track at the cut: the video's edit list skips the pictures before it, and
     // the sound's edit list skips the sound before it and the encoder's priming. The video reader times the pictures
@@ -3717,154 +4734,83 @@ int MovDemuxer::mov_read_moov(MOVAtom atom)
     m_videoLeadTrack = 0;
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        if (st->type != IOContextTrackType::VIDEO || st->editMediaTime <= 0 || st->time_scale <= 0)
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->kind != IOContextTrackType::VIDEO || st->editMediaTime <= 0 || st->unitsPerSecond <= 0)
             continue;
         m_videoLeadTrack = i + 1;
         // signed, as below: read unsigned, a first offset of -1024 (a cut file written with negative composition
         // offsets) left no pre-roll, and the sound came 500 ms early
         int64_t firstOffset =
-            st->ctts_data.empty()
+            st->offsetRuns.empty()
                 ? 0
-                : static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(st->ctts_data[0].duration)));
+                : static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(st->offsetRuns[0].duration)));
         // ** H.264 THAT BEGINS INSIDE AN OPEN GROUP. ** A cut whose first sample is an I picture with B pictures shown
         // before it (a recording cut from a broadcast) has an edit list that starts at the I picture. The H.264
         // reader shows those B pictures first, as it does in a transport stream (H264StreamReader::
         // leadingPicturesOfFirst), so the picture starts with the earliest of them: the sound, timed from the I
         // picture, came early by them (125 ms for three at 24 fps). Measured from the earliest picture of the first
         // group, as for a Matroska file. H.264 only: an HEVC MP4 cut so is in step as it is (measured); VVC was not.
-        if (dynamic_cast<const MovParsedH264TrackData*>(st->parsed_priv_data) &&
-            !dynamic_cast<const MovParsedH265TrackData*>(st->parsed_priv_data) &&
-            !dynamic_cast<const MovParsedH266TrackData*>(st->parsed_priv_data) && !st->ctts_data.empty() &&
-            !st->stts_data.empty() && st->keyframes.size() > 1 && st->keyframes.front() == 1)
+        if (dynamic_cast<const MovParsedH264TrackData*>(st->converter.get()) &&
+            !dynamic_cast<const MovParsedH265TrackData*>(st->converter.get()) &&
+            !dynamic_cast<const MovParsedH266TrackData*>(st->converter.get()) && !st->offsetRuns.empty() &&
+            !st->durationRuns.empty() && st->syncSamples.size() > 1 && st->syncSamples.front() == 1)
         {
-            const uint32_t groupEnd = (std::min)(st->keyframes[1] - 1, 600u);  // samples of the first group
+            const uint32_t groupEnd = (std::min)(st->syncSamples[1] - 1, 600u);  // samples of the first group
             int64_t dts = 0, earliest = firstOffset;
             size_t sttsAt = 0, cttsAt = 0;
-            uint32_t sttsLeft = st->stts_data[0].count, cttsLeft = st->ctts_data[0].count;
+            uint32_t sttsLeft = st->durationRuns[0].count, cttsLeft = st->offsetRuns[0].count;
             for (uint32_t n = 0; n < groupEnd; ++n)
             {
                 if (sttsLeft == 0 || cttsLeft == 0)
                     break;
                 const int64_t cto =
-                    static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(st->ctts_data[cttsAt].duration)));
+                    static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(st->offsetRuns[cttsAt].duration)));
                 earliest = (std::min)(earliest, dts + cto);
-                dts += st->stts_data[sttsAt].duration;
-                if (--sttsLeft == 0 && ++sttsAt < st->stts_data.size())
-                    sttsLeft = st->stts_data[sttsAt].count;
-                if (--cttsLeft == 0 && ++cttsAt < st->ctts_data.size())
-                    cttsLeft = st->ctts_data[cttsAt].count;
+                dts += st->durationRuns[sttsAt].duration;
+                if (--sttsLeft == 0 && ++sttsAt < st->durationRuns.size())
+                    sttsLeft = st->durationRuns[sttsAt].count;
+                if (--cttsLeft == 0 && ++cttsAt < st->offsetRuns.size())
+                    cttsLeft = st->offsetRuns[cttsAt].count;
             }
             firstOffset = earliest;
         }
         const int64_t lead = st->editMediaTime - firstOffset;
         if (lead > 0)
-            m_videoLeadNs = lead * 1000000000LL / st->time_scale;
+            m_videoLeadNs = ticksToNs(lead, st->unitsPerSecond);
         break;  // the first video track times the file
     }
+}
+
+void MovDemuxer::applyEditDurations()
+{
     for (const auto& [track, duration] : m_editDuration)
         if (track > 0 && track <= num_tracks && m_timescale > 0)
         {
-            const auto st = reinterpret_cast<MOVStreamContext*>(tracks[track - 1]);
-            st->editDuration = duration * st->time_scale / m_timescale;
+            const auto st = reinterpret_cast<MovTrack*>(tracks[track - 1]);
+            st->editDuration = scaleTicks(duration, st->unitsPerSecond, m_timescale);
         }
     m_editDuration.clear();
+}
+
+void MovDemuxer::startsWithoutEditList()
+{
     // A track with no edit list is shown from the composition time of its first sample (ISO/IEC 14496-12, 8.6.6): a
     // video track whose pictures are reordered starts that much after a track that has no reordering. That was not
     // counted, so the sound of such a file, 80 to 120 ms in the files measured, came early. A track whose edit list
     // starts it is timed by that list, as before; a fragmented track's samples are timed in fragmentStartDelays.
     for (int i = 0; i < num_tracks; ++i)
     {
-        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
-        if (st->hasEditList || st->ctts_data.empty() || st->time_scale == 0 || st->chunk_offsets.empty())
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->hasEditList || st->offsetRuns.empty() || st->unitsPerSecond == 0 || st->chunkStarts.empty())
             continue;
-        const auto first = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(st->ctts_data[0].duration)));
+        const auto first =
+            static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(st->offsetRuns[0].duration)));
         if (first != 0)
-            m_trackStartNs[i + 1] = ticksToNs(first, st->time_scale);
+            m_trackStartNs[i + 1] = ticksToNs(first, st->unitsPerSecond);
     }
-    return 0;
-}
-
-int MovDemuxer::mov_read_moof(MOVAtom atom)
-{
-    MOVFragment* frag = &fragment;
-    found_moof = true;
-    frag->moof_offset = m_processedBytes - 8;
-    frag->moof_start = frag->moof_offset;
-    return mov_read_default(atom);
-}
-
-int MovDemuxer::mov_read_mvhd(MOVAtom atom)
-{
-    const int version = get_byte();  // version
-    get_be24();                      // flags
-    if (version == 1)
-    {
-        get_be64();
-        get_be64();
-    }
-    else
-    {
-        get_be32();  // creation time
-        get_be32();  // modification time
-    }
-    m_timescale = get_be32();                                           // time scale
-    const int64_t duration = (version == 1) ? get_be64() : get_be32();  // duration
-    // Every movie time is divided by this, and a zero ended the program on the spot (a hardware
-    // divide error that no catch block sees), with no word about the file.
-    if (m_timescale == 0)
-        THROW(ERR_MOV_PARSE, "MP4/MOV error: the movie header (mvhd) gives a time scale of 0")
-    // The longest of the movie's and the tracks' durations, whichever header comes first: the movie header may come
-    // after the tracks, and then it used to replace a longer track duration.
-    fileDuration = FFMAX(fileDuration, duration * 1000000000ll / m_timescale);
-    get_be32();      // preferred scale
-    get_be16();      // preferred volume
-    skip_bytes(10);  // reserved
-    skip_bytes(36);  // display matrix
-    get_be32();      // preview time
-    get_be32();      // preview duration
-    get_be32();      // poster time
-    get_be32();      // selection time
-    get_be32();      // selection duration
-    get_be32();      // current time
-    get_be32();      // next track ID
-    return 0;
 }
 
 int64_t MovDemuxer::getFileDurationNano() const { return fileDuration; }
-
-int MovDemuxer::mov_read_mdhd(MOVAtom atom)
-{
-    if (num_tracks == 0)
-        return -1;
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    const int version = get_byte();
-    if (version > 1)
-        return -1;  // unsupported
-
-    get_be24();  // flags
-    if (version == 1)
-    {
-        get_be64();
-        get_be64();
-    }
-    else
-    {
-        get_be32();  // creation time
-        get_be32();  // modification time
-    }
-    st->time_scale = get_be32();  // time_scale
-
-    const int64_t duration = version == 1 ? get_be64() : get_be32();
-    if (st->time_scale > 0)  // a zero scale gives an infinite duration, which no integer holds
-        fileDuration = FFMAX(fileDuration, (int64_t)((double)duration / st->time_scale * 1000000000));
-
-    const unsigned lang = get_be16();  // language
-    ff_mov_lang_to_iso639(lang, st->language);
-    get_be16();  // quality
-
-    return 0;
-}
 
 // A box or sample entry type as its four letters (MKTAG order: the first letter in the lowest byte)
 static std::string fourccText(const uint32_t tag)
@@ -3878,491 +4824,120 @@ static std::string fourccText(const uint32_t tag)
     return text;
 }
 
-int MovDemuxer::mov_read_stsd(MOVAtom atom)
+// An mp4a track: the AAC codec defaults are set from the fields of its sample entry, so that a usable ADTS header
+// can be built even if no esds box is found; an esds box read after them refines them
+static void seedAacDefaults(MovTrack* st)
 {
-    if (num_tracks == 0)
-        return -1;
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-
-    get_byte();  // version
-    get_be24();  // flags
-
-    const unsigned entries = get_be32();
-    // A sample description takes at least 16 bytes (size, type, reserved, data reference): as for the tables
-    // (atomLeft), a count past the box was read entry by entry far beyond the end of the file
-    if (entries > atomLeft(atom) / 16)
-        return -1;
-
-    for (unsigned pseudo_stream_id = 0; pseudo_stream_id < entries; pseudo_stream_id++)
+    if (st->converter)
     {
-        // Parsing Sample description table
-        // enum CodecID id;
-        MOVAtom a;
-        const int64_t start_pos = m_processedBytes;
-        const unsigned size = get_be32();    // size
-        const uint32_t format = get_le32();  // data format
-
-        get_be32();  // reserved
-        get_be16();  // reserved
-        get_be16();  // dref_id
-
-        st->pseudo_stream_id = pseudo_stream_id;
-        st->type = IOContextTrackType::DATA;
-        switch (format)
-        {
-        case MKTAG('a', 'v', 'c', '1'):
-        case MKTAG('a', 'v', 'c', '3'):
-        case MKTAG('d', 'v', 'a', 'v'):
-        case MKTAG('d', 'v', 'a', '1'):
-            st->type = IOContextTrackType::VIDEO;
-            st->parsed_priv_data = new MovParsedH264TrackData(this, st);
-            break;
-        case MKTAG('h', 'v', 'c', '1'):
-        case MKTAG('h', 'e', 'v', '1'):
-        case MKTAG('d', 'v', 'h', 'e'):
-        case MKTAG('d', 'v', 'h', '1'):
-            st->parsed_priv_data = new MovParsedH265TrackData(this, st);
-            st->type = IOContextTrackType::VIDEO;
-            break;
-        // VVC (ISO/IEC 14496-15, 11): its track was not recognised and was listed as Opus with a sample rate of 0, and
-        // a mux of it gave no video
-        case MKTAG('v', 'v', 'c', '1'):
-        case MKTAG('v', 'v', 'i', '1'):
-            st->parsed_priv_data = new MovParsedH266TrackData(this, st);
-            st->type = IOContextTrackType::VIDEO;
-            break;
-        case MKTAG('a', 'v', '0', '1'):
-            st->parsed_priv_data = new MovParsedAV1TrackData(this, st);
-            st->type = IOContextTrackType::VIDEO;
-            break;
-        case MKTAG('m', 'p', '4', 'a'):
-        {
-            st->type = IOContextTrackType::AUDIO;
-            auto* audioData = new MovParsedAudioTrackData(this, st);
-            audioData->isAAC = true;  // mp4a is AAC; ESDS parsing will refine params
-            st->parsed_priv_data = audioData;
-            break;
-        }
-        case MKTAG('a', 'c', '-', '3'):
-        // E-AC-3 was read as raw bytes without a sample entry of its own, and so its frames could not be counted:
-        // the join of MP4 files kept its priming at every joint
-        case MKTAG('e', 'c', '-', '3'):
-            st->type = IOContextTrackType::AUDIO;
-            st->parsed_priv_data = new MovParsedAudioTrackData(this, st);
-            break;
-        // Codecs whose samples carry nothing a reader could find them by: each sample is handed on in the form the
-        // reader of that codec takes from a Matroska file (MovParsedFramedTrackData). They were not recognised.
-        case MKTAG('O', 'p', 'u', 's'):
-            st->type = IOContextTrackType::AUDIO;
-            st->isOpus = true;
-            st->parsed_priv_data = new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Opus);
-            break;
-        case MKTAG('a', 'l', 'a', 'c'):
-            st->type = IOContextTrackType::AUDIO;
-            st->containerDataType = TRACKTYPE_ALAC;
-            st->parsed_priv_data = new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Alac);
-            break;
-        case MKTAG('v', 'p', '0', '8'):
-        case MKTAG('v', 'p', '0', '9'):
-            st->type = IOContextTrackType::VIDEO;
-            st->containerDataType = format == MKTAG('v', 'p', '0', '8') ? TRACKTYPE_VP8 : TRACKTYPE_VP9;
-            st->parsed_priv_data = new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Vpx);
-            break;
-        // Linear PCM: QuickTime's sowt (16 bit little endian), twos (16 bit big endian), in24 and in32 (big endian
-        // unless an enda box says otherwise) and lpcm (its flags say), and ISO/IEC 23003-5's ipcm (its pcmC box says)
-        case MKTAG('s', 'o', 'w', 't'):
-        case MKTAG('t', 'w', 'o', 's'):
-        case MKTAG('i', 'n', '2', '4'):
-        case MKTAG('i', 'n', '3', '2'):
-        case MKTAG('l', 'p', 'c', 'm'):
-        case MKTAG('i', 'p', 'c', 'm'):
-            st->type = IOContextTrackType::AUDIO;
-            st->pcmBigEndian = format != MKTAG('s', 'o', 'w', 't');
-            st->parsed_priv_data = new MovParsedPCMTrackData(st, format);
-            break;
-        // Floating point PCM: QuickTime's fl32 and fl64 (big endian unless an enda box says otherwise) and ISO/IEC
-        // 23003-5's fpcm (its pcmC box says). They were left out; a Matroska output and a demux now keep them, and a
-        // disc or a TS gets them as 24 bit LPCM (LPCMStreamReader::convertSamples).
-        case MKTAG('f', 'l', '3', '2'):
-        case MKTAG('f', 'l', '6', '4'):
-        case MKTAG('f', 'p', 'c', 'm'):
-            st->type = IOContextTrackType::AUDIO;
-            st->pcmBigEndian = true;
-            st->pcmFloat = true;
-            st->parsed_priv_data = new MovParsedPCMTrackData(st, format);
-            break;
-        case MKTAG('t', 'x', '3', 'g'):
-            st->type = IOContextTrackType::SUBTITLE;
-            st->parsed_priv_data = new MovParsedSRTTrackData(this, st);
-            break;
-        case MKTAG('a', 'p', '4', 'x'):  // ProRes, copied into a Matroska output only (VideoCopyStreamReader)
-        case MKTAG('a', 'p', '4', 'h'):
-        case MKTAG('a', 'p', 'c', 'h'):
-        case MKTAG('a', 'p', 'c', 'n'):
-        case MKTAG('a', 'p', 'c', 's'):
-        case MKTAG('a', 'p', 'c', 'o'):
-            st->type = IOContextTrackType::VIDEO;
-            st->containerDataType = TRACKTYPE_PRORES;
-            st->parsed_priv_data = new MovParsedVideoCopyData(
-                st, static_cast<uint32_t>(format & 0xFF) << 24 | static_cast<uint32_t>(format >> 8 & 0xFF) << 16 |
-                        static_cast<uint32_t>(format >> 16 & 0xFF) << 8 | static_cast<uint32_t>(format >> 24));
-            break;
-        case MKTAG('m', 'p', '4', 'v'):
-            // MPEG-4 Part 2, or MPEG-1 or MPEG-2 video found by its start codes as before: its esds says which
-            st->type = IOContextTrackType::VIDEO;
-            st->isMp4v = true;
-            break;
-        // Motion JPEG, as QuickTime names it: a track of pictures no reader takes, listed "Can't detect stream type".
-        // It stays a track of data, as before, so that it is not taken for the first video of the file.
-        case MKTAG('j', 'p', 'e', 'g'):
-        case MKTAG('m', 'j', 'p', 'a'):
-        case MKTAG('m', 'j', 'p', 'b'):
-            st->notMuxed = "JPEG pictures (Motion JPEG video track)";
-            break;
-        case MKTAG('w', 'v', 't', 't'):  // WebVTT, ISO/IEC 14496-30
-            st->type = IOContextTrackType::SUBTITLE;
-            st->parsed_priv_data = new MovParsedSRTTrackData(this, st, true);
-            break;
-        case MKTAG('t', 'm', 'c', 'd'):
-            st->type = IOContextTrackType::CONTROL;
-            break;
-        // An encrypted track: its sample entry is replaced by one of these (ISO/IEC 23001-7, 14496-12 8.12), and its
-        // samples cannot be read. The video was listed as Opus and the sound as the codec it was, and a mux of either
-        // gave noise. It is named now, and a meta line that names it is refused (srcleftout).
-        case MKTAG('e', 'n', 'c', 'v'):
-        case MKTAG('d', 'r', 'm', 'i'):
-            st->notMuxed = "encrypted video (sample entry " + fourccText(format) + ")";
-            break;
-        case MKTAG('e', 'n', 'c', 'a'):
-        case MKTAG('d', 'r', 'm', 's'):
-            st->notMuxed = "encrypted audio (sample entry " + fourccText(format) + ")";
-            break;
-        case MKTAG('e', 'n', 'c', 't'):
-        case MKTAG('e', 'n', 'c', 's'):
-            st->notMuxed = "an encrypted track (sample entry " + fourccText(format) + ")";
-            break;
-        default:;
-        }
-
-        if (st->type == IOContextTrackType::VIDEO)
-        {
-            get_be16();  // version
-            get_be16();  // revision level
-            get_be32();  // vendor
-            get_be32();  // temporal quality
-            get_be32();  // spatial quality
-            st->width = get_be16();
-            st->height = get_be16();
-            get_be32();                              // horiz resolution
-            get_be32();                              // vert resolution
-            get_be32();                              // data size, always 0
-            get_be16();                              // frames per samples
-            skip_bytes(32);                          // codec name, pascal string
-            st->bits_per_coded_sample = get_be16();  // depth
-            get_be16();                              // colortable id
-        }
-        else if (st->type == IOContextTrackType::AUDIO)
-        {
-            const int version = get_be16();
-            get_be16();                              // revision level
-            get_be32();                              // vendor
-            st->channels = get_be16();               // channel count
-            st->bits_per_coded_sample = get_be16();  // sample size
-            st->audio_cid = get_be16();
-            st->packet_size = get_be16();  // packet size = 0
-            st->sample_rate = static_cast<int>(get_be32() >> 16);
-            // Read QT version 1 fields. In version 0 these do not exist.
-            if (!isom)
-            {
-                if (version == 1)
-                {
-                    st->samples_per_frame = get_be32();
-                    get_be32();  // bytes per packet
-                    st->bytes_per_frame = get_be32();
-                    get_be32();  // bytes per sample
-                }
-                else if (version == 2)
-                {
-                    get_be32();                                                  // sizeof struct only
-                    st->sample_rate = static_cast<int>(av_int2dbl(get_be64()));  // float 64
-                    st->channels = get_be32();
-                    get_be32();                              // always 0x7F000000
-                    st->bits_per_coded_sample = get_be32();  // bits per channel if sound is uncompressed
-                    st->lpcmFlags = get_be32();              // lpcm format specific flags
-                    st->bytes_per_frame = get_be32();        // bytes per audio packet if constant
-                    st->samples_per_frame = get_be32();      // lpcm frames per audio packet if constant
-                    // if (format == MKTAG('l','p','c','m'))
-                    //    st->codec->codec_id = mov_get_lpcm_codec_id(st->codec->bits_per_coded_sample, flags);
-                }
-            }
-            /*
-switch (st->codec->codec_id) {
-case CODEC_ID_PCM_S8:
-case CODEC_ID_PCM_U8:
-    if (st->codec->bits_per_coded_sample == 16)
-        st->codec->codec_id = CODEC_ID_PCM_S16BE;
-    break;
-case CODEC_ID_PCM_S16LE:
-case CODEC_ID_PCM_S16BE:
-    if (st->codec->bits_per_coded_sample == 8)
-        st->codec->codec_id = CODEC_ID_PCM_S8;
-    else if (st->codec->bits_per_coded_sample == 24)
-        st->codec->codec_id =
-            st->codec->codec_id == CODEC_ID_PCM_S16BE ?
-            CODEC_ID_PCM_S24BE : CODEC_ID_PCM_S24LE;
-    break;
-// set values for old format before stsd version 1 appeared
-case CODEC_ID_MACE3:
-    sc->samples_per_frame = 6;
-    sc->bytes_per_frame = 2*st->codec->channels;
-    break;
-case CODEC_ID_MACE6:
-    sc->samples_per_frame = 6;
-    sc->bytes_per_frame = 1*st->codec->channels;
-    break;
-case CODEC_ID_ADPCM_IMA_QT:
-    sc->samples_per_frame = 64;
-    sc->bytes_per_frame = 34*st->codec->channels;
-    break;
-case CODEC_ID_GSM:
-    sc->samples_per_frame = 160;
-    sc->bytes_per_frame = 33;
-    break;
-default:
-    break;
-}
-
-bits_per_sample = av_get_bits_per_sample(st->codec->codec_id);
-if (bits_per_sample) {
-    st->codec->bits_per_coded_sample = bits_per_sample;
-    sc->sample_size = (bits_per_sample >> 3) * st->codec->channels;
-}
-            */
-        }
-        else if (st->type == IOContextTrackType::SUBTITLE)
-        {
-            const MOVAtom fake_atom(0, 0, size - (m_processedBytes - start_pos));
-            mov_read_glbl(fake_atom);
-        }
-        else
-        {
-            // other codec type, just skip (rtp, mp4s, tmcd ...)
-            skip_bytes(size - (m_processedBytes - start_pos));
-        }
-
-        // A QuickTime lpcm entry says in its flags (version 2) whether its samples are floating point; they are read
-        // as fl32 and fl64 are (MovParsedPCMTrackData::prepare)
-        if (format == MKTAG('l', 'p', 'c', 'm') && st->type == IOContextTrackType::AUDIO && (st->lpcmFlags & 1))
-            st->pcmFloat = true;
-
-        // For mp4a tracks, seed AAC codec defaults from stsd fields so that
-        // a usable ADTS header can be built even if no ESDS atom is found.
-        // ESDS parsing (via sub-atoms below) will refine these if present.
-        if (st->parsed_priv_data)
-        {
-            auto* audioData = dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data);
-            if (audioData && audioData->isAAC)
-                audioData->initAACDefaults();
-        }
-
-        // this will read extra atoms at the end (wave, alac, damr, avcC, SMI ...)
-        a.size = size - (m_processedBytes - start_pos);
-        if (a.size > atom.size)
-        {
-            THROW(ERR_MOV_PARSE, "MP4/MOV error: Invalid a.size in mov_read_stsd")
-        }
-        if (a.size > 8)
-        {
-            if (mov_read_default(a) < 0)
-                return -1;
-        }
-        else if (a.size > 0)
-            skip_bytes(a.size);
+        auto* audioData = dynamic_cast<MovParsedAudioTrackData*>(st->converter.get());
+        if (audioData && audioData->isAAC)
+            audioData->initAACDefaults();
     }
-    return 0;
-}
-
-int MovDemuxer::mov_read_stco(MOVAtom atom)
-{
-    const auto sc = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-
-    get_byte();  // version
-    get_be24();  // flags
-
-    const unsigned entries = get_be32();
-
-    if (entries > atomLeft(atom) / (atom.type == MKTAG('c', 'o', '6', '4') ? 8 : 4))
-        return -1;
-
-    // sc->chunk_count = entries;
-
-    if (atom.type == MKTAG('s', 't', 'c', 'o'))
-        for (unsigned i = 0; i < entries; i++) sc->chunk_offsets.push_back(get_be32());
-    else if (atom.type == MKTAG('c', 'o', '6', '4'))
-        for (unsigned i = 0; i < entries; i++) sc->chunk_offsets.push_back(get_be64());
-    else
-        return -1;
-
-    return 0;
-}
-
-int MovDemuxer::mov_read_glbl(MOVAtom atom)
-{
-    if (static_cast<uint64_t>(atom.size) > (1 << 30))
-        return -1;
-    Track* st = tracks[num_tracks - 1];
-    delete[] st->codec_priv;
-    st->codec_priv = new unsigned char[static_cast<size_t>(atom.size)];
-    st->codec_priv_size = static_cast<int>(atom.size);
-    get_buffer(st->codec_priv, static_cast<int>(atom.size));
-    if (st->parsed_priv_data)
-        st->parsed_priv_data->setPrivData(st->codec_priv, st->codec_priv_size);
-    return 0;
 }
 
 // The VVC configuration box is a full box: a version and flags come before the VvcDecoderConfigurationRecord (ISO/IEC
 // 14496-15, 11.2.4.2), which an avcC or hvcC does not have
-int MovDemuxer::mov_read_vvcc(MOVAtom atom)
+int MovDemuxer::readVvcC(BoxHeader atom)
 {
     if (atom.size < 4)
         return -1;
-    get_be32();  // version and flags
+    readBE32();  // version and flags
     atom.size -= 4;
-    return mov_read_glbl(atom);
-}
-
-int MovDemuxer::mov_read_hdlr(MOVAtom atom)
-{
-    get_byte();  // version
-    get_be24();  // flags
-
-    // component type
-    const unsigned ctype = get_le32();
-    if (!ctype)
-        isom = 1;
-
-    const uint32_t subtype = get_le32();  // component subtype, the handler type
-    get_be32();                           // component  manufacture
-    get_be32();                           // component flags
-    get_be32();                           // component flags mask
-
-    // The name of a media track. ISO/IEC 14496-12 has it as a string ending in a zero byte, QuickTime as a counted
-    // one; many encoders write a generic one there, which names nothing and is left out.
-    const int64_t left = atom.size - (m_processedBytes - atom.offset);
-    if (num_tracks > 0 && left > 0 && left < 1024 &&
-        (subtype == MKTAG('v', 'i', 'd', 'e') || subtype == MKTAG('s', 'o', 'u', 'n') ||
-         subtype == MKTAG('s', 'u', 'b', 't') || subtype == MKTAG('t', 'e', 'x', 't') ||
-         subtype == MKTAG('s', 'b', 't', 'l')))
-    {
-        std::string raw(static_cast<size_t>(left), '\0');
-        get_buffer(reinterpret_cast<uint8_t*>(raw.data()), static_cast<int>(left));
-        std::string name = static_cast<uint8_t>(raw[0]) == raw.size() - 1 ? raw.substr(1) : raw;
-        name = name.substr(0, name.find('\0'));
-        while (!name.empty() && static_cast<unsigned char>(name.back()) <= ' ') name.pop_back();
-        const bool generic = name.empty() || strEndWith(name, "Handler") || strStartWith(name, "Core Media") ||
-                             strStartWith(name, "ISO Media");
-        if (!generic)
-        {
-            reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1])->name = name;
-            diagReport::addName(name, "track name");
-        }
-        return 0;
-    }
-    skip_bytes(left);
-    return 0;
+    return replaceCodecPrivate(atom);
 }
 
 // An ISO meta box: a full box holding a handler and, for iTunes style metadata, an ilst. QuickTime's own meta box,
 // with no version and flags, holds keys this reader does not use and is stepped over.
-int MovDemuxer::mov_read_meta(MOVAtom atom)
+int MovDemuxer::readMeta(BoxHeader atom)
 {
     if (atom.size < 4)
         return 0;
-    if (get_be32() != 0)
+    if (readBE32() != 0)
     {
-        skip_bytes(atom.size - 4);
+        skipAhead(atom.size - 4);
         return 0;
     }
-    MOVAtom inner = atom;
+    BoxHeader inner = atom;
     inner.offset += 4;
     inner.size -= 4;
-    // Its handler (mdir) has a component type of 0, which mov_read_hdlr takes for an ISO file; a QuickTime file
+    // Its handler (mdir) has a component type of 0, which readHdlr takes for an ISO file; a QuickTime file
     // holding an ISO meta box stays a QuickTime file
-    const int wasIsom = isom;
-    const int rez = mov_read_default(inner);
-    isom = wasIsom;
+    const int wasIsom = m_isomBrand;
+    const int rez = readChildBoxes(inner);
+    m_isomBrand = wasIsom;
     return rez;
 }
 
-int MovDemuxer::mov_read_ilst(MOVAtom atom)
+int MovDemuxer::readIlst(BoxHeader atom)
 {
     m_inIlst = true;
-    itunes_metadata = 1;
-    const int rez = mov_read_default(atom);
-    itunes_metadata = 0;
+    m_itunesStyle = 1;
+    const int rez = readChildBoxes(atom);
+    m_itunesStyle = 0;
     m_inIlst = false;
     return rez;
 }
 
 // ilst covr: a data box (size, 'data', type, locale) with the picture
-int MovDemuxer::mov_read_covr(MOVAtom atom)
+int MovDemuxer::readCovr(BoxHeader atom)
 {
     if (atom.size < 16 || atom.size > (64 << 20))
     {
-        skip_bytes(atom.size);
+        skipAhead(atom.size);
         return 0;
     }
-    const uint32_t size = get_be32();
-    const uint32_t tag = get_le32();
+    const uint32_t size = readBE32();
+    const uint32_t tag = readLE32();
     if (tag != MKTAG('d', 'a', 't', 'a') || size < 16 || size > atom.size)
     {
-        skip_bytes(atom.size - 8);
+        skipAhead(atom.size - 8);
         return 0;
     }
-    m_coverType = get_be32();
-    get_be32();  // locale
+    m_coverType = readBE32();
+    readBE32();  // locale
     m_cover.resize(size - 16);
-    get_buffer(m_cover.data(), static_cast<int>(m_cover.size()));
-    skip_bytes(atom.size - size);
+    readInto(m_cover.data(), static_cast<int>(m_cover.size()));
+    skipAhead(atom.size - size);
     return 0;
 }
 
 // Nero chapters (udta/chpl): version, flags, for version 1 four more bytes, a count, then for each chapter its start in
 // units of 100 ns and its title, counted
-int MovDemuxer::mov_read_chpl(MOVAtom atom)
+int MovDemuxer::readChpl(BoxHeader atom)
 {
     const int64_t end = m_processedBytes + atom.size;
     if (atom.size < 5)
     {
-        skip_bytes(atom.size);
+        skipAhead(atom.size);
         return 0;
     }
-    const int version = get_byte();
-    get_be24();
+    const int version = readByte();
+    readBE24();
     if (version == 1)
-        get_be32();
-    const int count = get_byte();
+        readBE32();
+    const int count = readByte();
     for (int i = 0; i < count && m_processedBytes + 9 <= end; ++i)
     {
-        const int64_t start = static_cast<int64_t>(get_be64());
-        const int len = get_byte();
+        const int64_t start = static_cast<int64_t>(readBE64());
+        const int len = readByte();
         if (m_processedBytes + len > end)
             break;
         std::string title(static_cast<size_t>(len), '\0');
-        get_buffer(reinterpret_cast<uint8_t*>(title.data()), len);
+        readInto(reinterpret_cast<uint8_t*>(title.data()), len);
         // A title holds at most 255 bytes, and a writer cuts a longer one there, inside a character or not
         title.resize(wholeUtf8(title.data(), title.size()));
         m_chplChapters.emplace_back(start * 100, title);
     }
-    skip_bytes(end - m_processedBytes);
+    skipAhead(end - m_processedBytes);
     return 0;
 }
 
 // tref/chap: the tracks that hold this track's chapters as text samples. They are chapter titles, not a subtitle track.
-int MovDemuxer::mov_read_tref_chap(MOVAtom atom)
+int MovDemuxer::readTrefChap(BoxHeader atom)
 {
-    for (int64_t i = 0; i + 4 <= atom.size; i += 4) m_chapterTrackIds.push_back(get_be32());
-    skip_bytes(atom.size % 4);
+    for (int64_t i = 0; i + 4 <= atom.size; i += 4) m_chapterTrackIds.push_back(readBE32());
+    skipAhead(atom.size % 4);
     return 0;
 }
 
@@ -4376,12 +4951,12 @@ int MovDemuxer::mov_read_tref_chap(MOVAtom atom)
 //   pasp: the horizontal and vertical spacing of the pixels
 //   vpcC (VP codec configuration, version 1): profile, level, bit depth, chroma subsampling and the full range flag,
 //         then primaries, transfer and matrix (8 bits each); a VP9 stream itself carries no primaries or transfer
-int MovDemuxer::mov_read_colour(MOVAtom atom)
+int MovDemuxer::readColour(BoxHeader atom)
 {
     if (num_tracks < 1)
         return 0;
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    if (st->type != IOContextTrackType::VIDEO)
+    const auto st = reinterpret_cast<MovTrack*>(tracks[num_tracks - 1]);
+    if (st->kind != IOContextTrackType::VIDEO)
         return 0;
     auto& c = st->colour;
     const auto put = [&c](const char* key, const double value)
@@ -4396,12 +4971,12 @@ int MovDemuxer::mov_read_colour(MOVAtom atom)
     {
         if (atom.size < 10)
             return 0;
-        const uint32_t type = get_le32();
+        const uint32_t type = readLE32();
         if (type != MKTAG('n', 'c', 'l', 'x') && type != MKTAG('n', 'c', 'l', 'c'))
             return 0;
-        const int primaries = get_be16();
-        const int transfer = get_be16();
-        const int matrix = get_be16();
+        const int primaries = readBE16();
+        const int transfer = readBE16();
+        const int matrix = readBE16();
         // 2 (unspecified) says nothing, and Matroska takes the same numbers (ISO/IEC 23091-2)
         if (primaries != 2)
             put("p", primaries);
@@ -4410,7 +4985,7 @@ int MovDemuxer::mov_read_colour(MOVAtom atom)
         if (matrix != 2)
             put("m", matrix);
         if (type == MKTAG('n', 'c', 'l', 'x') && atom.size >= 11)
-            put("r", get_byte() & 0x80 ? 2 : 1);  // Matroska: 1 limited (broadcast), 2 full
+            put("r", readByte() & 0x80 ? 2 : 1);  // Matroska: 1 limited (broadcast), 2 full
         return 0;
     }
     case MKTAG('m', 'd', 'c', 'v'):
@@ -4420,13 +4995,13 @@ int MovDemuxer::mov_read_colour(MOVAtom atom)
         std::pair<double, double> xy[3];
         for (auto& [x, y] : xy)
         {
-            x = get_be16() / 50000.0;
-            y = get_be16() / 50000.0;
+            x = readBE16() / 50000.0;
+            y = readBE16() / 50000.0;
         }
-        const double wx = get_be16() / 50000.0;
-        const double wy = get_be16() / 50000.0;
-        const double lmax = get_be32() / 10000.0;
-        const double lmin = get_be32() / 10000.0;
+        const double wx = readBE16() / 50000.0;
+        const double wy = readBE16() / 50000.0;
+        const double lmax = readBE32() / 10000.0;
+        const double lmin = readBE32() / 10000.0;
         if (lmax <= 0)
             return 0;
         // The order of the three primaries is the writer's (the SEI suggests green, blue, red); told apart by where
@@ -4459,12 +5034,12 @@ int MovDemuxer::mov_read_colour(MOVAtom atom)
         {
             if (atom.size < 8)
                 return 0;
-            get_be32();  // version, flags
+            readBE32();  // version, flags
         }
         else if (atom.size < 4)
             return 0;
-        const int cll = get_be16();
-        const int fall = get_be16();
+        const int cll = readBE16();
+        const int fall = readBE16();
         if (cll)
             put("cll", cll);
         if (fall)
@@ -4474,20 +5049,20 @@ int MovDemuxer::mov_read_colour(MOVAtom atom)
     case MKTAG('p', 'a', 's', 'p'):
         if (atom.size < 8)
             return 0;
-        st->paspH = get_be32();
-        st->paspV = get_be32();
+        st->paspH = readBE32();
+        st->paspV = readBE32();
         return 0;
     case MKTAG('v', 'p', 'c', 'C'):
     {
-        if (atom.size < 10 || get_byte() != 1)
+        if (atom.size < 10 || readByte() != 1)
             return 0;
-        get_be24();  // flags
-        get_byte();  // profile
-        get_byte();  // level
-        const int depthChromaRange = get_byte();
-        const int primaries = get_byte();
-        const int transfer = get_byte();
-        const int matrix = get_byte();
+        readBE24();  // flags
+        readByte();  // profile
+        readByte();  // level
+        const int depthChromaRange = readByte();
+        const int primaries = readByte();
+        const int transfer = readByte();
+        const int matrix = readByte();
         if (c.find("p") == c.end() && primaries != 2)  // a colr box says it too, and says more (the range)
             put("p", primaries);
         if (c.find("t") == c.end() && transfer != 2)
@@ -4541,15 +5116,15 @@ std::vector<AVChapter> MovDemuxer::getChapters()
 // Read by the sample tables with a reader of its own, as the demux may be under way.
 std::vector<AVChapter> MovDemuxer::chapterTrackChapters() const
 {
-    const MOVStreamContext* sc = nullptr;
+    const MovTrack* sc = nullptr;
     for (int i = 0; i < num_tracks && !sc; ++i)
     {
-        const auto st = reinterpret_cast<const MOVStreamContext*>(tracks[i]);
+        const auto st = reinterpret_cast<const MovTrack*>(tracks[i]);
         if (st->trackId &&
             std::find(m_chapterTrackIds.begin(), m_chapterTrackIds.end(), st->trackId) != m_chapterTrackIds.end())
             sc = st;
     }
-    if (!sc || sc->time_scale == 0 || sc->chunk_offsets.empty() || sc->stsc_data.empty())
+    if (!sc || sc->unitsPerSecond == 0 || sc->chunkStarts.empty() || sc->chunkRuns.empty())
         return {};
     File f;
     if (!f.open(m_fileName.c_str(), File::ofRead))
@@ -4559,20 +5134,20 @@ std::vector<AVChapter> MovDemuxer::chapterTrackChapters() const
     size_t sttsIndex = 0;
     uint32_t sttsUsed = 0;
     int64_t time = 0;
-    size_t samples = sc->m_index.size();  // a size for every sample, or for all of them, and the count from stts
-    if (sc->sample_size)
+    size_t samples = sc->sampleSizes.size();  // a size for every sample, or for all of them, and the count from stts
+    if (sc->oneSampleSize)
     {
         samples = 0;
-        for (const auto& e : sc->stts_data) samples += e.count;
+        for (const auto& e : sc->durationRuns) samples += e.count;
     }
-    for (size_t chunk = 0; chunk < sc->chunk_offsets.size() && sample < samples && out.size() < 10000; ++chunk)
+    for (size_t chunk = 0; chunk < sc->chunkStarts.size() && sample < samples && out.size() < 10000; ++chunk)
     {
         size_t entry = 0;  // the stsc entry this chunk falls under (chunks count from 1)
-        while (entry + 1 < sc->stsc_data.size() && sc->stsc_data[entry + 1].first <= chunk + 1) ++entry;
-        int64_t pos = sc->chunk_offsets[chunk];
-        for (unsigned n = 0; n < sc->stsc_data[entry].count && sample < samples; ++n, ++sample)
+        while (entry + 1 < sc->chunkRuns.size() && sc->chunkRuns[entry + 1].first <= chunk + 1) ++entry;
+        int64_t pos = sc->chunkStarts[chunk];
+        for (unsigned n = 0; n < sc->chunkRuns[entry].count && sample < samples; ++n, ++sample)
         {
-            const uint32_t size = sc->sample_size ? sc->sample_size : sc->m_index[sample];
+            const uint32_t size = sc->oneSampleSize ? sc->oneSampleSize : sc->sampleSizes[sample];
             uint8_t buf[2 + 1024];
             const auto want = static_cast<int>((std::min)(size, static_cast<uint32_t>(sizeof(buf))));
             std::string title;
@@ -4590,16 +5165,16 @@ std::vector<AVChapter> MovDemuxer::chapterTrackChapters() const
                                      : static_cast<size_t>(len));
             }
             diagReport::addName(title, "chapter name");
-            out.emplace_back(time * 1000000000LL / sc->time_scale, title);
+            out.emplace_back(ticksToNs(time, sc->unitsPerSecond), title);
             pos += size;
-            while (sttsIndex < sc->stts_data.size() && sttsUsed >= sc->stts_data[sttsIndex].count)
+            while (sttsIndex < sc->durationRuns.size() && sttsUsed >= sc->durationRuns[sttsIndex].count)
             {
                 ++sttsIndex;
                 sttsUsed = 0;
             }
-            if (sttsIndex < sc->stts_data.size())
+            if (sttsIndex < sc->durationRuns.size())
             {
-                time += sc->stts_data[sttsIndex].duration;
+                time += sc->durationRuns[sttsIndex].duration;
                 ++sttsUsed;
             }
         }
@@ -4640,249 +5215,6 @@ std::vector<std::vector<uint8_t>> MovDemuxer::getPassThroughAttachments()
     return {attached};
 }
 
-int MovDemuxer::mov_read_ftyp(MOVAtom atom)
-{
-    const uint32_t type = get_le32();
-    if (type != MKTAG('q', 't', ' ', ' '))
-        isom = 1;
-    get_be32();  // minor version
-    skip_bytes(atom.size - 8);
-    return 0;
-}
-
-int MovDemuxer::mp4_read_descr(int* tag)
-{
-    *tag = get_byte();
-    int len = 0;
-    int count = 4;
-    while (count--)
-    {
-        const int c = get_byte();
-        len = (len << 7) | (c & 0x7f);
-        if (!(c & 0x80))
-            break;
-    }
-    return len;
-}
-
-int MovDemuxer::mov_read_esds(MOVAtom atom)
-{
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    get_be32();  // version + flags
-    int tag;
-    mp4_read_descr(&tag);  // len
-    get_be16();            // ID
-    if (tag == MP4ESDescrTag)
-        get_byte();        // priority
-    mp4_read_descr(&tag);  // len
-    if (tag == MP4DecConfigDescrTag)
-    {
-        const uint8_t object_type_id = get_byte();
-        // JPEG, PNG and JPEG 2000 pictures in an mp4v sample entry (object types 0x6C, 0x6D and 0x6E): no reader takes
-        // them, and the track was listed "Can't detect stream type", as if it were damaged
-        if (st->isMp4v && object_type_id >= 0x6C && object_type_id <= 0x6E)
-            st->notMuxed = object_type_id == 0x6C   ? "JPEG pictures (video track)"
-                           : object_type_id == 0x6D ? "PNG pictures (video track)"
-                                                    : "JPEG 2000 pictures (video track)";
-        // The object type says what the track holds (ISO/IEC 14496-1, 7.2.6.6.2, and the MP4 registration
-        // authority's list). Only AAC carries the decoder specific information below, and the track was left marked as
-        // AAC whenever that was missing: MP3, MP2 and DTS in an mp4a sample entry got an ADTS header on every frame,
-        // were listed as AAC and muxed to nothing. Anything that is not AAC goes on as it is stored, framed by its own
-        // headers, and the codec readers find it by those.
-        if (auto* audioData = dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data))
-        {
-            audioData->isAAC =
-                object_type_id == 0x40 || object_type_id == 0x66 || object_type_id == 0x67 || object_type_id == 0x68;
-            if (audioData->isAAC)
-                audioData->setObjectTypeIndication(object_type_id);
-        }
-        get_byte();  // stream type
-        get_be24();  // buffer size db
-        get_be32();  // max bitrate
-        get_be32();  // avg bitrate
-        const int len = mp4_read_descr(&tag);
-        if (tag == MP4DecSpecificDescrTag)
-        {
-            if (static_cast<uint64_t>(len) > (1 << 30) || static_cast<uint64_t>(len) < 2)
-                return -1;
-            st->codec_priv = new unsigned char[len];
-            st->codec_priv_size = len;
-            get_buffer(st->codec_priv, len);
-            // MPEG-4 Part 2 (Visual, object type 0x20): no reader of tsMuxeR understands it, and it is copied into a
-            // Matroska output as it is, its VOS and VOL headers, the decoder specific information, in front
-            if (object_type_id == 0x20 && st->isMp4v && !st->parsed_priv_data)
-            {
-                st->containerDataType = TRACKTYPE_MP4V;
-                st->parsed_priv_data = new MovParsedVideoCopyData(st, 0x6D703476);  // 'mp4v'
-                st->parsed_priv_data->setPrivData(st->codec_priv, st->codec_priv_size);
-                return 0;
-            }
-            // Vorbis, object type 0xDD: its three headers, Xiph laced as in a Matroska CodecPrivate, are the decoder
-            // specific information
-            if (object_type_id == 0xDD && dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data))
-            {
-                delete st->parsed_priv_data;
-                st->containerDataType = TRACKTYPE_VORBIS;
-                st->parsed_priv_data = new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Vorbis);
-                st->parsed_priv_data->setPrivData(st->codec_priv, st->codec_priv_size);
-                return 0;
-            }
-            if (st->parsed_priv_data)
-            {
-                // object_type_id 0x40 = Audio ISO/IEC 14496-3 (AAC)
-                // 0x66/0x67/0x68 = MPEG-2 AAC profiles
-                const bool isAAC = (object_type_id == 0x40 || object_type_id == 0x66 || object_type_id == 0x67 ||
-                                    object_type_id == 0x68);
-                auto* audioData = dynamic_cast<MovParsedAudioTrackData*>(st->parsed_priv_data);
-                if (audioData)
-                {
-                    audioData->isAAC = isAAC;
-                    // setPrivData uses readConfig() to properly parse the
-                    // AudioSpecificConfig (profile, sample rate, channels).
-                    st->parsed_priv_data->setPrivData(st->codec_priv, st->codec_priv_size);
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-// ReSharper disable once CppMemberFunctionMayBeStatic
-int MovDemuxer::mov_read_dref(MOVAtom atom)
-{
-    /*
-    MOVStreamContext* st = reinterpret_cast<MOVStreamContext*> tracks[num_tracks-1];
-get_be32(); // version + flags
-int entries = get_be32();
-    st->drefs.resize(entries);
-
-for (int i = 0; i < entries; i++) {
-    uint32_t size = get_be32();
-    int64_t next = m_processedBytes + size - 4;
-    MOVDref *dref = &(st->drefs[i]);
-    dref->type = get_le32();
-            get_be32(); // version + flags
-    if (dref->type == MKTAG('a','l','i','s') && size > 150) {
-        int volume_len = get_byte();
-            }
-    }
-    */
-    return 0;
-}
-int MovDemuxer::mov_read_stsc(MOVAtom atom)
-{
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
-    get_byte();  // version
-    get_be24();  // flags
-
-    const unsigned entries = get_be32();
-    if (entries > atomLeft(atom) / 12)
-        return -1;
-    st->stsc_data.resize(entries);
-
-    for (unsigned i = 0; i < entries; i++)
-    {
-        st->stsc_data[i].first = get_be32();
-        st->stsc_data[i].count = get_be32();
-        st->stsc_data[i].id = get_be32();
-    }
-    return 0;
-}
-
-int MovDemuxer::mov_read_wave(MOVAtom atom)
-{
-    if (static_cast<uint64_t>(atom.size) > (1 << 30))
-        return -1;
-    /*
-if (st->codec->codec_id == CODEC_ID_QDM2) {
-    // pass all frma atom to codec, needed at least for QDM2
-    av_free(st->codec->extradata);
-    st->codec->extradata = av_mallocz(atom.size + FF_INPUT_BUFFER_PADDING_SIZE);
-    if (!st->codec->extradata)
-        return AVERROR(ENOMEM);
-    st->codec->extradata_size = atom.size;
-    get_buffer(pb, st->codec->extradata, atom.size);
-} else
-    */
-    if (atom.size > 8)
-    {  // to read frma, esds atoms
-        if (mov_read_default(atom) < 0)
-            return -1;
-    }
-    else
-        skip_bytes(atom.size);
-    return 0;
-}
-
-// The edit list of a track. Each entry is a duration, a media time and a media rate: 20 bytes in version 1, 12 in
-// version 0. The rate was read once after the list instead of with each entry, so every entry after the first was read
-// 4 bytes out of step, and the count was taken as written, so a count larger than the box made the reading run on
-// through what follows it. The entries are now read whole, and no more of them than the box holds.
-//
-// An empty edit (media time -1) at the start delays the track. The delay is the sum of the empty edits before the
-// first edit that shows media; it used to be the last empty edit anywhere in the list. It is in movie time, so it is
-// kept in movie units here and converted once the whole movie box is read, with this file's own movie header: the
-// header may come after the tracks, which the format allows, and in a join the next file's header was not read yet.
-int MovDemuxer::mov_read_elst(MOVAtom atom)
-{
-    if (num_tracks > 0)
-        reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1])->hasEditList = true;
-    const int version = get_byte();
-    get_be24();                              // flags
-    const unsigned edit_count = get_be32();  // entries
-
-    const int64_t entrySize = version == 1 ? 20 : 12;
-    const int64_t fits = atom.size > 8 ? (atom.size - 8) / entrySize : 0;
-    unsigned count = edit_count;
-    if (count > fits)
-    {
-        LTRACE(LT_WARN, 2,
-               "Warning: the edit list (elst) of track #" << num_tracks << " gives " << edit_count
-                                                          << " entries, but its box holds only " << fits
-                                                          << ". Only those are read.");
-        count = static_cast<unsigned>(fits);
-    }
-    int64_t leadingEmpty = 0;
-    bool leading = true;
-    for (unsigned i = 0; i < count; i++)
-    {
-        int64_t duration = 0;
-        int64_t mediaTime = 0;
-        bool empty = false;
-        if (version == 1)
-        {
-            duration = get_be64();
-            mediaTime = static_cast<int64_t>(get_be64());
-            empty = mediaTime == -1;
-        }
-        else
-        {
-            duration = get_be32();
-            const uint32_t raw = get_be32();
-            empty = raw == UINT_MAX;
-            mediaTime = empty ? -1 : static_cast<int64_t>(raw);
-        }
-        get_be32();  // media rate
-        if (leading && empty)
-            leadingEmpty += duration;
-        else
-        {
-            if (!empty)
-                m_playedEdits[num_tracks].emplace_back(duration, mediaTime);
-            // The first edit that plays something: where in the media it starts. For AAC that is the priming the
-            // encoder put in front, 1024 or 2112 samples, which a player skips.
-            if (leading && mediaTime > 0)
-                m_editMediaTime[num_tracks] = mediaTime;
-            if (leading)
-                m_editDuration[num_tracks] = duration;
-            leading = false;
-        }
-    }
-    if (leadingEmpty > 0)
-        m_emptyEditUnits[num_tracks] = leadingEmpty;
-    return 0;
-}
-
 double MovDemuxer::getTrackFps(const uint32_t trackId)
 {
     // Bounds checked, as MatroskaDemuxer::getTrackFps is, and as getTrackCodecPrivate a few
@@ -4895,8 +5227,1382 @@ double MovDemuxer::getTrackFps(const uint32_t trackId)
     // 2.18.4 and 2.18.5 with an access violation.
     if (trackId == 0 || static_cast<int>(trackId) > num_tracks)
         return 0.0;
-    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[trackId - 1]);
+    const auto st = reinterpret_cast<MovTrack*>(tracks[trackId - 1]);
     return st->fps;
 }
 
+// The stts of the track as it stands, in its time scale; the frame is the length most of its samples have. A fragmented
+// file (no stts) gives none.
+bool MovDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
+{
+    if (trackId == 0 || static_cast<int>(trackId) > num_tracks)
+        return false;
+    const auto st = reinterpret_cast<MovTrack*>(tracks[trackId - 1]);
+    if (st->durationRuns.empty() || st->unitsPerSecond == 0 || st->fps <= 0)
+        return false;
+    std::map<int64_t, uint64_t> samplesOf;
+    std::vector<std::pair<int64_t, int64_t>> runs;
+    for (const auto& e : st->durationRuns)
+    {
+        if (e.count == 0)
+            continue;
+        runs.emplace_back(e.count, e.duration);
+        samplesOf[e.duration] += e.count;
+    }
+    if (runs.empty())
+        return false;
+    steps.frame = std::max_element(samplesOf.begin(), samplesOf.end(),
+                                   [](const auto& a, const auto& b) { return a.second < b.second; })
+                      ->first;
+    if (steps.frame <= 0 ||
+        std::fabs(st->fps * static_cast<double>(steps.frame) / static_cast<double>(st->unitsPerSecond) - 1.0) > 0.001)
+        return false;
+    steps.tolerance = 1;
+    steps.edgesFree = true;
+    steps.parts.push_back(std::move(runs));
+    return true;
+}
+
 void MovDemuxer::setFileIterator(FileNameIterator* itr) { m_fileIterator = itr; }
+
+// ** THE BOX LAYER. ** Box framing, the walk over the child boxes of a box, and the reader of each box type.
+
+// The language of a media header into lang (three letters and a zero); false where it gives none
+static bool mediaLanguage(const unsigned code, std::string& lang)
+{
+    char letters[3];
+    if (code > 138)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            const unsigned letter = ((code >> (10 - 5 * i)) & 0x1F) + 0x60;
+            if (letter < 'a' || letter > 'z')
+                return false;
+            letters[i] = static_cast<char>(letter);
+        }
+    }
+    else
+    {
+        const char* known = macLanguageLetters(code);
+        if (known[0] == 0)
+            return false;
+        memcpy(letters, known, 3);
+    }
+    lang.assign(letters, 3);
+    return true;
+}
+
+// The type of a box as its four bytes, as they are
+static std::string boxTypeText(const uint32_t type)
+{
+    std::string text;
+    for (int i = 0; i < 4; ++i) text += static_cast<char>(type >> (8 * i) & 0xFF);
+    return text;
+}
+
+// a + b, at the 64-bit limits where it runs past them
+static int64_t addSaturated(const int64_t a, const int64_t b)
+{
+    if (b > 0 && a > INT64_MAX - b)
+        return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b)
+        return INT64_MIN;
+    return a + b;
+}
+
+// The private bytes of a track become data; handed to its reader where told to
+static void setCodecPrivate(MovTrack* st, const std::vector<uint8_t>& data, const bool hand)
+{
+    st->codecPrivate = data;
+    st->codecPrivateGiven = true;
+    if (hand && st->converter)
+        st->converter->setPrivData(st->codecPrivate.data(), st->codecPrivateSize());
+}
+
+// The reader of a track's samples becomes reader, which the track then owns
+static void setTrackReader(MovTrack* st, ParsedTrackPrivData* reader) { st->converter.reset(reader); }
+
+// The count of a table: false where the box cannot hold that many entries of entrySize bytes (left: what the box has
+// after the count, negative where the count itself was read past it; the division rounds toward 0)
+static bool tableFits(const uint32_t count, const int64_t left, const int64_t entrySize)
+{
+    return static_cast<int64_t>(count) <= left / entrySize;
+}
+
+MovTrack* MovDemuxer::latestTrack() const
+{
+    return num_tracks > 0 ? reinterpret_cast<MovTrack*>(tracks[num_tracks - 1]) : nullptr;
+}
+
+void MovDemuxer::readHeaders()
+{
+    m_headerWalkEnd = 0;
+    m_walkStopped = false;
+    m_boxDepth = 0;
+    m_inTrak = false;
+    m_inIlst = false;
+    m_itunesStyle = 0;
+    m_boxLimit = m_fileSize;
+    const int rez = readChildBoxes(BoxHeader(0, m_processedBytes, -1));
+    m_boxDepth = 0;
+    if (rez < 0)
+        THROW(ERR_MOV_PARSE, "error reading header")
+    if (!m_moovFound)
+        THROW(ERR_MOV_PARSE, "moov atom not found")
+}
+
+// The rest of a box up to end, not read. A long one in the file is reached by a seek.
+void MovDemuxer::skipBoxRest(const int64_t end)
+{
+    const int64_t rest = end - m_processedBytes;
+    if (rest <= 0)
+        return;
+    if (!m_memoryOnly && rest > (4 << 20) && end < m_fileSize)
+        seekOnFreshReader(end);
+    else
+        skipAhead(static_cast<uint64_t>(rest));
+}
+
+// Says once per file that a box ends inside its contents
+void MovDemuxer::warnShortBox(const BoxHeader& box)
+{
+    if (m_overreadWarnings != 0)
+        return;
+    m_overreadWarnings = 1;
+    LTRACE(LT_WARN, 2,
+           "Warning: the MP4 box '" << boxTypeText(box.type) << "' at byte " << box.start
+                                    << " holds less than its contents; reading goes on where the box says it "
+                                       "ends.");
+}
+
+// A box whose reader took more than the box holds: reading goes back to where the box ends
+void MovDemuxer::stepBackTo(const BoxHeader& box, const int64_t end)
+{
+    warnShortBox(box);
+    if (m_memoryOnly)
+    {
+        m_curPos -= m_processedBytes - end;
+        m_processedBytes = end;
+    }
+    else
+        seekOnFreshReader(end);
+}
+
+// Whether the header walk has read what it needs, once a box that ends at boxEnd was read
+bool MovDemuxer::headerWalkDone(const int64_t boxEnd) const
+{
+    if (m_moofFound)
+        return boxEnd >= m_boxLimit;
+    return !m_mdat_data.empty() && m_moovFound && m_trackExtends.empty();
+}
+
+// Whether a box says something by being there, also without contents
+static bool countsWhenEmpty(const uint32_t type)
+{
+    return type == MKTAG('f', 't', 'y', 'p') || type == MKTAG('m', 'o', 'o', 'v') ||
+           type == MKTAG('t', 'r', 'a', 'k') || type == MKTAG('m', 'o', 'o', 'f');
+}
+
+// Whether a box without contents lacks fields that every box of its type has
+static bool needsContents(const uint32_t type)
+{
+    static constexpr uint32_t withFields[] = {
+        MKTAG('m', 'v', 'h', 'd'), MKTAG('m', 'd', 'h', 'd'), MKTAG('h', 'd', 'l', 'r'), MKTAG('e', 'l', 's', 't'),
+        MKTAG('e', 's', 'd', 's'), MKTAG('s', 't', 's', 'd'), MKTAG('s', 't', 't', 's'), MKTAG('c', 't', 't', 's'),
+        MKTAG('s', 't', 's', 's'), MKTAG('s', 't', 's', 'z'), MKTAG('s', 't', 's', 'c'), MKTAG('s', 't', 'c', 'o'),
+        MKTAG('c', 'o', '6', '4'), MKTAG('t', 'r', 'e', 'x'), MKTAG('t', 'f', 'h', 'd'), MKTAG('t', 'r', 'u', 'n'),
+        MKTAG('t', 'r', 'k', 'n')};
+    return (type & 0xFF) == 0xA9 ||
+           std::find(std::begin(withFields), std::end(withFields), type) != std::end(withFields);
+}
+
+// The child boxes of a box; with a negative size, the boxes up to the end of the data
+int MovDemuxer::readChildBoxes(BoxHeader atom)
+{
+    if (m_boxDepth >= 64)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the boxes of the file nest more than 64 deep")
+    ++m_boxDepth;
+    const bool topLevel = m_boxDepth == 1;
+    const bool hasEnd = atom.size >= 0;
+    const int64_t parentEnd = atom.offset + atom.size;
+    const int64_t levelEnd = hasEnd ? (std::min)(parentEnd, m_boxLimit) : m_boxLimit;
+    int rez = 0;
+    while (!m_isEOF)
+    {
+        // The header is read only as far as it lies inside this level; one that does not is no box
+        const int64_t boxStart = m_processedBytes;
+        const int64_t left = levelEnd - boxStart;
+        if (left < static_cast<int64_t>(mp4BoxHeaderSize(0)))
+        {
+            // at the end of the file: what is left of it counts as read, and the reader is told that nothing follows
+            if (!hasEnd)
+                readBE64();
+            break;
+        }
+        const uint32_t size32 = readBE32();
+        const uint32_t type = readLE32();
+        const auto headerSize = static_cast<int64_t>(mp4BoxHeaderSize(size32));
+        uint64_t size64 = size32 == 1 && left >= headerSize ? static_cast<uint64_t>(readBE64()) : 0;
+        // a 64-bit size of 8 leaves out its own bytes and says nothing: the box takes what is left of this level
+        if (size64 == 8)
+            size64 = static_cast<uint64_t>(left);
+        if (m_isEOF)
+            break;
+        const Mp4BoxExtent extent =
+            mp4BoxExtent(static_cast<uint64_t>(boxStart), size32, size64,
+                         hasEnd ? std::optional<uint64_t>(static_cast<uint64_t>(parentEnd)) : std::nullopt,
+                         static_cast<uint64_t>(m_boxLimit));
+        if (!extent.isBox)
+            break;
+        if (extent.pastData && m_pastEndWarnings == 0)
+        {
+            m_pastEndWarnings = 1;
+            static std::mutex pastMtx;
+            static std::set<std::string> pastWarned;  // a job opens a file more than once
+            const std::lock_guard<std::mutex> lock(pastMtx);
+            if (!traceWarnings::silent && pastWarned.insert(m_fileName + "|" + std::to_string(boxStart)).second)
+                LTRACE(LT_WARN, 2,
+                       "Warning: the MP4 box '" << boxTypeText(type) << "' at byte " << boxStart << " says it is "
+                                                << extent.statedSize << " bytes long, " << extent.missing
+                                                << " more than the file holds; it is read up to the end of the file.");
+        }
+        const auto payloadAt = static_cast<int64_t>(extent.payload);
+        const auto end = static_cast<int64_t>(extent.end);
+        const BoxHeader box(type, payloadAt, end - payloadAt, payloadAt - boxStart);
+        // A box without contents has nothing for its reader. The few that count all the same do so only where more
+        // follows in the box around them.
+        const bool lastOfParent = hasEnd && end >= levelEnd;
+        if (box.size == 0 && !lastOfParent && needsContents(type))
+            warnShortBox(box);
+        rez = box.size > 0 || (countsWhenEmpty(type) && !lastOfParent) ? readBox(box) : 0;
+        // the end of the header walk comes first: a box after which the walk ends ends it whatever its reader said
+        if (!m_walkStopped && headerWalkDone(end))
+            m_walkStopped = true;
+        if (m_walkStopped)
+        {
+            rez = 0;
+            if (topLevel)
+                m_headerWalkEnd = end;
+            break;
+        }
+        if (rez < 0)
+            break;
+        if (m_processedBytes < end)
+            skipBoxRest(end);
+        else if (m_processedBytes > end)
+            stepBackTo(box, end);
+    }
+    // a walk that ends before the end of a short box, not by an error or the end of the header walk, steps over the
+    // rest of it
+    if (rez >= 0 && !m_walkStopped && hasEnd && atom.size < 524287 && m_processedBytes < parentEnd)
+        skipAhead(static_cast<uint64_t>(parentEnd - m_processedBytes));
+    --m_boxDepth;
+    return rez < 0 ? rez : 0;
+}
+
+int MovDemuxer::readBox(const BoxHeader& box)
+{
+    if ((box.type & 0xFF) == 0xA9)
+        return readUserText(box);
+    switch (box.type)
+    {
+    case MKTAG('f', 't', 'y', 'p'):
+        return readFtyp(box);
+    case MKTAG('m', 'o', 'o', 'v'):
+        return readMoov(box);
+    case MKTAG('m', 'v', 'h', 'd'):
+        return readMvhd(box);
+    case MKTAG('t', 'r', 'a', 'k'):
+        return readTrak(box);
+    case MKTAG('m', 'd', 'i', 'a'):
+    case MKTAG('m', 'i', 'n', 'f'):
+    case MKTAG('d', 'i', 'n', 'f'):
+    case MKTAG('s', 't', 'b', 'l'):
+    case MKTAG('e', 'd', 't', 's'):
+    case MKTAG('u', 'd', 't', 'a'):
+    case MKTAG('t', 'r', 'e', 'f'):
+    case MKTAG('m', 'v', 'e', 'x'):
+    case MKTAG('t', 'r', 'a', 'f'):
+        return readChildBoxes(box);
+    case MKTAG('h', 'd', 'l', 'r'):
+        return readHdlr(box);
+    case MKTAG('m', 'e', 't', 'a'):
+        return readMeta(box);
+    case MKTAG('i', 'l', 's', 't'):
+        return readIlst(box);
+    case MKTAG('c', 'o', 'v', 'r'):
+        return m_inIlst ? readCovr(box) : 0;
+    case MKTAG('c', 'h', 'p', 'l'):
+        return readChpl(box);
+    case MKTAG('c', 'h', 'a', 'p'):
+        return readTrefChap(box);
+    case MKTAG('t', 'r', 'k', 'n'):
+        return readTrkn(box);
+    case MKTAG('m', 'd', 'a', 't'):
+        return readMdat(box);
+    case MKTAG('w', 'i', 'd', 'e'):
+        return readWide(box);
+    case MKTAG('m', 'o', 'o', 'f'):
+        return readMoof(box);
+    case MKTAG('t', 'r', 'e', 'x'):
+        return readTrex(box);
+    case MKTAG('t', 'f', 'h', 'd'):
+        return readTfhd(box);
+    case MKTAG('t', 'f', 'd', 't'):
+        return readTfdt(box);
+    case MKTAG('t', 'r', 'u', 'n'):
+        return readTrun(box);
+    case MKTAG('c', 'm', 'o', 'v'):
+        return readCmov(box);
+    case MKTAG('w', 'a', 'v', 'e'):
+        return readWave(box);
+    default:
+        break;
+    }
+    // the boxes of a track: nothing is read of them before the first trak
+    if (num_tracks < 1)
+        return 0;
+    switch (box.type)
+    {
+    case MKTAG('t', 'k', 'h', 'd'):
+        return readTkhd(box);
+    case MKTAG('m', 'd', 'h', 'd'):
+        return readMdhd(box);
+    case MKTAG('s', 't', 's', 'd'):
+        return readStsd(box);
+    case MKTAG('s', 't', 't', 's'):
+        return readStts(box, false);
+    case MKTAG('c', 't', 't', 's'):
+        return readStts(box, true);
+    case MKTAG('s', 't', 's', 's'):
+        return readStss(box);
+    case MKTAG('s', 't', 's', 'z'):
+        return readStsz(box);
+    case MKTAG('s', 't', 's', 'c'):
+        return readStsc(box);
+    case MKTAG('s', 't', 'c', 'o'):
+        return readChunkOffsets(box, false);
+    case MKTAG('c', 'o', '6', '4'):
+        return readChunkOffsets(box, true);
+    case MKTAG('e', 'l', 's', 't'):
+        return readElst(box);
+    case MKTAG('e', 's', 'd', 's'):
+        return readEsds(box);
+    case MKTAG('s', 'r', 'a', 't'):
+        return readSrat(box);
+    case MKTAG('e', 'n', 'd', 'a'):
+        return readEnda(box);
+    case MKTAG('a', 'v', 'c', 'C'):
+    case MKTAG('h', 'v', 'c', 'C'):
+    case MKTAG('a', 'v', '1', 'C'):
+    case MKTAG('m', 'v', 'c', 'C'):
+    case MKTAG('g', 'l', 'b', 'l'):
+    case MKTAG('d', 'O', 'p', 's'):
+    case MKTAG('p', 'c', 'm', 'C'):
+        return replaceCodecPrivate(box);
+    case MKTAG('v', 'v', 'c', 'C'):
+        return readVvcC(box);
+    case MKTAG('a', 'v', 's', 's'):
+    case MKTAG('a', 'l', 'a', 'c'):
+    case MKTAG('f', 'i', 'e', 'l'):
+    case MKTAG('j', 'p', '2', 'h'):
+        return appendCodecBox(box);
+    case MKTAG('c', 'o', 'l', 'r'):
+    case MKTAG('m', 'd', 'c', 'v'):
+    case MKTAG('c', 'l', 'l', 'i'):
+    case MKTAG('C', 'o', 'L', 'L'):
+    case MKTAG('p', 'a', 's', 'p'):
+    case MKTAG('v', 'p', 'c', 'C'):
+        return latestTrack()->kind == IOContextTrackType::VIDEO ? readColour(box) : 0;
+    default:
+        return 0;
+    }
+}
+
+int MovDemuxer::readFtyp(const BoxHeader& /*box*/)
+{
+    const uint32_t brand = readLE32();
+    readBE32();  // minor version
+    if (brand != MKTAG('q', 't', ' ', ' '))
+        m_isomBrand = 1;
+    return 0;
+}
+
+int MovDemuxer::readMoov(const BoxHeader& box)
+{
+    const int rez = readChildBoxes(box);
+    if (rez < 0)
+        return rez;
+    m_moovFound = 1;
+    endOfMoov();
+    return 0;
+}
+
+int MovDemuxer::readMvhd(const BoxHeader& /*box*/)
+{
+    const int version = readByte();
+    readBE24();  // flags
+    uint32_t timeScale;
+    int64_t duration;
+    if (version == 1)
+    {
+        skipAhead(16);  // creation and modification time
+        timeScale = readBE32();
+        duration = readBE64();
+    }
+    else
+    {
+        skipAhead(8);
+        timeScale = readBE32();
+        duration = readBE32();
+    }
+    skipAhead(80);  // rate, volume, matrix, and the times and the track ID after it
+    if (timeScale == 0)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the movie header (mvhd) gives a time scale of 0")
+    m_timescale = timeScale;
+    if (const int64_t ns = ticksToNs(duration, timeScale); ns != INT64_MAX)
+        fileDuration = (std::max)(fileDuration, ns);
+    return 0;
+}
+
+int MovDemuxer::readTrak(const BoxHeader& box)
+{
+    if (num_tracks >= MAX_STREAMS)
+        THROW(ERR_SOURCE, "Too many tracks. Max supported tracks count: " << MAX_STREAMS)
+    auto* st = new MovTrack();
+    st->kind = IOContextTrackType::DATA;
+    tracks[num_tracks++] = st;
+    st->streamPlace = static_cast<unsigned>(num_tracks);
+    m_inTrak = true;
+    const int rez = readChildBoxes(box);
+    m_inTrak = false;
+    if (st->kind == IOContextTrackType::SUBTITLE && st->converter && st->unitsPerSecond == 0)
+    {
+        LTRACE(LT_WARN, 2,
+               "Warning: text track #" << st->streamPlace
+                                       << " has no time scale in its media header (mdhd), so its subtitles cannot be "
+                                          "timed. The track is left out.");
+        st->kind = IOContextTrackType::DATA;
+        setTrackReader(st, nullptr);
+        st->leftOut = "it is a text track with no time scale in its media header, so its subtitles cannot be timed";
+    }
+    return rez;
+}
+
+int MovDemuxer::readTkhd(const BoxHeader& box)
+{
+    if (box.size < 24)
+        return 0;
+    const int version = readByte();
+    readBE24();  // flags
+    skipAhead(version == 1 ? 16 : 8);
+    latestTrack()->trackId = readBE32();
+    return 0;
+}
+
+int MovDemuxer::readMdhd(const BoxHeader& /*box*/)
+{
+    MovTrack* st = latestTrack();
+    const int version = readByte();
+    if (version > 1)
+        return -1;
+    readBE24();  // flags
+    skipAhead(version == 1 ? 16 : 8);
+    const uint32_t timeScale = readBE32();
+    const int64_t duration = version == 1 ? readBE64() : static_cast<int64_t>(readBE32());
+    const unsigned language = readBE16();
+    readBE16();  // quality
+    st->unitsPerSecond = timeScale;
+    if (timeScale > 0)
+    {
+        const double ns = static_cast<double>(duration) / timeScale * 1e9;
+        if (ns > 0 && ns < 9223372036854775808.0)
+            fileDuration = (std::max)(fileDuration, static_cast<int64_t>(ns));
+    }
+    mediaLanguage(language, st->language);
+    return 0;
+}
+
+// The name a track's handler gives it
+int MovDemuxer::readHdlr(const BoxHeader& box)
+{
+    readBE32();  // version, flags
+    const uint32_t componentType = readBE32();
+    const uint32_t subtype = readLE32();
+    skipAhead(12);  // manufacturer, flags, flags mask
+    if (componentType == 0)
+        m_isomBrand = 1;
+    if (subtype != MKTAG('v', 'i', 'd', 'e') && subtype != MKTAG('s', 'o', 'u', 'n') &&
+        subtype != MKTAG('s', 'u', 'b', 't') && subtype != MKTAG('t', 'e', 'x', 't') &&
+        subtype != MKTAG('s', 'b', 't', 'l'))
+        return 0;
+    const int64_t rest = atomLeft(box);
+    if (num_tracks < 1 || rest < 1 || rest >= 1024)
+        return 0;
+    std::string name(static_cast<size_t>(rest), '\0');
+    readInto(reinterpret_cast<uint8_t*>(name.data()), static_cast<unsigned>(rest));
+    if (static_cast<uint8_t>(name[0]) == rest - 1)
+        name.erase(0, 1);  // a counted string
+    if (const size_t zero = name.find('\0'); zero != std::string::npos)
+        name.resize(zero);
+    while (!name.empty() && static_cast<uint8_t>(name.back()) <= 0x20) name.pop_back();
+    const bool generic = name.empty() || (name.size() >= 7 && name.compare(name.size() - 7, 7, "Handler") == 0) ||
+                         name.rfind("Core Media", 0) == 0 || name.rfind("ISO Media", 0) == 0;
+    if (generic)
+        return 0;
+    latestTrack()->title = name;
+    diagReport::addName(name, "track name");
+    return 0;
+}
+
+int MovDemuxer::readStsd(const BoxHeader& box)
+{
+    readBE32();  // version, flags
+    const uint32_t entries = readBE32();
+    if (!tableFits(entries, atomLeft(box), 16))
+        return -1;
+    for (uint32_t i = 0; i < entries; ++i)
+        if (readSampleEntry(box, i) < 0)
+            return -1;
+    return 0;
+}
+// One sample entry of an stsd: its format decides the kind of the track and its reader
+int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber)
+{
+    MovTrack* st = latestTrack();
+    const int64_t entryStart = m_processedBytes;
+    const int64_t entrySize = readBE32();
+    const uint32_t format = readLE32();
+    skipAhead(6);  // reserved
+    readBE16();    // data reference index
+    st->lastEntryIndex = entryNumber;
+    // the four letters in file order, the first in the highest byte
+    const uint32_t letters =
+        (format & 0xFF) << 24 | (format >> 8 & 0xFF) << 16 | (format >> 16 & 0xFF) << 8 | format >> 24;
+
+    IOContextTrackType kind = IOContextTrackType::DATA;
+    switch (format)
+    {
+    case MKTAG('a', 'v', '0', '1'):
+        kind = IOContextTrackType::VIDEO;
+        setTrackReader(st, new MovParsedAV1TrackData(this, st));
+        break;
+    case MKTAG('a', 'v', 'c', '1'):
+    case MKTAG('a', 'v', 'c', '3'):
+    case MKTAG('d', 'v', 'a', '1'):
+    case MKTAG('d', 'v', 'a', 'v'):
+        kind = IOContextTrackType::VIDEO;
+        setTrackReader(st, new MovParsedH264TrackData(this, st));
+        break;
+    case MKTAG('h', 'e', 'v', '1'):
+    case MKTAG('h', 'v', 'c', '1'):
+    case MKTAG('d', 'v', 'h', '1'):
+    case MKTAG('d', 'v', 'h', 'e'):
+        kind = IOContextTrackType::VIDEO;
+        setTrackReader(st, new MovParsedH265TrackData(this, st));
+        break;
+    case MKTAG('v', 'v', 'c', '1'):
+    case MKTAG('v', 'v', 'i', '1'):
+        kind = IOContextTrackType::VIDEO;
+        setTrackReader(st, new MovParsedH266TrackData(this, st));
+        break;
+    case MKTAG('v', 'p', '0', '8'):
+    case MKTAG('v', 'p', '0', '9'):
+        kind = IOContextTrackType::VIDEO;
+        setTrackReader(st, new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Vpx));
+        st->containerDataType = format == MKTAG('v', 'p', '0', '8') ? TRACKTYPE_VP8 : TRACKTYPE_VP9;
+        break;
+    case MKTAG('a', 'p', 'c', 'h'):
+    case MKTAG('a', 'p', 'c', 'n'):
+    case MKTAG('a', 'p', 'c', 'o'):
+    case MKTAG('a', 'p', 'c', 's'):
+    case MKTAG('a', 'p', '4', 'h'):
+    case MKTAG('a', 'p', '4', 'x'):
+        kind = IOContextTrackType::VIDEO;
+        setTrackReader(st, new MovParsedVideoCopyData(st, letters));
+        st->containerDataType = TRACKTYPE_PRORES;
+        break;
+    case MKTAG('m', 'p', '4', 'v'):
+        kind = IOContextTrackType::VIDEO;
+        st->isMp4v = true;
+        break;
+    case MKTAG('a', 'c', '-', '3'):
+    case MKTAG('e', 'c', '-', '3'):
+        kind = IOContextTrackType::AUDIO;
+        setTrackReader(st, new MovParsedAudioTrackData(this, st));
+        st->frameSizes = {1536};
+        if (format == MKTAG('e', 'c', '-', '3'))
+            st->frameSizes = {1536, 768, 512, 256};
+        break;
+    case MKTAG('m', 'p', '4', 'a'):
+    {
+        kind = IOContextTrackType::AUDIO;
+        auto* audio = new MovParsedAudioTrackData(this, st);
+        audio->isAAC = true;
+        setTrackReader(st, audio);
+        st->frameSizes = {1024, 2048};
+        break;
+    }
+    case MKTAG('a', 'l', 'a', 'c'):
+        kind = IOContextTrackType::AUDIO;
+        setTrackReader(st, new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Alac));
+        st->containerDataType = TRACKTYPE_ALAC;
+        st->frameSizes = {4096};
+        break;
+    case MKTAG('O', 'p', 'u', 's'):
+        kind = IOContextTrackType::AUDIO;
+        setTrackReader(st, new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Opus));
+        st->isOpus = true;
+        st->frameSizes = {120, 240, 480, 960, 1920, 2880};
+        break;
+    case MKTAG('s', 'o', 'w', 't'):
+        kind = IOContextTrackType::AUDIO;
+        setTrackReader(st, new MovParsedPCMTrackData(st, format));
+        st->pcmBigEndian = false;
+        st->frameSizes = {1};
+        break;
+    case MKTAG('i', 'n', '2', '4'):
+    case MKTAG('i', 'n', '3', '2'):
+    case MKTAG('i', 'p', 'c', 'm'):
+    case MKTAG('l', 'p', 'c', 'm'):
+    case MKTAG('t', 'w', 'o', 's'):
+        kind = IOContextTrackType::AUDIO;
+        setTrackReader(st, new MovParsedPCMTrackData(st, format));
+        st->frameSizes = {1};
+        st->pcmBigEndian = true;
+        break;
+    case MKTAG('f', 'l', '3', '2'):
+    case MKTAG('f', 'l', '6', '4'):
+    case MKTAG('f', 'p', 'c', 'm'):
+        kind = IOContextTrackType::AUDIO;
+        setTrackReader(st, new MovParsedPCMTrackData(st, format));
+        st->frameSizes = {1};
+        st->pcmBigEndian = true;
+        st->pcmFloat = true;
+        break;
+    case MKTAG('t', 'x', '3', 'g'):
+        kind = IOContextTrackType::SUBTITLE;
+        setTrackReader(st, new MovParsedSRTTrackData(this, st));
+        break;
+    case MKTAG('w', 'v', 't', 't'):
+        kind = IOContextTrackType::SUBTITLE;
+        setTrackReader(st, new MovParsedSRTTrackData(this, st, true));
+        break;
+    case MKTAG('t', 'm', 'c', 'd'):
+        kind = IOContextTrackType::CONTROL;
+        break;
+    case MKTAG('j', 'p', 'e', 'g'):
+    case MKTAG('m', 'j', 'p', 'a'):
+    case MKTAG('m', 'j', 'p', 'b'):
+        st->notMuxed = "JPEG pictures (Motion JPEG video track)";
+        break;
+    case MKTAG('e', 'n', 'c', 'v'):
+    case MKTAG('d', 'r', 'm', 'i'):
+        st->notMuxed = "unreadable video (sample entry " + fourccText(format) + ")";
+        break;
+    case MKTAG('e', 'n', 'c', 'a'):
+    case MKTAG('d', 'r', 'm', 's'):
+        st->notMuxed = "unreadable audio (sample entry " + fourccText(format) + ")";
+        break;
+    case MKTAG('e', 'n', 'c', 't'):
+    case MKTAG('e', 'n', 'c', 's'):
+        st->notMuxed = "an unreadable track (sample entry " + fourccText(format) + ")";
+        break;
+    default:
+        break;
+    }
+    st->kind = kind;
+
+    if (kind == IOContextTrackType::DATA || kind == IOContextTrackType::CONTROL)
+    {
+        // nothing more of the entry is read; a size below its first 16 bytes steps to the end of the data
+        const int64_t rest = entrySize - 16;
+        if (rest < 0)
+            skipAhead(static_cast<uint64_t>(rest));
+        else
+            skipBoxRest(m_processedBytes + rest);
+    }
+    else if (kind == IOContextTrackType::SUBTITLE)
+    {
+        // the rest of the entry, its fields and boxes, is what the text reader is given (past the end of the file: 0)
+        const int64_t rest = entrySize - 16;
+        if (rest >= 0 && rest <= (int64_t{1} << 30))
+        {
+            std::vector<uint8_t> data(static_cast<size_t>(rest), 0);
+            readInto(data.data(), static_cast<unsigned>(rest));
+            setCodecPrivate(st, data, true);
+        }
+    }
+    else if (kind == IOContextTrackType::VIDEO)
+    {
+        skipAhead(16);  // version, revision, vendor, temporal and spatial quality
+        st->width = readBE16();
+        st->height = readBE16();
+        skipAhead(8 + 4 + 2 + 32);  // resolutions, data size, frame count, compressor name
+        st->bitsPerSample = readBE16();
+        readBE16();  // colour table ID
+    }
+    else
+    {
+        const unsigned version = readBE16();
+        readBE16();  // revision
+        readBE32();  // vendor
+        st->channels = readBE16();
+        st->bitsPerSample = readBE16();
+        readBE16();  // compression ID
+        readBE16();  // packet size
+        st->samplesPerSecond = static_cast<int>(readBE32() >> 16);
+        if (!m_isomBrand && version == 1)
+            skipAhead(16);  // samples per packet, bytes per packet, bytes per frame, bytes per sample
+        else if (!m_isomBrand && version == 2)
+        {
+            readBE32();                                                                        // size of the structure
+            const double rate = std::fabs(doubleFromBits(static_cast<uint64_t>(readBE64())));  // its sign left out
+            // a rate no int holds: the lowest int; not a number: 0
+            st->samplesPerSecond = !(rate > 0) ? 0 : rate < 2147483648.0 ? static_cast<int>(rate) : INT_MIN;
+            st->channels = readBE32();
+            readBE32();  // always 0x7F000000
+            st->bitsPerSample = readBE32();
+            st->lpcmFlags = readBE32();
+            readBE32();  // bytes per packet
+            readBE32();  // frames per packet
+        }
+        // the format flags may be those of an earlier entry
+        if (format == MKTAG('l', 'p', 'c', 'm') && (st->lpcmFlags & 1))
+            st->pcmFloat = true;
+    }
+    seedAacDefaults(st);
+
+    const int64_t rest = entrySize - (m_processedBytes - entryStart);
+    if (rest > stsd.size)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: invalid sample description size")
+    if (rest > 8)
+        return readChildBoxes(BoxHeader(format, m_processedBytes, rest));
+    if (rest > 0)
+        skipAhead(static_cast<uint64_t>(rest));
+    return 0;
+}
+
+int MovDemuxer::readStts(const BoxHeader& box, const bool composition)
+{
+    MovTrack* st = latestTrack();
+    readBE32();  // version, flags
+    const uint32_t count = readBE32();
+    if (!tableFits(count, atomLeft(box), 8))
+        return -1;
+    std::vector<TimeRun> runs(count);
+    for (auto& run : runs)
+    {
+        run.count = readBE32();
+        run.duration = readBE32();
+    }
+    if (composition)
+    {
+        st->offsetRuns = std::move(runs);
+        st->nextOffset = 0;
+    }
+    else
+    {
+        st->durationRuns = std::move(runs);
+        setRateFromRuns(st);
+    }
+    return 0;
+}
+
+int MovDemuxer::readStss(const BoxHeader& box)
+{
+    MovTrack* st = latestTrack();
+    readBE32();  // version, flags
+    const uint32_t count = readBE32();
+    if (st->oneSampleSize != 0)
+        return 0;
+    if (!tableFits(count, atomLeft(box), 4))
+        return -1;
+    st->syncSamples.reserve(st->syncSamples.size() + count);
+    for (uint32_t i = 0; i < count; ++i) st->syncSamples.push_back(readBE32());
+    return 0;
+}
+
+int MovDemuxer::readStsz(const BoxHeader& box)
+{
+    MovTrack* st = latestTrack();
+    readBE32();  // version, flags
+    const uint32_t size = readBE32();
+    const uint32_t count = readBE32();
+    st->oneSampleSize = size;
+    if (size != 0)
+    {
+        const uint64_t fit = static_cast<uint64_t>(m_boxLimit) / size + 1;
+        st->oneSizeCount = static_cast<unsigned>((std::min)(static_cast<uint64_t>(count), fit));
+        return 0;
+    }
+    if (!tableFits(count, atomLeft(box), 4))
+        return -1;
+    st->sampleSizes.reserve(st->sampleSizes.size() + count);
+    for (uint32_t i = 0; i < count; ++i) st->sampleSizes.push_back(readBE32());
+    return 0;
+}
+
+int MovDemuxer::readStsc(const BoxHeader& box)
+{
+    MovTrack* st = latestTrack();
+    readBE32();  // version, flags
+    const uint32_t count = readBE32();
+    if (!tableFits(count, atomLeft(box), 12))
+        return -1;
+    std::vector<ChunkRun> runs(count);
+    for (auto& run : runs)
+    {
+        run.first = readBE32();
+        run.count = readBE32();
+        readBE32();  // sample description ID
+    }
+    st->chunkRuns = std::move(runs);
+    return 0;
+}
+
+int MovDemuxer::readChunkOffsets(const BoxHeader& box, const bool wide)
+{
+    MovTrack* st = latestTrack();
+    readBE32();  // version, flags
+    const uint32_t count = readBE32();
+    if (!tableFits(count, atomLeft(box), wide ? 8 : 4))
+        return -1;
+    st->chunkStarts.reserve(st->chunkStarts.size() + count);
+    for (uint32_t i = 0; i < count; ++i)
+        st->chunkStarts.push_back(wide ? readBE64() : static_cast<int64_t>(readBE32()));
+    return 0;
+}
+// An edit list: the leading empty edits, the first edit that plays and every part it plays
+int MovDemuxer::readElst(const BoxHeader& box)
+{
+    MovTrack* st = latestTrack();
+    const auto place = static_cast<int32_t>(num_tracks);
+    const int version = readByte();
+    readBE24();  // flags
+    const uint32_t count = readBE32();
+    const int64_t entrySize = version == 1 ? 20 : 12;
+    const int64_t fits = box.size < 8 ? 0 : (box.size - 8) / entrySize;
+    if (count > fits)
+        LTRACE(LT_WARN, 2,
+               "Warning: the edit list (elst) of track #" << place << " gives " << count
+                                                          << " entries, but its box holds only " << fits
+                                                          << ". Only those are read.");
+    const int64_t n = (std::min)(static_cast<int64_t>(count), fits);
+    st->hasEditList = true;
+    int64_t empty = 0;
+    bool played = false;
+    for (int64_t i = 0; i < n; ++i)
+    {
+        int64_t duration;
+        int64_t mediaTime;
+        bool isEmpty;
+        if (version == 1)
+        {
+            duration = readBE64();
+            mediaTime = readBE64();
+            isEmpty = mediaTime == -1;
+        }
+        else
+        {
+            duration = readBE32();
+            const uint32_t time = readBE32();
+            mediaTime = time;
+            isEmpty = time == 0xFFFFFFFF;
+        }
+        readBE32();  // media rate
+        if (isEmpty)
+        {
+            if (!played)
+                empty = addSaturated(empty, duration);
+            continue;
+        }
+        if (!played)
+        {
+            played = true;
+            if (mediaTime > 0)
+                m_editMediaTime[place] = mediaTime;
+            m_editDuration[place] = duration;
+        }
+        m_playedEdits[place].emplace_back(duration, mediaTime);
+    }
+    if (empty > 0)
+        m_emptyEditUnits[place] = empty;
+    return 0;
+}
+
+// An AAC configuration that its box cuts off, in a form that can be read. One whose SBR fields are not all there
+// becomes that of the AAC LC sound inside. Empty where the rate or the channels are not there.
+static std::vector<uint8_t> cutAacConfig(std::vector<uint8_t> config)
+{
+    constexpr unsigned escapedType = 31;
+    constexpr unsigned writtenRate = 15;
+    unsigned type = 0;
+    unsigned rateIndex = 0;
+    unsigned rate = 0;
+    unsigned channels = 0;
+    const auto isSbr = [&type] { return type == 5 || type == 29; };
+    try
+    {
+        BitStreamReader reader{};
+        reader.setBuffer(config.data(), config.data() + config.size());
+        const auto readType = [&reader]
+        {
+            const auto value = reader.getBits<unsigned>(5);
+            return value == escapedType ? 32 + reader.getBits<unsigned>(6) : value;
+        };
+        type = readType();
+        rateIndex = reader.getBits<unsigned>(4);
+        if (rateIndex == writtenRate)
+            rate = reader.getBits<unsigned>(24);
+        channels = reader.getBits<unsigned>(4);
+        unsigned core = type;
+        if (isSbr())
+        {
+            if (reader.getBits<unsigned>(4) == writtenRate)
+                reader.skipBits(24);
+            core = readType();
+        }
+        if (core < 1 || core > 4)
+            return config;
+        reader.skipBit();  // frame length
+        if (reader.getBit())
+            reader.skipBits(14);  // delay of a core coder
+        reader.skipBit();         // extension
+        AacProgramConfig layout;
+        if (channels == 0 && !readProgramConfig(reader, layout))
+            return {};
+        return config;
+    }
+    catch (BitStreamException&)
+    {
+    }
+    if (type > 4 && !isSbr())
+    {
+        config.resize(config.size() + 8, 0);  // not a type that is muxed: enough for its number to be read
+        return config;
+    }
+    if (channels == 0)
+        return {};
+    // type 2, the rate, the channels and three flags of 0
+    uint64_t bits = uint64_t{2} << 4 | rateIndex;
+    int count = 5 + 4 + 4 + 3;
+    if (rateIndex == writtenRate)
+    {
+        bits = bits << 24 | rate;
+        count += 24;
+    }
+    bits = bits << 7 | channels << 3;
+    std::vector<uint8_t> plain;
+    for (int shift = count - 8; shift >= 0; shift -= 8) plain.push_back(static_cast<uint8_t>(bits >> shift));
+    return plain;
+}
+
+// The elementary stream descriptor of an mp4a or mp4v entry: its object type and its decoder specific info
+int MovDemuxer::readEsds(const BoxHeader& box)
+{
+    MovTrack* st = latestTrack();
+    constexpr int64_t mostBytes = int64_t{1} << 20;  // far more than any descriptor takes
+    std::vector<uint8_t> payload(static_cast<size_t>((std::min)(box.size, mostBytes)));
+    payload.resize(readInto(payload.data(), static_cast<unsigned>(payload.size())));
+    const Mp4Esds esds = readMp4Esds(payload.data(), payload.size());
+    if (esds.endsInside && box.size <= mostBytes)
+        warnShortBox(box);
+    if (!esds.hasConfig)
+        return 0;
+    const int objectType = esds.objectType;
+    auto* frames = dynamic_cast<MovParsedAudioTrackData*>(st->converter.get());
+    const bool aac = objectType == 0x40 || objectType == 0x66 || objectType == 0x67 || objectType == 0x68;
+    if (st->isMp4v)
+    {
+        if (objectType == 0x6C)
+            st->notMuxed = "JPEG pictures (video track)";
+        else if (objectType == 0x6D)
+            st->notMuxed = "PNG pictures (video track)";
+        else if (objectType == 0x6E)
+            st->notMuxed = "JPEG 2000 pictures (video track)";
+    }
+    if (frames)
+    {
+        frames->isAAC = aac;
+        if (aac)
+            frames->setObjectTypeIndication(esds.objectType);
+        else if (objectType == 0x69 || objectType == 0x6B)  // MPEG-1 and MPEG-2 audio
+            st->frameSizes = {1152, 576};
+        else
+            st->frameSizes.clear();
+    }
+    // no decoder specific information, or too little of it to say anything
+    if (esds.specificHeld < 2)
+        return 0;
+    const auto specific = payload.begin() + static_cast<std::ptrdiff_t>(esds.specificOffset);
+    std::vector<uint8_t> data(specific, specific + static_cast<std::ptrdiff_t>(esds.specificHeld));
+    if (frames && aac && esds.specificHeld < esds.specificLength)
+    {
+        data = cutAacConfig(std::move(data));
+        if (data.empty())
+            return 0;
+    }
+    if (objectType == 0x20 && st->isMp4v && !st->converter)
+    {
+        st->containerDataType = TRACKTYPE_MP4V;
+        setTrackReader(st, new MovParsedVideoCopyData(st, 0x6D703476));  // mp4v
+        setCodecPrivate(st, data, true);
+    }
+    else if (objectType == 0xDD && frames)
+    {
+        setTrackReader(st, new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Vorbis));
+        st->containerDataType = TRACKTYPE_VORBIS;
+        setCodecPrivate(st, data, true);
+    }
+    else
+        setCodecPrivate(st, data, frames != nullptr);
+    return 0;
+}
+
+int MovDemuxer::readWave(const BoxHeader& box)
+{
+    if (box.size < 0 || box.size > (int64_t{1} << 30))
+        return -1;
+    if (box.size > 8)
+        return readChildBoxes(box);
+    return 0;
+}
+
+int MovDemuxer::readSrat(const BoxHeader& box)
+{
+    if (box.size < 8)
+        return 0;
+    readBE32();  // version, flags
+    const uint32_t rate = readBE32();
+    MovTrack* st = latestTrack();
+    if (st->kind == IOContextTrackType::AUDIO && rate >= 1 && rate <= 0x7FFFFFFF)
+        st->samplesPerSecond = static_cast<int>(rate);
+    return 0;
+}
+
+int MovDemuxer::readEnda(const BoxHeader& box)
+{
+    if (box.size < 2)
+        return 0;
+    latestTrack()->pcmBigEndian = readBE16() == 0;
+    return 0;
+}
+
+// The payload of a box becomes the private bytes of the latest track
+int MovDemuxer::replaceCodecPrivate(BoxHeader atom)
+{
+    if (atom.size < 0 || atom.size > (int64_t{1} << 30))
+        return -1;
+    if (num_tracks < 1)
+        return 0;
+    std::vector<uint8_t> data(static_cast<size_t>(atom.size), 0);
+    readInto(data.data(), static_cast<unsigned>(atom.size));
+    setCodecPrivate(latestTrack(), data, true);
+    return 0;
+}
+
+// The whole box, its header included, is put after the private bytes of the latest track
+int MovDemuxer::appendCodecBox(const BoxHeader& box)
+{
+    MovTrack* st = latestTrack();
+    if (box.size < 0)
+        return -1;
+    const bool longHeader = box.size + 8 > 0xFFFFFFFFLL;
+    const int64_t header = longHeader ? 16 : 8;
+    const int64_t total = st->codecPrivateSize() + header + box.size;
+    if (total > INT_MAX)
+        return -1;
+    std::vector<uint8_t> data(static_cast<size_t>(total), 0);
+    std::copy(st->codecPrivate.begin(), st->codecPrivate.end(), data.begin());
+    uint8_t* h = data.data() + st->codecPrivate.size();
+    const auto size = static_cast<uint64_t>(box.size + header);
+    const uint32_t size32 = longHeader ? 1 : static_cast<uint32_t>(size);
+    for (int i = 0; i < 4; ++i) h[i] = static_cast<uint8_t>(size32 >> (24 - 8 * i));
+    for (int i = 0; i < 4; ++i) h[4 + i] = static_cast<uint8_t>(box.type >> (8 * i));
+    if (longHeader)
+        for (int i = 0; i < 8; ++i) h[8 + i] = static_cast<uint8_t>(size >> (56 - 8 * i));
+    readInto(h + header, static_cast<unsigned>(box.size));
+    setCodecPrivate(st, data, true);
+    return 0;
+}
+
+// A user data text whose type starts with 0xA9: QuickTime's form (a counted text), or in an ilst an iTunes data box
+int MovDemuxer::readUserText(const BoxHeader& box)
+{
+    std::string text;
+    if (m_itunesStyle)
+    {
+        const uint32_t dataSize = readBE32();
+        if (readLE32() != MKTAG('d', 'a', 't', 'a'))
+            return 0;
+        if (box.size < 16)
+            return -1;
+        readBE32();  // type indicator
+        readBE32();  // locale
+        uint32_t length = dataSize - 16;
+        const bool cut = length > 65535;
+        length = (std::min)(length, 65535u);
+        length = static_cast<uint32_t>((std::min)(static_cast<int64_t>(length), box.size - 16));
+        text.assign(length, '\0');
+        readInto(reinterpret_cast<uint8_t*>(text.data()), length);
+        if (cut)
+            text.resize(wholeUtf8(text.data(), text.size()));
+    }
+    else
+    {
+        if (box.size < 4)
+            return -1;
+        const unsigned length = readBE16();
+        readBE16();  // language
+        const auto n = static_cast<uint32_t>((std::min)(static_cast<int64_t>(length), box.size - 4));
+        text.assign(n, '\0');
+        readInto(reinterpret_cast<uint8_t*>(text.data()), n);
+    }
+    if (const size_t zero = text.find('\0'); zero != std::string::npos)
+        text.resize(zero);
+    std::string key;
+    for (int i = 1; i < 4; ++i) key += static_cast<char>(box.type >> (8 * i) & 0xFF);
+    if (m_inTrak)
+    {
+        MovTrack* st = latestTrack();
+        if (key == "nam" && !text.empty() && st && st->title.empty())
+        {
+            st->title = text;
+            diagReport::addName(text, "track name");
+        }
+        return 0;
+    }
+    metaData[key] = text;
+    diagReport::addName(text, key == "nam" ? "title" : "tag");
+    return 0;
+}
+
+int MovDemuxer::readTrkn(const BoxHeader& /*box*/)
+{
+    readBE32();  // a data box's size
+    readBE32();  // and type
+    readBE32();  // its type indicator
+    return 0;
+}
+
+int MovDemuxer::readMdat(const BoxHeader& box)
+{
+    if (box.size == 0)
+        return 0;
+    if (m_mdat_data.empty())
+    {
+        m_mdat_pos = box.offset;
+        m_mdat_size = box.size;
+    }
+    m_mdat_data.emplace_back(box.offset, box.size);
+    return 0;
+}
+
+int MovDemuxer::readWide(const BoxHeader& box)
+{
+    if (box.size < 8)
+        return 0;
+    if (readBE32() != 0)
+        return 0;
+    if (readLE32() != MKTAG('m', 'd', 'a', 't'))
+        return 0;
+    return readMdat(BoxHeader(MKTAG('m', 'd', 'a', 't'), m_processedBytes, box.size - 8));
+}
+
+int MovDemuxer::readMoof(const BoxHeader& box)
+{
+    m_moofFound = true;
+    fragment.moofStart = box.start;
+    fragment.nextData = fragment.moofStart;
+    return readChildBoxes(box);
+}
+
+int MovDemuxer::readTrex(const BoxHeader& /*box*/)
+{
+    TrackExtends trex;
+    readBE32();  // version, flags
+    trex.trackId = readBE32();
+    trex.descIndex = readBE32();
+    trex.duration = readBE32();
+    trex.size = readBE32();
+    trex.flags = readBE32();
+    m_trackExtends.push_back(trex);
+    return 0;
+}
+
+// A track fragment header: the track of the runs after it, where their data is counted from and their defaults
+int MovDemuxer::readTfhd(const BoxHeader& /*box*/)
+{
+    readByte();  // version
+    const int flags = readBE24();
+    const uint32_t id = readBE32();
+    int place = 0;
+    for (int i = 0; i < num_tracks && place == 0; ++i)
+        if (reinterpret_cast<MovTrack*>(tracks[i])->trackId == id)
+            place = i + 1;
+    if (place == 0 && id >= 1 && id <= static_cast<uint32_t>(num_tracks) &&
+        reinterpret_cast<MovTrack*>(tracks[id - 1])->trackId == 0)
+        place = static_cast<int>(id);
+    if (place == 0)
+        return -1;
+    const auto trex = std::find_if(m_trackExtends.begin(), m_trackExtends.end(),
+                                   [id](const TrackExtends& t) { return t.trackId == id; });
+    if (trex == m_trackExtends.end())
+        THROW(ERR_SOURCE, "could not find corresponding trex")
+    fragment.track_id = place;
+    if (flags & 0x000001)
+        fragment.base = readBE64();
+    else if (flags & 0x020000)
+        fragment.base = fragment.moofStart;
+    else
+        fragment.base = fragment.nextData;
+    fragment.descIndex = flags & 0x000002 ? readBE32() : trex->descIndex;
+    fragment.duration = flags & 0x000008 ? readBE32() : trex->duration;
+    fragment.size = flags & 0x000010 ? readBE32() : trex->size;
+    fragment.flags = flags & 0x000020 ? readBE32() : trex->flags;
+    fragment.firstRun = true;
+    return 0;
+}
+
+// A track run of a fragment: its samples follow those of the track
+int MovDemuxer::readTrun(const BoxHeader& box)
+{
+    if (fragment.track_id <= 0 || fragment.track_id > num_tracks)
+        return -1;
+    const int32_t place = fragment.track_id;
+    const auto st = reinterpret_cast<MovTrack*>(tracks[place - 1]);
+    if (st->lastEntryIndex + 1 != static_cast<int64_t>(fragment.descIndex))
+        return 0;
+    const int version = readByte();
+    const int flags = readBE24();
+    const uint32_t count = readBE32();
+    const uint32_t dataOffset = flags & 0x001 ? readBE32() : 0;
+    if (flags & 0x004)
+        readBE32();  // first sample flags
+    int64_t perSample = 0;
+    for (const int bit : {0x100, 0x200, 0x400, 0x800})
+        if (flags & bit)
+            perSample += 4;
+    if (perSample > 0)
+    {
+        if (!tableFits(count, atomLeft(box), perSample))
+            return -1;
+    }
+    else
+    {
+        if (count > (1u << 24))
+            return -1;
+        m_countOnlySamples += count;
+        if (m_countOnlySamples > m_boxLimit + (int64_t{1} << 24))
+            return -1;
+    }
+    const int64_t dataStart = (flags & 0x001) || fragment.firstRun ? fragment.base + dataOffset : fragment.nextData;
+    fragment.firstRun = false;
+    if (st->chunkStarts.empty() && m_firstTfdt.find(place) == m_firstTfdt.end())
+        m_firstTfdt[place] = st->fragNextDts;
+    st->chunkStarts.push_back(dataStart);
+    st->fragRunFirst.push_back(st->fragDts.size());
+    int64_t offset = dataStart;
+    bool cutNoted = cutOffNotChecked();
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t duration = flags & 0x100 ? readBE32() : fragment.duration;
+        st->fragDts.push_back(st->fragNextDts);
+        st->fragDur.push_back(duration);
+        st->fragNextDts += duration;
+        const uint32_t size = flags & 0x200 ? readBE32() : fragment.size;
+        if (flags & 0x400)
+            readBE32();  // sample flags
+        int64_t cto = 0;
+        if (flags & 0x800)
+        {
+            const uint32_t raw = readBE32();
+            cto = version == 0 ? static_cast<int64_t>(raw) : static_cast<int64_t>(static_cast<int32_t>(raw));
+            if (i == 0 && m_firstTfdt.find(place) != m_firstTfdt.end() &&
+                m_firstCompositionOffset.find(place) == m_firstCompositionOffset.end())
+                m_firstCompositionOffset[place] = cto;
+            // the runs grow by one, and the offset is written over them from the start
+            st->offsetRuns.emplace_back();
+            st->offsetRuns[st->nextOffset++] = TimeRun{1, raw};
+        }
+        st->fragCto.push_back(cto);
+        st->sampleSizes.push_back(size);
+        runSampleCutOff(st, offset, size, cutNoted);
+        offset += size;
+    }
+    fragment.nextData = offset;
+    return 0;
+}
+
+// A compressed movie header: its zlib data is unpacked, and the moov it holds is read from memory
+int MovDemuxer::readCmov(const BoxHeader& box)
+{
+    if (m_memoryOnly)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the compressed movie header holds another compressed movie header")
+    const int64_t end = box.offset + box.size;
+    uint32_t method = 0;
+    uint32_t unpackedSize = 0;
+    std::vector<uint8_t> packed;
+    while (end - m_processedBytes >= 8)
+    {
+        const int64_t childStart = m_processedBytes;
+        const uint32_t size = readBE32();
+        const uint32_t type = readLE32();
+        if (size < 8 || childStart + size > end)
+            break;
+        if (type == MKTAG('d', 'c', 'o', 'm') && size >= 12)
+            method = readLE32();
+        else if (type == MKTAG('c', 'm', 'v', 'd') && size >= 12)
+        {
+            unpackedSize = readBE32();
+            packed.assign(size - 12, 0);
+            readInto(packed.data(), size - 12);
+        }
+        skipBoxRest(childStart + size);
+    }
+    skipBoxRest(end);
+    if (method != MKTAG('z', 'l', 'i', 'b'))
+        THROW(ERR_MOV_PARSE,
+              "MP4/MOV error: the movie header is compressed with a method other than zlib, which tsMuxeR cannot "
+              "unpack")
+    if (unpackedSize < 8 || unpackedSize > (256u << 20))
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the compressed movie header gives a size of " << unpackedSize)
+    std::vector<uint8_t> moov(unpackedSize);
+    uLongf moovSize = unpackedSize;
+    if (uncompress(moov.data(), &moovSize, packed.data(), static_cast<uLong>(packed.size())) != Z_OK ||
+        moovSize != unpackedSize)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the compressed movie header could not be unpacked")
+    const uint32_t moovBox = static_cast<uint32_t>(moov[0]) << 24 | static_cast<uint32_t>(moov[1]) << 16 |
+                             static_cast<uint32_t>(moov[2]) << 8 | moov[3];
+    if (MKTAG(moov[4], moov[5], moov[6], moov[7]) != MKTAG('m', 'o', 'o', 'v') || moovBox < 8 || moovBox > unpackedSize)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the unpacked movie header is not a moov box")
+
+    // Read from memory, positions counted from the start of the unpacked moov; the file is read on after it as
+    // before, also when the reading of the moov ends with an error
+    struct FileState
+    {
+        MovDemuxer* demuxer;
+        uint8_t* curPos;
+        uint8_t* bufEnd;
+        int64_t processed;
+        int64_t limit;
+        bool eof;
+        ~FileState()
+        {
+            demuxer->m_curPos = curPos;
+            demuxer->m_bufEnd = bufEnd;
+            demuxer->m_processedBytes = processed;
+            demuxer->m_boxLimit = limit;
+            demuxer->m_isEOF = eof;
+            demuxer->m_memoryOnly = false;
+        }
+    } const fileState{this, m_curPos, m_bufEnd, m_processedBytes, m_boxLimit, m_isEOF};
+    m_memoryOnly = true;
+    m_curPos = moov.data() + 8;
+    m_bufEnd = moov.data() + moovBox;
+    m_processedBytes = 8;
+    m_isEOF = false;
+    m_boxLimit = (std::max)(m_fileSize, static_cast<int64_t>(moovBox));
+    return readChildBoxes(BoxHeader(MKTAG('m', 'o', 'o', 'v'), 8, static_cast<int64_t>(moovBox) - 8));
+}

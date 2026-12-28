@@ -5,6 +5,7 @@
 
 #include <map>
 #include <set>
+#include <vector>
 
 #include "abstractDemuxer.h"
 #include "hevc.h"
@@ -39,6 +40,13 @@ class HEVCStreamReader final : public MPEGStreamReader
     // Says once, for a SINGLE LAYER Dolby Vision stream, whether it leaves a picture that a player
     // without Dolby Vision can show. Profile 5 does not.
     void warnIfDvHasNoFallback();
+    // The same, for an output that writes each stream as a track of its own (a Matroska file, a demux): asked of
+    // every stream but an enhancement layer, which its RPU names as one (dvRpuElPresent)
+    void warnIfDvTrackHasNoFallback()
+    {
+        if (m_dvRpuElPresent != 1)
+            warnIfDvHasNoFallback();
+    }
     static int doViLevelFor(unsigned width, uint32_t pixelRate);
     [[nodiscard]] uint32_t doViPixelRate() const;
     CheckStreamRez checkStream(uint8_t* buffer, int len);
@@ -80,28 +88,48 @@ class HEVCStreamReader final : public MPEGStreamReader
     [[nodiscard]] bool hasMasteringDisplay() const { return m_hdr->hasMasteringDisplay; }
     [[nodiscard]] bool getColourDesc(uint8_t& primaries, uint8_t& transfer, uint8_t& matrix) const override;
     bool getInterlaced() override { return false; }
+    [[nodiscard]] VideoCoding getVideoCoding() const override
+    {
+        VideoCoding c;
+        if (!m_sps)
+            return c;
+        c.profile = m_sps->profile_idc;
+        c.level = m_sps->level_idc / 3;  // general_level_idc is 30 times the level
+        c.bitDepth = static_cast<int>(m_sps->bit_depth_luma_minus8) + 8;
+        c.chroma = static_cast<int>(m_sps->chromaFormat);
+        return c;
+    }
     // Each picture is a field (VUI field_seq_flag), for a Matroska output to say so; the disc path is left as it was
     [[nodiscard]] bool fieldCoded() const { return m_sps && m_sps->field_seq_flag; }
-    bool m_fieldsOnDiscSaid = false;  // the warning that a disc takes no HEVC fields was given
-    void warnSizeChangeOnDisc();      // at each SPS: a change of the picture size, on a disc
+    bool m_fieldsOnDiscSaid = false;               // the warning that a disc takes no HEVC fields was given
+    void warnSizeChangeOnDisc(const uint8_t* at);  // at each SPS (at: where it lies): a change of the picture size
     unsigned m_firstSpsWidth = 0;
     unsigned m_firstSpsHeight = 0;
     bool m_sizeChangeSaid = false;
     double m_firstSpsFps = 0;  // warnSizeChangeOnDisc: the rate the first SPS gives, to tell a change
     bool m_rateChangeSaid = false;
+    // where in the read buffer the mux wrote an SPS with the rate: an SPS read there again is the one it wrote
+    std::vector<const uint8_t*> m_spsWrittenAt;
+    [[nodiscard]] bool spsWrittenAt(const uint8_t* at) const;
+    void movedInBuffer(const uint8_t* from, std::ptrdiff_t diff);  // the data from there on moved by diff bytes
+    void onShiftBuffer(int offset) override;
+    void onMoveBuffer(std::ptrdiff_t delta) override;
+    bool m_rateFromProbe = false;  // the rate was taken from the stream before it was read, not from fps=
+    bool m_noRoomSaid = false;     // an SPS was left without the rate, the read buffer having no room for it
     bool isIFrame() override { return m_lastIFrame; }
 
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
+    bool addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
+    bool writeUnitBack(const HevcUnit* unit, uint8_t* buff, uint8_t* nextNal, bool leaveIfNoRoom = false);
     int getFrameDepth() override { return m_frameDepth; }
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     void onSplitEvent() override { m_firstFileFrame = true; }
 
    public:
     void checkFileEnd(const std::string& fileName) override;
-    // the base of a made Dolby Vision layer keeps the pictures before the first parameter sets
-    // (m_keepPicturesBeforeSets)
-    void keepPicturesBeforeSets() { m_keepPicturesBeforeSets = true; }
+    // the reader of a made Dolby Vision layer does not say the pictures it leaves out (m_quietBeforeSets)
+    void quietBeforeSets() { m_quietBeforeSets = true; }
 
    protected:
     bool skipNal(uint8_t* nal) override;
@@ -118,10 +146,16 @@ class HEVCStreamReader final : public MPEGStreamReader
     // (skipNal). m_auLeftOut: the access unit read last is such a one.
     void passPictureLeftOut();
     bool m_auLeftOut = false;
-    // The base of a Dolby Vision second layer this mux makes (METADemuxer::addDvLayers) keeps such pictures as before:
-    // the layer is made picture by picture as the reader counted them before (HevcDolbyVisionFilter::notePicture), and
-    // with them left out every picture of the layer had the data of a picture 12 places away in a test.
-    bool m_keepPicturesBeforeSets = false;
+    // The parameter sets the stream has given whole so far as the mux reads it (intDecodeNAL), VPS 1, SPS 2, PPS 4: not
+    // those the check of the first buffer read ahead (checkStream, from getTSDescriptor)
+    unsigned m_setsRead = 0;
+    // The picture's own delimiter comes after its parameter sets and one is written in front of them: the own one is
+    // left out as it is read (writeAdditionData, skipNal)
+    bool m_skipSourceAud = false;
+    // The reader of a Dolby Vision second layer this mux makes (METADemuxer::addDvLayers): the pictures it leaves out
+    // in front of the first parameter sets are written for the pictures its track leaves out there
+    // (HevcDolbyVisionFilter::writeBareLayerPicture), which the reader of the track says; they are not said twice.
+    bool m_quietBeforeSets = false;
     int m_picturesLeftOutBeforeSets = 0;
     int toFullPicOrder(const HevcSliceHeader* slice, unsigned pic_bits);
     // The place a period that begins at the picture being read begins at (toFullPicOrder)
@@ -131,10 +165,27 @@ class HEVCStreamReader final : public MPEGStreamReader
     int depthOfPeriod(uint8_t* nal, uint8_t* end, int firstLsb = 0) const;
     // The full order a picture would get as the next of the period (toFullPicOrder, without moving its state)
     [[nodiscard]] int nextFullPicOrder(const HevcSliceHeader* slice) const;
+    // The step of the order counts from one picture to the next, from the first picture of the stream on (its first
+    // slice at nal): 1 (the counts are halved) where they all step by two, 0 where one steps by an odd number, -1
+    // where more data is needed and can come. m_orderShift: what it gave, -1 before it was asked.
+    int orderShiftAhead(uint8_t* nal, uint8_t* end) const;
+    // The same where the count begins anew, told again only where the parameter sets are not those of the last time
+    // (m_orderShiftSps); takeOrderShift keeps what it gave, and says it once where the counts step by two
+    int orderShiftAt(uint8_t* nal, uint8_t* end);
+    void takeOrderShift(int shift);
+    int m_orderShift = -1;
+    std::vector<uint8_t> m_orderShiftSps;
+    bool m_orderShiftSaid = false;
+    bool m_depthUnhalved = false;  // a look at the stream (checkStream) found a depth before the step was known
+    [[nodiscard]] int orderShift() const { return m_orderShift > 0 ? m_orderShift : 0; }
     std::set<int> m_periodOrders;  // the full orders given since the last IDR or BLA picture, for a join
     // How many places after the next free one a later file of a join may go on from the file before (intDecodeNAL)
     static constexpr int MAX_JOIN_PLACES = 16;
     bool m_joinRestart = false;  // the picture being read begins a later file of a join as a stream of its own
+    // the picture being read: where its first slice begins in the data given, and whether it is an IRAP picture (for
+    // lossMove, at incTimings)
+    int64_t m_pictureByte = -1;
+    bool m_pictureIrap = false;
     static void storeBuffer(MemoryBlock& dst, const uint8_t* data, const uint8_t* dataEnd);
     void captureHdrSei(const uint8_t* nal, const uint8_t* nalEnd);
     // A mastering display SEI makes the stream HDR10 unless its SPS says SDR or HLG (see the definition)

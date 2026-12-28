@@ -103,6 +103,17 @@ std::string codecOf(const Spec& spec);
 // one found (dvLayer::ffmpegToUse). Returns the reason when it failed; empty when the file was made.
 std::string run(const std::string& ffmpeg, const Source& source, const Spec& spec, std::string& made, bool& aligned);
 
+// Reads each file run() converted a track of to its end, but for those of `readHere`, which the job itself read, and
+// those run() has read whole already:
+// ffmpeg takes a read the system refused for the end of the file and ends well, with the sound cut short there. The
+// refused read is noted then (failedReads).
+void readSources(const std::vector<std::string>& readHere);
+
+// Of a file run() made: the name a demux gives it, as the track it was made from would have, "film.mkv" for the name of
+// the source and ".track_2" for its track (empty for a raw file). False for any other file.
+void setDemuxName(const std::string& made, const std::string& source, int track);
+bool demuxName(const std::string& made, std::string& source, std::string& track);
+
 // Removes the files run() made in this run
 void removeMade();
 // The start of the reason run() gives where ffmpeg reads the times of the file otherwise than the mux

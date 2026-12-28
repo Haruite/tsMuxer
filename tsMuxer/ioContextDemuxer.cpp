@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #include "ioContextDemuxer.h"
 
@@ -10,26 +10,31 @@
 
 using namespace std;
 
-#ifndef min
-#define min(a, b) (((a) < (b)) ? (a) : (b))
-#endif
+namespace
+{
+// Asks the reader for its next block (waiting for it) and points the window at the block's data. Tells the reader the
+// bytes are taken only when there are some and the result code is 0. Returns the number of bytes in the block.
+uint32_t refillWindow(AbstractReader* reader, const int readerID, uint8_t*& windowStart, uint8_t*& windowEnd, int& rez)
+{
+    uint32_t readCnt = 0;
+    rez = 0;
+    uint8_t* block = reader->readBlock(readerID, readCnt, rez);
+    if (readCnt > 0 && rez == 0)
+        reader->notify(readerID, readCnt);
+    if (block)
+    {
+        windowStart = block + TS_FRAME_SIZE;
+        windowEnd = windowStart + readCnt;
+    }
+    else
+    {
+        windowStart = windowEnd = nullptr;
+    }
+    return readCnt;
+}
+}  // namespace
+
 /////////////////////////////////////
-
-double av_int2dbl(const uint64_t v)
-{
-    if (v + v > 0xFFEULL << 52)
-        return 0;  // 0.0/0.0;
-    return ldexp(static_cast<double>(((v & (1LL << 52) - 1) + (1LL << 52)) * (v >> 63 | 1)),
-                 static_cast<int>(v >> 52 & 0x7FF) - 1075);
-}
-
-float av_int2flt(const uint32_t v)
-{
-    if (v + v > 0xFF000000U)
-        return 0;  // 0.0/0.0;
-    return ldexp(static_cast<float>(((v & 0x7FFFFF) + (1 << 23)) * (v >> 31 | 1)),
-                 static_cast<int>(v >> 23 & 0xFF) - 150);
-}
 
 IOContextDemuxer::IOContextDemuxer(const BufferedReaderManager& readManager)
     : tracks(), m_readManager(readManager), m_lastReadRez(0)
@@ -45,42 +50,57 @@ IOContextDemuxer::IOContextDemuxer(const BufferedReaderManager& readManager)
 
 IOContextDemuxer::~IOContextDemuxer() { m_bufferedReader->deleteReader(m_readerID); }
 
-int IOContextDemuxer::get_byte()
+int IOContextDemuxer::readByte()
 {
-    uint32_t readedBytes = 0;
-    int readRez = 0;
-    if (m_curPos == m_bufEnd && m_memoryOnly)
+    if (m_curPos < m_bufEnd)
+    {
+        ++m_processedBytes;
+        return *m_curPos++;
+    }
+    if (m_memoryOnly)
     {
         m_isEOF = true;
         return 0;
     }
-    if (m_curPos == m_bufEnd)
+    if (refillWindow(m_bufferedReader, m_readerID, m_curPos, m_bufEnd, m_lastReadRez) == 0)
     {
-        uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez);  // blocked read mode
-        if (readedBytes > 0 && readRez == 0)
-            m_bufferedReader->notify(m_readerID, readedBytes);
-        m_lastReadRez = readRez;
-        m_curPos = data + 188;
-        m_bufEnd = m_curPos + readedBytes;
-        if (m_curPos == m_bufEnd)
-        {
-            m_isEOF = true;
-            return 0;
-        }
+        m_isEOF = true;
+        return 0;
     }
-    m_processedBytes++;
+    ++m_processedBytes;
     return *m_curPos++;
 }
 
-uint16_t IOContextDemuxer::get_be16() { return static_cast<uint16_t>(get_byte() << 8 | get_byte()); }
+uint16_t IOContextDemuxer::readBE16()
+{
+    unsigned int value = static_cast<unsigned int>(readByte()) << 8;
+    value |= static_cast<unsigned int>(readByte());
+    return static_cast<uint16_t>(value);
+}
 
-int IOContextDemuxer::get_be24() { return get_be16() << 8 | get_byte(); }
+int IOContextDemuxer::readBE24()
+{
+    int value = readByte() << 16;
+    value |= readByte() << 8;
+    value |= readByte();
+    return value;
+}
 
-unsigned int IOContextDemuxer::get_be32() { return get_be16() << 16 | get_be16(); }
+unsigned int IOContextDemuxer::readBE32()
+{
+    unsigned int value = 0;
+    for (int i = 0; i < 4; ++i) value = (value << 8) | static_cast<unsigned int>(readByte());
+    return value;
+}
 
-int64_t IOContextDemuxer::get_be64() { return static_cast<int64_t>(get_be32()) << 32 | get_be32(); }
+int64_t IOContextDemuxer::readBE64()
+{
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value = (value << 8) | static_cast<uint64_t>(readByte());
+    return static_cast<int64_t>(value);
+}
 
-bool IOContextDemuxer::url_fseek(const int64_t offset)
+bool IOContextDemuxer::seekTo(const int64_t offset)
 {
     m_curPos = m_bufEnd = nullptr;
     m_isEOF = false;
@@ -88,82 +108,48 @@ bool IOContextDemuxer::url_fseek(const int64_t offset)
     return dynamic_cast<BufferedFileReader*>(m_bufferedReader)->gotoByte(m_readerID, offset);
 }
 
-unsigned IOContextDemuxer::get_buffer(uint8_t* binary, unsigned size)
+unsigned IOContextDemuxer::readInto(uint8_t* dest, const unsigned size)
 {
-    uint32_t readedBytes = 0;
-    int readRez = 0;
-    uint8_t* dst = binary;
-    const uint8_t* dstEnd = dst + size;
-
-    if (m_curPos < m_bufEnd)
+    unsigned done = 0;
+    int rez = 0;
+    while (done < size)
     {
-        const unsigned copyLen = min(static_cast<unsigned>(m_bufEnd - m_curPos), size);
-        memcpy(dst, m_curPos, copyLen);
-        dst += copyLen;
-        m_curPos += copyLen;
-        m_processedBytes += copyLen;
-        size -= copyLen;
-    }
-
-    while (dst < dstEnd && !m_memoryOnly)
-    {
-        uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez);
-        if (readedBytes > 0 && readRez == 0)
-            m_bufferedReader->notify(m_readerID, readedBytes);
-
-        m_curPos = data + 188;
-        m_bufEnd = m_curPos + readedBytes;
-        if (readedBytes == 0)
+        if (m_curPos < m_bufEnd)
+        {
+            const auto held = static_cast<uint64_t>(m_bufEnd - m_curPos);
+            const unsigned part = held < size - done ? static_cast<unsigned>(held) : size - done;
+            memcpy(dest + done, m_curPos, part);
+            m_curPos += part;
+            done += part;
+        }
+        else if (m_memoryOnly || refillWindow(m_bufferedReader, m_readerID, m_curPos, m_bufEnd, rez) == 0)
+        {
             break;
-        const unsigned copyLen = min(readedBytes, size);
-        memcpy(dst, m_curPos, copyLen);
-        dst += copyLen;
-        m_curPos += copyLen;
-        size -= copyLen;
-        m_processedBytes += copyLen;
+        }
     }
-    return static_cast<uint32_t>(dst - binary);
+    m_processedBytes += done;
+    return done;
 }
 
-void IOContextDemuxer::skip_bytes(const uint64_t size)
+void IOContextDemuxer::skipAhead(const uint64_t size)
 {
-    if (size == 0)
-        return;
-    uint32_t readedBytes = 0;
-    int readRez = 0;
-    uint64_t skipLeft = size;
-
-    if (m_curPos < m_bufEnd)
+    uint64_t done = 0;
+    int rez = 0;
+    while (done < size)
     {
-        const uint64_t copyLen = min((uint64_t)(m_bufEnd - m_curPos), skipLeft);
-        skipLeft -= copyLen;
-        m_curPos += copyLen;
-        m_processedBytes += copyLen;
-    }
-    if (m_memoryOnly)
-        return;
-    /*
-    while (skipLeft > 4LL * m_fileBlockSize)
-    {
-        m_bufferedReader->seek(m_readerID, m_fileBlockSize);
-        m_processedBytes += m_fileBlockSize;
-        skipLeft -= m_fileBlockSize;
-    }
-    */
-    while (skipLeft > 0)
-    {
-        uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez);
-        if (readedBytes > 0 && readRez == 0)
-            m_bufferedReader->notify(m_readerID, readedBytes);
-        m_curPos = data + 188;
-        m_bufEnd = m_curPos + readedBytes;
-        if (readedBytes == 0)
+        if (m_curPos < m_bufEnd)
+        {
+            const auto held = static_cast<uint64_t>(m_bufEnd - m_curPos);
+            const uint64_t part = held < size - done ? held : size - done;
+            m_curPos += part;
+            done += part;
+        }
+        else if (m_memoryOnly || refillWindow(m_bufferedReader, m_readerID, m_curPos, m_bufEnd, rez) == 0)
+        {
             break;
-        const uint64_t copyLen = min((uint64_t)readedBytes, skipLeft);
-        m_curPos += copyLen;
-        m_processedBytes += copyLen;
-        skipLeft -= copyLen;
+        }
     }
+    m_processedBytes += static_cast<int64_t>(done);
 }
 
 void IOContextDemuxer::setFileIterator(FileNameIterator* itr)
@@ -177,23 +163,16 @@ void IOContextDemuxer::setFileIterator(FileNameIterator* itr)
 
 int64_t IOContextDemuxer::getDemuxedSize() { return 0; }
 
-unsigned int IOContextDemuxer::get_le16()
+unsigned int IOContextDemuxer::readLE16()
 {
-    unsigned int val = get_byte();
-    val |= get_byte() << 8;
-    return val;
+    unsigned int value = static_cast<unsigned int>(readByte());
+    value |= static_cast<unsigned int>(readByte()) << 8;
+    return value;
 }
 
-unsigned int IOContextDemuxer::get_le24()
+unsigned int IOContextDemuxer::readLE32()
 {
-    unsigned int val = get_le16();
-    val |= get_byte() << 16;
-    return val;
-}
-
-unsigned int IOContextDemuxer::get_le32()
-{
-    unsigned int val = get_le16();
-    val |= get_le16() << 16;
-    return val;
+    unsigned int value = readLE16();
+    value |= readLE16() << 16;
+    return value;
 }

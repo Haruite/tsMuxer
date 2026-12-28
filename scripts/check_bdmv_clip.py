@@ -86,6 +86,11 @@ def check(root, exe):
     job(all_tracks, "", "clone")
     clone = root / "clone/00000.m2ts"
     require(clone.read_bytes() == original and clone.with_suffix(".clpi").read_bytes() == info, "identity")
+    scan = subprocess.run([exe, "--json", "--scan", "job.meta", "dry-clip"], cwd=root,
+                          timeout=90, capture_output=True)
+    require(scan.returncode == 7 and not (root / "dry-clip").exists(), "dry clip must warn without writing")
+    sizes = {Path(f["name"]).name: f["bytes"] for f in json.loads(scan.stdout)["scan"]["files"]}
+    require(sizes == {src.name: len(original), clpi.name: len(info)}, "dry clip counts media without read-back")
     job(all_tracks, "", src.parent, "overwrite")
     job(all_tracks, "", root / "named/00000.m2ts")
     require((root / "named/00000.clpi").read_bytes() == info, "explicit clip path")
@@ -111,6 +116,14 @@ def check(root, exe):
     require((root / "menu-copy/00000.5120.ig.pes").read_bytes() == ig, "IG timed PES changed")
     require(any(t["codingType"] == 145 and t["pid"] == 5120 for t in
                 inspect(root / "menu-copy/00000.m2ts")["tracks"]), "IG signalling")
+    # IG segment records enter the regular muxer, unlike the opaque clip PES above.
+    records = b"".join(b"IG" + struct.pack(">II", tick, tick - 900) + segment
+                       for tick, segment in [(90000, b"\x18\x01\x00" + bytes(range(256))), (180000, b"\x80\0\0")])
+    (root / "menu.mnu").write_bytes(records)
+    lines = f'{video}\n{audio}\nS_HDMV/IGS, "menu.mnu", lang=eng, output-pid=0x1401'
+    job("--blu-ray", lines, "ig-disc")
+    tracks = inspect(root / "ig-disc/BDMV/STREAM/00000.m2ts")["tracks"]
+    require(any(t["codingType"] == 145 and t["pid"] == 5121 for t in tracks), "IG file PID reservation")
     print("15  IG descriptors, PID, PES payload and timestamps")
 
     pg = b"PG" + struct.pack(">II", 90000, 89100)

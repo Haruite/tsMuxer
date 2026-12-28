@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 // Modified in this fork for Blu-ray track extraction.
 #ifndef META_DEMUXER_H_
@@ -19,6 +19,8 @@
 #include "vodCoreException.h"
 
 // META file demuxer
+
+class TrueHDAC3MergeReader;
 
 struct StreamInfo
 {
@@ -53,11 +55,13 @@ struct StreamInfo
     }
 
     int read();
+    void giveCoreGaps(TrueHDAC3MergeReader* mergeReader, AbstractReader* ac3Reader) const;
 
     int m_mergeAc3ReaderId;
     AbstractReader* m_mergeAc3DataReader;
 
     int m_lastAVRez;
+    bool m_waited = false;  // the last read of the track answered DATA_DELAYED (StreamReader::afterWait)
     int64_t m_readCnt;
     bool m_notificated;
     int m_readerID;
@@ -88,7 +92,7 @@ struct StreamInfo
     int64_t m_markGap = 0;   // a move of the clock by PES marks not yet given to a packet with data (readPacket)
     bool m_dataOut = false;  // a packet with data of the stream has been handed on (a gap at its start, readPacket)
     bool m_held = false;
-    AVPacket m_heldPacket;
+    MediaPacket m_heldPacket;
 };
 
 enum class DemuxerReadPolicy
@@ -106,6 +110,16 @@ class ContainerToReaderWrapper final : public AbstractReader
     {
         std::map<int32_t, DemuxerReadPolicy> m_pids;
         PIDSet m_pidSet;  // same as pids
+        PIDSet m_sounds;  // the sound tracks of it that are muxed
+        // By how much timeshift= moves a track off the place its file gives it, in ns; fromStart: off its own start,
+        // which the demuxer knows (AbstractDemuxer::soundLeadNs)
+        struct Moved
+        {
+            int64_t ns;
+            bool fromStart;
+        };
+        std::map<int, Moved> m_moved;
+        int64_t m_pictureMoved = 0;
         AbstractDemuxer* m_demuxer;
         std::string m_streamName;
         DemuxedData demuxedData;
@@ -162,6 +176,7 @@ class ContainerToReaderWrapper final : public AbstractReader
     bool gotoByte(int readerID, int64_t seekDist) override { return false; }
     void terminate();
     std::map<std::string, DemuxerData> m_demuxers;
+    bool m_untimedSound = false;  // sound of a file of its own is muxed, which gives no times (an .ac3 file)
     // ASS and SSA tracks drawn with libass, by file and pid: handed to the Matroska reader when the track is opened
     std::map<std::pair<std::string, int>, ass_render::Drawing> m_assDrawing;
     // The timeshift of a TextST track, in 90 kHz ticks, applied where its times are read
@@ -177,15 +192,25 @@ class ContainerToReaderWrapper final : public AbstractReader
     // The gaps the demuxer found in the stream's times (see AbstractDemuxer::takeTimeGaps).
     std::vector<std::pair<int64_t, int64_t>> takeTimeGaps(uint32_t readerID);
     std::vector<AbstractDemuxer::TimeJump> takeTimeJumps(uint32_t readerID);
+    std::vector<AbstractDemuxer::FramePlace> takeFramePlaces(uint32_t readerID);
+    int64_t takeDamagedBytes(uint32_t readerID);
+    [[nodiscard]] bool placesTrueHd(uint32_t readerID) const;
+    // The sound goes to files of its own (AbstractDemuxer::setRawSound), for the demuxers made from here on
+    void setRawSound(const bool raw) { m_rawSound = raw; }
+    bool m_rawSound = false;
     std::vector<int64_t> takeJoinStarts(uint32_t readerID);
     // The text subtitles the next one follows at once (see AbstractDemuxer::takeTouchingCues).
     std::vector<int64_t> takeTouchingCues(uint32_t readerID);
     // The text subtitles whose next one starts after a gap (see AbstractDemuxer::takeNextCueStarts).
     std::vector<std::pair<int64_t, int64_t>> takeNextCueStarts(uint32_t readerID);
+    // Where the next file of a join of MP4 files plays, for drawn text (see MovDemuxer::addJoint).
+    std::vector<int64_t> takeJoints(uint32_t readerID);
     // A track whose packets are sparse (subtitles) and due before the others of its file, by a negative timeshift:
     // while it has none, its file is read on up to this time (the internal clock of the demuxer's packets), so that
     // they are there when due.
     void setReadAhead(uint32_t readerID, int64_t until);
+    // timeshift= of a track (DemuxerData::m_moved)
+    void setMoved(uint32_t readerID, bool picture, int64_t ns, bool fromStart);
 
    private:
     int64_t m_discardedSize;
@@ -194,6 +219,15 @@ class ContainerToReaderWrapper final : public AbstractReader
     size_t m_readBuffOffset;
     const BufferedReaderManager& m_readManager;
     std::map<uint32_t, ReaderInfo> m_readerInfo;
+    void prepareBuffers(DemuxerData& demuxerData) const;
+    // AbstractDemuxer::OtherSound of the demuxer asking: the other files are read on until their sound tells
+    SoundTimes::Answer soundElsewhere(const AbstractDemuxer* asking, const AbstractDemuxer::HoleAsked& hole);
+    static SoundTimes::Answer askSound(const DemuxerData& data, const AbstractDemuxer::HoleAsked& hole,
+                                       int64_t pictureMoved, bool noMore);
+    std::set<const AbstractDemuxer*> m_beingRead;  // the files that ask, or are read on for one that asks
+    std::set<const AbstractDemuxer*> m_holeSaid;
+    // The gaps of the picture closed beside sound without times: where each begins in the file asking, and its length
+    std::map<const AbstractDemuxer*, std::map<int64_t, int64_t>> m_closedUntimed;
     const METADemuxer& m_owner;
     bool m_terminated;
 };
@@ -268,7 +302,10 @@ class METADemuxer final : public AbstractDemuxer
    public:
     METADemuxer(const BufferedReaderManager& readManager);
     ~METADemuxer() override;
-    int readPacket(AVPacket& avPacket);
+    int readPacket(MediaPacket& avPacket);
+    // A packet that readPacket gave and a cut leaves out: a record of an SRT demux gives its number back
+    // (SRTStreamReader::recordLeftOut)
+    static void packetLeftOut(const MediaPacket& packet);
     void readClose() override;
 
     // Chapters of the first source container that has any. DetectStreamRez::chapters holds the
@@ -284,8 +321,17 @@ class METADemuxer final : public AbstractDemuxer
     // The output is Matroska (1) or WebM (2), known before the meta is read: a subtitle of a Matroska source is then
     // copied in its own form (MatroskaCopyStreamReader) instead of being converted.
     void setMatroskaOutput(const int kind) { m_matroskaOutput = kind; }
+    [[nodiscard]] bool matroskaOutput() const { return m_matroskaOutput != 0; }
     // The output is a demux: ASS, SSA and WebVTT subtitles kept as text are written in their own form
-    void setDemuxOutput(const bool demux) { m_demuxOutput = demux; }
+    void setDemuxOutput(const bool demux)
+    {
+        m_demuxOutput = demux;
+        m_containerReader.setRawSound(demux);
+    }
+    [[nodiscard]] bool demuxOutput() const { return m_demuxOutput; }
+    // --cut-end, on the clock of the packets; 0: none
+    void setCutEnd(const int64_t value) { m_cutEnd = value; }
+    [[nodiscard]] int64_t cutEnd() const { return m_cutEnd; }
     // A Blu-ray disc is written: a single layer Dolby Vision track gets its second layer made (addDvLayers), with
     // the ffmpeg given for its picture, if one was
     void setDvLayerMaking(const bool on, const std::string& ffmpeg)
@@ -317,7 +363,8 @@ class METADemuxer final : public AbstractDemuxer
         m_keepEditions = other.m_keepEditions;
         m_playlistClipsPlayed = other.m_playlistClipsPlayed;
         m_matroskaOutput = other.m_matroskaOutput;
-        m_demuxOutput = other.m_demuxOutput;
+        setDemuxOutput(other.m_demuxOutput);
+        m_cutEnd = other.m_cutEnd;
         // the same lines become the same streams: a made layer in the mux and none in a pass before it gave "the
         // meta file gave other tracks", and --cut-start lost the key picture before the cut
         m_dvLayerMaking = other.m_dvLayerMaking;
@@ -339,18 +386,23 @@ class METADemuxer final : public AbstractDemuxer
     [[nodiscard]] std::map<int, std::pair<uint64_t, std::vector<std::vector<uint8_t>>>> getBlockAdditionInfoByStream();
     bool takeBlockAdditions(int streamIndex, int64_t pts, std::vector<uint8_t>& out) override;
     // How long the sources say they run, without reading them: a playlist by its play items, a container by the
-    // length it states. A join counts its first file only and an elementary stream states nothing, so this can fall
-    // short or be 0. It is used to reckon how many parts a --split-duration makes, and in the checks of the clock's
-    // range and of the chapter count. With sumJoins, for the size of a constant bitrate disc, which may not fall short
-    // for a join, a join of files counts as the sum of their lengths, each file opened again for it.
+    // length it states. An elementary stream states nothing, so this can be 0. Without sumJoins a join of files counts
+    // its first file only and can fall short: so the parts of a --split-duration are reckoned, and the check of the
+    // clock's range where nothing moves the times up. With sumJoins it counts as the sum of the lengths of its files,
+    // each file opened again for it: for the sizes of a constant bitrate disc and of a cut, which may not fall short
+    // for a join, for the chapter count, and for the checks of the clock's range where a negative timeshift raises the
+    // start, or a timeshift or --start-time moves the times up.
     [[nodiscard]] int64_t statedDurationNano(bool sumJoins = false);
     int64_t getDemuxedSize() override;
     int addStream(const std::string& codec, const std::string& codecStreamName,
                   const std::map<std::string, std::string>& addParams);
     void openFile(const std::string& streamName) override;
+    void settleRates();
     [[nodiscard]] const std::vector<StreamInfo>& getStreamInfo() const { return m_codecInfo; }
     // 3d-plane= of a subtitle line, checked (see the definition)
     static uint8_t parse3dPlane(const std::string& text);
+    // A mux job is being made: the files looked at are looked at for it
+    [[nodiscard]] static bool jobOpen();
     // laterFiles: the clips that follow fileName in a playlist, read for a frame rate when fileName is too short
     static DetectStreamRez DetectStreamReader(const BufferedReaderManager& readManager, const std::string& fileName,
                                               bool calcDuration, const std::vector<std::string>& laterFiles = {});
@@ -409,7 +461,8 @@ class METADemuxer final : public AbstractDemuxer
     bool m_playlistClipsPlayed = PLAYLIST_CLIPS_PLAYED_BY_DEFAULT;  // --playlist-clips (setPlaylistClipsPlayed)
     int m_matroskaOutput = 0;                                       // setMatroskaOutput: 0 other, 1 Matroska, 2 WebM
     bool m_demuxOutput = false;                                     // setDemuxOutput
-    bool m_dvLayerNoted = false;                                    // addDvLayers said why it made no layer
+    int64_t m_cutEnd = 0;
+    bool m_dvLayerNoted = false;  // addDvLayers said why it made no layer
     bool m_dvLayerOtherWay =
         false;                     // addDvLayers met an HEVC track of a join, a playlist or a file without a container
     bool m_dvLayerMaking = false;  // setDvLayerMaking
@@ -464,8 +517,7 @@ class METADemuxer final : public AbstractDemuxer
     // at a file and throws it away, so anything said there is said a second time by the real pass.
     static AbstractStreamReader* createCodec(const std::string& codecName,
                                              const std::map<std::string, std::string>& addParams,
-                                             const std::string& codecStreamName,
-                                             const std::vector<MPLSPlayItem>& mplsInfo, bool quiet = false);
+                                             const std::string& codecStreamName, bool quiet = false);
     inline void updateReport(bool checkTime);
     void lineBack();
     // wholeTrack: the data is all the track holds (the probe read the file to its end)
@@ -499,7 +551,6 @@ class METADemuxer final : public AbstractDemuxer
     int addPGSubStream(const std::string& codec, const std::string& _codecStreamName,
                        const std::map<std::string, std::string>& addParams, const MPLSStreamInfo* subStream);
     static void addTrack(std::vector<CheckStreamRez>& rez, CheckStreamRez trackRez);
-    static std::vector<MPLSPlayItem> mergePlayItems(const std::vector<MPLSParser>& mplsInfoList);
 };
 
 #endif

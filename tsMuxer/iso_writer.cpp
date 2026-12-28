@@ -6,6 +6,7 @@
 #include "vodCoreException.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <climits>
 #include <cstring>
@@ -15,46 +16,37 @@
 
 #include <fs/systemlog.h>
 
-#include "convertUTF.h"
 #include "utf8Converter.h"
+#include "utfcodec.h"
 #include "vod_common.h"
 
 // ----------- routines --------------
 
 namespace
 {
-/*
-  Name  : CRC-16 CCITT
-  Poly  : 0x1021    x^16 + x^12 + x^5 + 1
-*/
-
-const uint16_t Crc16Table[256] = {
-    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7, 0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD,
-    0xE1CE, 0xF1EF, 0x1231, 0x0210, 0x3273, 0x2252, 0x52B5, 0x4294, 0x72F7, 0x62D6, 0x9339, 0x8318, 0xB37B, 0xA35A,
-    0xD3BD, 0xC39C, 0xF3FF, 0xE3DE, 0x2462, 0x3443, 0x0420, 0x1401, 0x64E6, 0x74C7, 0x44A4, 0x5485, 0xA56A, 0xB54B,
-    0x8528, 0x9509, 0xE5EE, 0xF5CF, 0xC5AC, 0xD58D, 0x3653, 0x2672, 0x1611, 0x0630, 0x76D7, 0x66F6, 0x5695, 0x46B4,
-    0xB75B, 0xA77A, 0x9719, 0x8738, 0xF7DF, 0xE7FE, 0xD79D, 0xC7BC, 0x48C4, 0x58E5, 0x6886, 0x78A7, 0x0840, 0x1861,
-    0x2802, 0x3823, 0xC9CC, 0xD9ED, 0xE98E, 0xF9AF, 0x8948, 0x9969, 0xA90A, 0xB92B, 0x5AF5, 0x4AD4, 0x7AB7, 0x6A96,
-    0x1A71, 0x0A50, 0x3A33, 0x2A12, 0xDBFD, 0xCBDC, 0xFBBF, 0xEB9E, 0x9B79, 0x8B58, 0xBB3B, 0xAB1A, 0x6CA6, 0x7C87,
-    0x4CE4, 0x5CC5, 0x2C22, 0x3C03, 0x0C60, 0x1C41, 0xEDAE, 0xFD8F, 0xCDEC, 0xDDCD, 0xAD2A, 0xBD0B, 0x8D68, 0x9D49,
-    0x7E97, 0x6EB6, 0x5ED5, 0x4EF4, 0x3E13, 0x2E32, 0x1E51, 0x0E70, 0xFF9F, 0xEFBE, 0xDFDD, 0xCFFC, 0xBF1B, 0xAF3A,
-    0x9F59, 0x8F78, 0x9188, 0x81A9, 0xB1CA, 0xA1EB, 0xD10C, 0xC12D, 0xF14E, 0xE16F, 0x1080, 0x00A1, 0x30C2, 0x20E3,
-    0x5004, 0x4025, 0x7046, 0x6067, 0x83B9, 0x9398, 0xA3FB, 0xB3DA, 0xC33D, 0xD31C, 0xE37F, 0xF35E, 0x02B1, 0x1290,
-    0x22F3, 0x32D2, 0x4235, 0x5214, 0x6277, 0x7256, 0xB5EA, 0xA5CB, 0x95A8, 0x8589, 0xF56E, 0xE54F, 0xD52C, 0xC50D,
-    0x34E2, 0x24C3, 0x14A0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405, 0xA7DB, 0xB7FA, 0x8799, 0x97B8, 0xE75F, 0xF77E,
-    0xC71D, 0xD73C, 0x26D3, 0x36F2, 0x0691, 0x16B0, 0x6657, 0x7676, 0x4615, 0x5634, 0xD94C, 0xC96D, 0xF90E, 0xE92F,
-    0x99C8, 0x89E9, 0xB98A, 0xA9AB, 0x5844, 0x4865, 0x7806, 0x6827, 0x18C0, 0x08E1, 0x3882, 0x28A3, 0xCB7D, 0xDB5C,
-    0xEB3F, 0xFB1E, 0x8BF9, 0x9BD8, 0xABBB, 0xBB9A, 0x4A75, 0x5A54, 0x6A37, 0x7A16, 0x0AF1, 0x1AD0, 0x2AB3, 0x3A92,
-    0xFD2E, 0xED0F, 0xDD6C, 0xCD4D, 0xBDAA, 0xAD8B, 0x9DE8, 0x8DC9, 0x7C26, 0x6C07, 0x5C64, 0x4C45, 0x3CA2, 0x2C83,
-    0x1CE0, 0x0CC1, 0xEF1F, 0xFF3E, 0xCF5D, 0xDF7C, 0xAF9B, 0xBFBA, 0x8FD9, 0x9FF8, 0x6E17, 0x7E36, 0x4E55, 0x5E74,
-    0x2E93, 0x3EB2, 0x0ED1, 0x1EF0};
-
-unsigned short crc16(const unsigned char* pcBlock, unsigned short len)
+// CRC register after one byte is fed into a register of 0, for the polynomial x^16 + x^12 + x^5 + 1, most significant
+// bit first
+constexpr std::array<uint16_t, 256> makeCrcTable()
 {
-    unsigned short crc = 0;
+    std::array<uint16_t, 256> table{};
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        unsigned reg = i << 8;
+        for (int bit = 0; bit < 8; ++bit) reg = (reg & 0x8000) ? ((reg << 1) ^ 0x1021) : (reg << 1);
+        table[i] = static_cast<uint16_t>(reg & 0xFFFF);
+    }
+    return table;
+}
 
-    while (len--) crc = static_cast<uint16_t>(crc << 8) ^ Crc16Table[(crc >> 8) ^ *pcBlock++];
+constexpr std::array<uint16_t, 256> crcTable = makeCrcTable();
+static_assert(crcTable[1] == 0x1021 && crcTable[128] == 0x9188 && crcTable[255] == 0x1EF0);
 
+// CRC of a descriptor's bytes: register starts at 0, no final XOR; nothing is read when length is 0
+uint16_t udfDescriptorCrc(const unsigned char* bytes, const uint16_t length)
+{
+    uint16_t crc = 0;
+    for (uint16_t i = 0; i < length; ++i)
+        crc = static_cast<uint16_t>((crc << 8) ^ crcTable[((crc >> 8) ^ bytes[i]) & 0xFF]);
     return crc;
 }
 
@@ -88,7 +80,7 @@ void calcDescriptorCRC(uint8_t* buffer, const uint16_t len)
     const auto buff16 = UnalignedPtr<uint16_t>(buffer);
 
     // calc crc
-    buff16[4] = crc16(buffer + 16, len - 16);
+    buff16[4] = udfDescriptorCrc(buffer + 16, len - 16);
     buff16[5] = len - 16;
 
     // calc tag checksum
@@ -141,12 +133,12 @@ void writeTimestamp(uint8_t* buffer, const time_t time, const bool utc)
 bool canUse8BitUnicode(const std::string& utf8Str)
 {
     bool rv = true;
-    convertUTF::IterateUTF8Chars(utf8Str,
-                                 [&](auto c)
-                                 {
-                                     rv = (c < 0x100);
-                                     return rv;
-                                 });
+    utfcodec::forEachCodePoint(utf8Str,
+                               [&](auto c)
+                               {
+                                   rv = (c < 0x100);
+                                   return rv;
+                               });
     return rv;
 }
 
@@ -159,19 +151,19 @@ std::vector<std::uint8_t> serializeDString(const std::string& str, const size_t 
     std::vector<std::uint8_t> rv;
 #ifdef _WIN32
     const auto str_u8 = reinterpret_cast<const std::uint8_t*>(str.c_str());
-    std::string utf8Str = convertUTF::isLegalUTF8String(str_u8, static_cast<int>(str.length()))
+    std::string utf8Str = utfcodec::isUtf8(str_u8, static_cast<int>(str.length()))
                               ? str
                               : UtfConverter::toUtf8(str_u8, str.length(), UtfConverter::SourceFormat::sfANSI);
 #else
     auto& utf8Str = str;
 #endif
-    using namespace convertUTF;
+    using namespace utfcodec;
     const size_t maxHeaderAndContentLength = fieldLen - 1;
     rv.reserve(fieldLen);
     if (canUse8BitUnicode(utf8Str))
     {
         rv.push_back(8);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](const uint8_t c)
                          {
                              rv.push_back(c);
@@ -181,11 +173,11 @@ std::vector<std::uint8_t> serializeDString(const std::string& str, const size_t 
     else
     {
         rv.push_back(16);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](auto c)
                          {
-                             UTF16 high_surrogate, low_surrogate;
-                             std::tie(high_surrogate, low_surrogate) = ConvertUTF32toUTF16(c);
+                             Utf16Unit high_surrogate, low_surrogate;
+                             std::tie(high_surrogate, low_surrogate) = splitToUtf16(c);
                              const auto spaceLeft = maxHeaderAndContentLength - rv.size();
                              if ((spaceLeft < 2) || (low_surrogate && spaceLeft < 4))
                              {
@@ -235,18 +227,18 @@ std::vector<std::uint8_t> serializeFileIdentifier(const std::string& str, int* c
     std::vector<std::uint8_t> rv;
 #ifdef _WIN32
     const auto str_u8 = reinterpret_cast<const std::uint8_t*>(str.c_str());
-    std::string utf8Str = convertUTF::isLegalUTF8String(str_u8, static_cast<int>(str.length()))
+    std::string utf8Str = utfcodec::isUtf8(str_u8, static_cast<int>(str.length()))
                               ? str
                               : UtfConverter::toUtf8(str_u8, str.length(), UtfConverter::SourceFormat::sfANSI);
 #else
     auto& utf8Str = str;
 #endif
-    using namespace convertUTF;
+    using namespace utfcodec;
     rv.reserve(MAX_FILE_IDENTIFIER);
     if (canUse8BitUnicode(utf8Str))
     {
         rv.push_back(8);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](const uint8_t c)
                          {
                              if (rv.size() + 1 > MAX_FILE_IDENTIFIER)
@@ -259,11 +251,11 @@ std::vector<std::uint8_t> serializeFileIdentifier(const std::string& str, int* c
     else
     {
         rv.push_back(16);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](auto c)
                          {
-                             UTF16 high_surrogate, low_surrogate;
-                             std::tie(high_surrogate, low_surrogate) = ConvertUTF32toUTF16(c);
+                             Utf16Unit high_surrogate, low_surrogate;
+                             std::tie(high_surrogate, low_surrogate) = splitToUtf16(c);
                              const size_t need = low_surrogate ? 4 : 2;
                              if (rv.size() + need > MAX_FILE_IDENTIFIER)
                                  return false;
@@ -480,12 +472,12 @@ bool FileEntryInfo::setName(const std::string& name)
     int charsKept = 0;
     serializeFileIdentifier(name, &charsKept);
     int charsTotal = 0;
-    convertUTF::IterateUTF8Chars(name,
-                                 [&](auto)
-                                 {
-                                     ++charsTotal;
-                                     return true;
-                                 });
+    utfcodec::forEachCodePoint(name,
+                               [&](auto)
+                               {
+                                   ++charsTotal;
+                                   return true;
+                               });
     if (charsKept > 0 && charsKept < charsTotal)
         LTRACE(LT_WARN, 2,
                "ISO: the name \"" << name << "\" is longer than a UDF file identifier holds, so only its first "
@@ -731,7 +723,7 @@ int32_t FileEntryInfo::writeImpl(const uint8_t* data, const int32_t len)
 
     if (m_sectorBufferSize)
     {
-        const int toCopy = FFMIN(SECTOR_SIZE - m_sectorBufferSize, writeLen);
+        const int toCopy = smallerOf(SECTOR_SIZE - m_sectorBufferSize, writeLen);
         memcpy(m_sectorBuffer + m_sectorBufferSize, data, toCopy);
         m_sectorBufferSize += toCopy;
         if (m_sectorBufferSize == SECTOR_SIZE)
@@ -815,8 +807,12 @@ int ISOFile::write(const void* data, const uint32_t len)
 
 bool ISOFile::open(const char* name, unsigned int oflag, unsigned int systemDependentFlags)
 {
+    // ** A STREAM FILE NAMED IN CAPITALS IS A STREAM FILE TOO. ** A disc folder copied with names such as
+    // BDMV/STREAM/00000.M2TS gave --bdmv-to-iso an image in which those files were ordinary files, not real-time ones,
+    // and did not begin on a 64 KB boundary, while the room for that boundary was kept for them (main.cpp counts the
+    // stream files without regard to case). The extension is now compared without regard to case.
     FileTypes fileType = FileTypes::File;
-    if (strEndWith(name, ".m2ts") || strEndWith(name, ".ssif"))
+    if (const std::string upper = strToUpperCase(name); strEndWith(upper, ".M2TS") || strEndWith(upper, ".SSIF"))
         fileType = FileTypes::RealtimeFile;
     const std::string isoName = toIsoSeparator(name);
     m_entry = m_owner->getEntryByName(isoName, fileType);
@@ -1343,7 +1339,7 @@ void IsoWriter::close()
     m_tagLocationBaseAddr = m_partitionStartAddress;
     writeExtendedFileEntryDescriptor(false, 0, FileTypes::Metadata, m_metadataFileLen,
                                      m_metadataLBN - m_partitionStartAddress, 0);
-    m_tagLocationBaseAddr = m_metadataLBN;  // Don't know why. Doing just as scenarist does
+    m_tagLocationBaseAddr = m_metadataLBN;  // the tags of the metadata partition count from its start
     writeMetadata(m_metadataLBN);
 
     writeDescriptors();
@@ -1458,7 +1454,7 @@ void IsoWriter::writeDescriptors()
     m_file.seek(eofPos + ALLOC_BLOCK_SIZE - SECTOR_SIZE);
     // Per ECMA-167 / UDF 2.50 (section 2.2.3), the AVDP at sector (N - 256) is required for
     // rewritable media but optional for write-once media. We always write it here for maximum
-    // compatibility; omitting it for write-once media (as DVDFab and ImgBurn do) is acceptable.
+    // compatibility; omitting it for write-once media (as some writers do) is acceptable.
     writeAnchorVolumeDescriptor(m_partitionEndAddress + ALLOC_BLOCK_SIZE / SECTOR_SIZE);
 
     writePrimaryVolumeDescriptor();
@@ -1618,7 +1614,7 @@ int IsoWriter::writeExtendedFileEntryDescriptor(const bool namedStream, const ui
     }
     else
     {
-        size_t indexEnd = FFMIN(MAX_EXTENTS_IN_EXTFILE, extents->size());
+        size_t indexEnd = smallerOf(MAX_EXTENTS_IN_EXTFILE, extents->size());
         if (extents->size() - indexEnd == 1)
             indexEnd++;  // continue record may be replaced by payload data
         buff32[212 / 4] = static_cast<uint32_t>(0x10 * indexEnd);
@@ -1641,7 +1637,7 @@ int IsoWriter::writeExtendedFileEntryDescriptor(const bool namedStream, const ui
         size_t indexStart = indexEnd;
         while (indexStart < extents->size())
         {
-            indexEnd = FFMIN(indexStart + MAX_EXTENTS_IN_EXTCONT, extents->size());
+            indexEnd = smallerOf(indexStart + MAX_EXTENTS_IN_EXTCONT, extents->size());
             if (extents->size() - indexEnd == 1)
                 indexEnd++;  // continue record may be replaced by payload data
             writeAllocationExtentDescriptor(extents, indexStart, indexEnd);
@@ -2333,7 +2329,7 @@ void IsoWriter::guardZone(const size_t i, int64_t& zoneStart, int64_t& zoneEnd) 
 
 void IsoWriter::setLayerBreakGuard(const int afterSectors)
 {
-    // The BD-R/RE DL layer-1-start defect is ASYMMETRIC: real-hardware data (Verbatim BD-R DL, 2026-07-11)
+    // The BD-R/RE DL layer-1-start defect is ASYMMETRIC: real-hardware data
     // showed the first ~35 MB of layer 1 uncorrectable while the tail of layer 0 verified 100% clean. So put
     // the requested guard AFTER the break (layer 1, where the defect lives) and a proportional margin before
     // it (layer 0): one sixteenth of the after value, the 64:4 ratio of the original design, with a 4 MB

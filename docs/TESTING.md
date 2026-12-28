@@ -40,7 +40,8 @@ Run `python scripts/check_bdmv_clip.py path/to/tsmuxer` with the same
 tools. It generates test streams and checks output PID reservations,
 retained audio PIDs, a byte-identical clone, remapping, SUP and audio
 insertion, a multi-packet PMT and a synthetic interactive graphics PES
-round trip. It compares every retained transport packet with the source
+round trip. It checks IG PID assignment from an .mnu file and compares the
+scan byte counts with the actual M2TS and CLPI sizes. It compares every retained transport packet with the source
 including ATS. Negative tests cover collisions, unsafe overwrites, bandwidth,
 queue limits, alignment, timing, CRCs, stream types, entry point addresses
 and an absent TrueHD companion. Existing output must survive failed writes.
@@ -58,7 +59,7 @@ with AC-3 sound is enough.
 
 ## The programs start
 
-`tsMuxeR` with no arguments prints its version on the first line, such as `tsMuxeR version 3.0.0 (git-1234abc)`.
+`tsMuxeR` with no arguments prints its version on the first line, such as `tsMuxeR version 4.1.0 (git-1234abc)`.
 `tsMuxeR source.mkv` lists the tracks of a file: the Stream ID and the Track ID of each are what its line in a meta
 file needs.
 

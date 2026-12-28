@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #ifndef TRUE_HD_AC3_MERGE_READER_H_
 #define TRUE_HD_AC3_MERGE_READER_H_
@@ -54,15 +54,20 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     // less that of the TrueHD track, in their Matroska file
     void setCoreStart(int64_t start);
 
+    // A gap in the times of the AC-3 track, in ns from its first frame
+    void addCoreGap(const int64_t atNs, const int64_t gapNs)
+    {
+        if (gapNs > 0)
+            m_coreGaps.emplace_back(atNs, gapNs);
+    }
     void setAc3SideData(const uint8_t* data, uint32_t len);
     void setAc3SideEof() { m_ac3SideEof = true; }
     [[nodiscard]] bool ac3SideEof() const { return m_ac3SideEof; }
 
     const CodecInfo& getCodecInfo() override;
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
-    void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
-    [[nodiscard]] bool needMPLSCorrection() const override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
+    void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
     const std::string getStreamInfo() override;
     int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) override;
 
@@ -78,6 +83,15 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     void fillDelayedFromQueue();
     void reportCoreCoverage();
     void checkCoreRate(int coreRate);
+    bool coreIsDue();
+    void takeCoreGaps();
+    [[nodiscard]] int64_t coreFrameTime() const;
+    [[nodiscard]] int64_t coreTimeOf(double seconds) const;
+
+    std::deque<std::pair<int64_t, int64_t>> m_coreGaps;  // addCoreGap
+    // a unit behind a gap, which waits for the core frames of the time in front of it
+    MediaPacket m_waitingUnit;
+    std::vector<uint8_t> m_waitingUnitData;
 
     int m_mergeAc3Pid;
     bool m_useNewStyleAudioPES;
@@ -95,7 +109,7 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     bool m_ac3SideEof = false;
     MemoryBlock m_delayedAc3Buffer;
     MemoryBlock m_immediateAc3Buffer;
-    AVPacket m_delayedAc3Packet;
+    MediaPacket m_delayedAc3Packet;
     // Lossless time since the last core frame was due, in TrueHD samples times the core's sample rate,
     // so the two clocks are compared exactly (see readPacket).
     int64_t m_demuxedTHDTimeForAc3;

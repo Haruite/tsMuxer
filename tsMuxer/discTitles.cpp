@@ -9,6 +9,7 @@
 #include <fs/directory.h>
 #include <fs/discImage.h>
 #include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -49,6 +50,7 @@ struct Playlist
     size_t unbrokenJoins = 0;  // play items joined to the one before without a pause (connection 5 or 6)
     std::string streams;       // the streams it offers: type, PID and language of each
     std::string marks;         // its chapter marks: play item and time of each
+    std::string unread;        // why the system refused to read it
 };
 
 bool isFolder(const std::string& path)
@@ -56,7 +58,7 @@ bool isFolder(const std::string& path)
     if (discImage::split(path, nullptr, nullptr))
         return discImage::isDir(path);
     std::error_code ec;
-    return std::filesystem::is_directory(std::u8string(path.begin(), path.end()), ec);
+    return std::filesystem::is_directory(filesystemName(path), ec);
 }
 
 std::string withoutEndSeparators(std::string s)
@@ -134,9 +136,13 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
     p.title.playlist = path;
     p.title.name = name;
     MPLSParser parser;
+    const failedReads::Caught refused;
     if (!parser.parse(path.c_str()))
     {
         p.title.note = "it cannot be read";
+        p.unread = refused.reason();
+        if (File file; p.unread.empty() && !file.open(path.c_str(), File::ofRead | File::ofOpenExisting))
+            p.unread = "cannot open " + path;  // it is in the folder's list
         return p;
     }
     for (size_t i = 0; i < parser.m_playItems.size(); ++i)
@@ -268,6 +274,7 @@ struct ClipPicture
 ClipPicture readClipPicture(const std::string& fileName, const int pid)
 {
     ClipPicture picture;
+    const failedReads::Aside look;  // for a label only
     File file;
     if (fileName.empty() || !file.open(fileName.c_str(), File::ofRead))
         return picture;
@@ -429,7 +436,7 @@ std::vector<std::pair<std::string, std::string>> discsInFolder(const std::string
         return discs;
     const char sep = dir.find('\\') != std::string::npos && dir.find('/') == std::string::npos ? '\\' : '/';
     std::error_code ec;
-    std::filesystem::directory_iterator it(std::u8string(dir.begin(), dir.end()),
+    std::filesystem::directory_iterator it(filesystemName(dir),
                                            std::filesystem::directory_options::skip_permission_denied, ec);
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
     {
@@ -462,8 +469,16 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     std::sort(names.begin(), names.end(),
               [](const std::string& a, const std::string& b) { return strToUpperCase(a) < strToUpperCase(b); });
 
+    // ** ONE PLAYLIST THE SYSTEM CANNOT READ DOES NOT FAIL THE DISC. ** It is left out with its reason, the others are
+    // listed, and a listing ends well with a warning that names it
     std::vector<Playlist> lists;
-    for (const auto& name : names) lists.push_back(readPlaylist(dir + name, name));
+    for (const auto& name : names)
+    {
+        lists.push_back(readPlaylist(dir + name, name));
+        if (result.unread.empty())
+            result.unread = lists.back().unread;
+    }
+    failedReads::skip(result.unread);
 
     // 1. Playlists that are no title, each with the reason: unreadable, one clip repeated, many short pieces
     std::vector<Playlist*> left;
@@ -701,18 +716,29 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     }
     // A title whose clips are not all there cannot be muxed whole: said in its note
     const std::string streamDir = discFolder(discFolder(root, "BDMV"), "STREAM") + getDirSeparator();
+    bool someClipThere = false;  // not a set of the control files only (a listing of those is a use of its own)
     for (Playlist* p : titles)
     {
         std::set<std::string> missing;
         for (const Item& it : p->items)
-            if (!missing.count(it.clip) && !fileExists(streamDir + it.clip + ".m2ts") &&
+        {
+            if (missing.count(it.clip))
+                continue;
+            if (!fileExists(streamDir + it.clip + ".m2ts") &&
                 !fileExists(streamDir + strToLowerCase(it.clip) + ".m2ts") &&
                 !fileExists(streamDir + it.clip + ".M2TS"))
                 missing.insert(it.clip);
+            else
+                someClipThere = true;
+        }
         if (!missing.empty())
         {
             std::string list;
-            for (const auto& c : missing) list += (list.empty() ? "" : " ") + c + ".m2ts";
+            for (const auto& c : missing)
+            {
+                list += (list.empty() ? "" : " ") + c + ".m2ts";
+                p->title.missingClips.push_back(c + ".m2ts");
+            }
             p->title.note += (p->title.note.empty() ? "" : "; ") + std::string("missing ") + list;
         }
         result.titles.push_back(p->title);
@@ -737,7 +763,54 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
         result.shortOnes.clear();
     }
     for (size_t i = 0; i < result.titles.size(); ++i) result.titles[i].number = static_cast<int>(i + 1);
+    // ** TITLE=MAIN TAKES A TITLE THAT CAN BE MUXED. ** Where title 1 misses clips, title=main took it, and the mux
+    // stopped at the first clip that is not there. It takes the first version of title 1 (the titles right after it)
+    // whose clips are all there now, and where there is none it stops at once and says why. It never takes an extra or
+    // another main title: on a disc of several films or episodes that would be another film. The titles keep their
+    // numbers and notes. A set of the control files only, without any clip, is listed as before.
+    if (someClipThere && !result.titles.empty() && !result.titles.front().missingClips.empty())
+    {
+        result.mainChoice = 0;
+        for (size_t k = 1; k < result.titles.size() && !result.titles[k].isMain; ++k)
+        {
+            const std::string& note = result.titles[k].note;
+            const std::string prefix = "version of title 1";
+            if (note.compare(0, prefix.size(), prefix) != 0 || note.size() == prefix.size() ||
+                (note[prefix.size()] != ':' && note[prefix.size()] != ','))
+                break;
+            if (result.titles[k].missingClips.empty())
+            {
+                result.mainChoice = static_cast<int>(k + 1);
+                break;
+            }
+        }
+    }
     return result;
+}
+
+// "the clip 00800.m2ts is", "the clips 00800.m2ts and 00801.m2ts are"
+static std::string missingText(const DiscTitle& title)
+{
+    const auto& m = title.missingClips;
+    std::string names;
+    for (size_t i = 0; i < m.size(); ++i) names += (i == 0 ? "" : i + 1 == m.size() ? " and " : ", ") + m[i];
+    return (m.size() == 1 ? "the clip " : "the clips ") + names + (m.size() == 1 ? " is" : " are");
+}
+
+// What title=main takes where title 1 misses clips; empty where it takes title 1
+static std::string mainChoiceText(const DiscTitles& t)
+{
+    if (t.titles.empty() || t.mainChoice == 1)
+        return {};
+    const DiscTitle& first = t.titles.front();
+    if (t.mainChoice == 0)
+        return "title=main is title 1 (" + first.name + "), and " + missingText(first) +
+               " not in the folder, so it cannot be muxed. Copy the whole disc folder, or give the number of a title "
+               "whose clips are all there.";
+    const DiscTitle& chosen = t.titles[t.mainChoice - 1];
+    return "title=main takes title " + std::to_string(chosen.number) + " (" + chosen.name +
+           "), a version of title 1 whose clips are all there: in title 1 (" + first.name + ") " + missingText(first) +
+           " not in the folder.";
 }
 
 // "The disc has 4 main titles: 1, 2, 3, 4. title=main takes title 1."
@@ -747,8 +820,8 @@ static std::string mainTitlesText(const DiscTitles& t)
     for (const auto& title : t.titles)
         if (title.isMain)
             numbers += (numbers.empty() ? "" : ", ") + std::to_string(title.number);
-    return "The disc has " + std::to_string(t.mainTitles) + " main titles: " + numbers + ". title=main takes title " +
-           numbers.substr(0, numbers.find(',')) + ".";
+    return "The disc has " + std::to_string(t.mainTitles) + " main titles: " + numbers + "." +
+           (t.mainChoice == 1 ? " title=main takes title " + numbers.substr(0, numbers.find(',')) + "." : "");
 }
 
 std::string describeDiscTitles(const DiscTitles& t)
@@ -788,6 +861,8 @@ std::string describeDiscTitles(const DiscTitles& t)
     }
     if (t.mainTitles > 1)
         s << '\n' << mainTitlesText(t) << '\n';
+    if (const std::string choice = mainChoiceText(t); !choice.empty())
+        s << (t.mainTitles > 1 ? "" : "\n") << choice << '\n';
     if (!t.leftOut.empty() || !t.shortOnes.empty())
     {
         s << "\nLeft out:\n";
@@ -881,7 +956,7 @@ void addPictureLabels(DiscTitles& t, const std::string& root)
 }
 
 std::string discTitlePlaylist(const std::string& discPath, const std::string& title, const double minSeconds,
-                              const bool all)
+                              const bool all, const bool forListing)
 {
     const std::string root = blurayDiscRoot(discPath);
     if (root.empty())
@@ -894,21 +969,35 @@ std::string discTitlePlaylist(const std::string& discPath, const std::string& ti
     if (it == known.end())
         it = known.emplace(key, listDiscTitles(root, minSeconds, all)).first;
     const DiscTitles& t = it->second;
+    const auto noteUnread = [&t]
+    {
+        if (!t.unread.empty())
+            failedReads::note(t.unread);
+    };
+    if (!forListing || t.titles.empty())
+        noteUnread();
     if (t.titles.empty())
         throw std::runtime_error(discPath +
                                  " has no title: every playlist is left out. List the disc to see why, and "
                                  "give a playlist instead");
     if (strToLowerCase(title) == "main")
     {
+        if (t.mainChoice == 0)
+            throw std::runtime_error(discPath + ": " + mainChoiceText(t).substr(0, mainChoiceText(t).size() - 1));
         if (t.mainTitles > 1)
             LTRACE(LT_INFO, 2, discPath << ": " << mainTitlesText(t));
-        return t.titles.front().playlist;
+        if (t.mainChoice != 1)
+            LTRACE(LT_INFO, 2, discPath << ": " << mainChoiceText(t));
+        return t.titles[t.mainChoice - 1].playlist;
     }
     const std::string digits = title.find_first_not_of("0123456789") == std::string::npos ? title : "";
     const int n = digits.empty() || digits.size() > 4 ? 0 : std::stoi(digits);
     if (n < 1 || n > static_cast<int>(t.titles.size()))
+    {
+        noteUnread();
         throw UsageError("title=" + title + " is not a title of " + discPath + ", which has " +
                          std::to_string(t.titles.size()) + (t.titles.size() == 1 ? " title" : " titles") +
                          ": give a number from 1 to " + std::to_string(t.titles.size()) + ", or main");
+    }
     return t.titles[n - 1].playlist;
 }

@@ -12,6 +12,7 @@
 
 #include "avPacket.h"
 #include "bitStream.h"
+#include "byteOrder.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
 
@@ -139,24 +140,19 @@ struct AdaptiveField
     unsigned int randomAccessIndicator : 1;
     unsigned int discontinuityIndicator : 1;
 
-    unsigned getPCR32()
-    {
-        const auto pcr = UnalignedPtr<uint32_t>(reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN);
-        return my_ntohl(*pcr);
-        // return my_ntohl(*pcr) * 0.95;
-    }
+    unsigned getPCR32() { return loadBE32(reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN); }
 
     int64_t getPCR33()
     {
-        const auto pcr = UnalignedPtr<uint32_t>(reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN);
+        const auto pcr = reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN;
         const auto pcrLo = reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN + sizeof(uint32_t);
-        return (static_cast<int64_t>(my_ntohl(*pcr)) << 1) + (*pcrLo >> 7);
+        return (static_cast<int64_t>(loadBE32(pcr)) << 1) + (*pcrLo >> 7);
     }
 
     void setPCR33(const int64_t value)
     {
-        const auto pcr = UnalignedPtr<uint32_t>(reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN);
-        *pcr = my_htonl(static_cast<uint32_t>(value >> 1));
+        const auto pcr = reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN;
+        storeBE32(pcr, static_cast<uint32_t>(value >> 1));
         const auto pcrLo = reinterpret_cast<uint8_t*>(this) + ADAPTIVE_FIELD_LEN + sizeof(uint32_t);
         pcrLo[0] = static_cast<uint8_t>((value & 1) << 7 | 0x7e);
         pcrLo[1] = 0;  // 41-42 bits of pcr
@@ -597,8 +593,8 @@ struct MPLSStreamInfo : M2TSStreamInfo
     MPLSStreamInfo(const MPLSStreamInfo& other);
     ~MPLSStreamInfo();
 
-    void parseStreamAttributes(BitStreamReader& reader);
-    void parseStreamEntry(BitStreamReader& reader);
+    void parseStreamAttributes(BitStreamReader& reader, int limit = -1);
+    void parseStreamEntry(BitStreamReader& reader, int limit = -1);
     void composeStreamAttributes(BitStreamWriter& writer);
     void composeStreamEntry(BitStreamWriter& writer, size_t entryNum, int subPathID = 0) const;
     void composePGS_SS_StreamEntry(BitStreamWriter& writer, size_t entryNum) const;
@@ -811,7 +807,7 @@ struct MPLSParser
     int m_m2tsOffset;
     bool isDependStreamExist;
     bool mvc_base_view_r;
-    int subPath_type;
+    std::vector<int> m_subPathTypes;  // the SubPath_type of each sub path, in the order they are written
 
     uint8_t number_of_primary_video_stream_entries;
     uint8_t number_of_primary_audio_stream_entries;
@@ -856,7 +852,7 @@ struct MPLSParser
     static int composeUHD_metadata(uint8_t* buffer, int bufferSize, const MPLSStreamInfo& mainStream);
     MPLSStreamInfo& getMainStream();
     MPLSStreamInfo& getMVCDependStream();
-    static int calcPlayItemID(const MPLSStreamInfo& streamInfo, uint32_t pts);
+    static int calcPlayItemID(const MPLSStreamInfo& streamInfo, uint32_t mark);
     [[nodiscard]] int pgTextIndexToFullIndex(int value) const;
     void parseSubPathEntryExtension(uint8_t* data, uint32_t dataLen);
     void chooseRepresentativeStnTable();

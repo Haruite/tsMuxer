@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #ifndef AV_CODECS_H_
 #define AV_CODECS_H_
@@ -38,6 +38,7 @@ static constexpr int CODEC_S_MKVCOPY = 25;
 static constexpr int CODEC_V_MPEG4_ASP = 26;
 static constexpr int CODEC_V_PRORES = 27;
 static constexpr int CODEC_A_WAVPACK = 28;
+static constexpr int CODEC_S_IGS = 29;
 
 struct CodecInfo
 {
@@ -127,6 +128,9 @@ struct CheckStreamRez
     // What a track no reader accepts is, where its container says it (srcnotsupported): the subpictures of a DVD, the
     // JPEG pictures of an MP4 file. Such a track was listed "Can't detect stream type", as if it were damaged.
     std::string notSupported;
+    // Why a track the listing names cannot be read on a meta line (srcleftout): AAC that an ADTS header cannot
+    // describe. Empty for every other track. A source in place of the meta file leaves such a track out (main.cpp).
+    std::string leftOut;
 };
 
 const static CodecInfo vvcCodecInfo(CODEC_V_MPEG4_H266, "VVC", "V_MPEGI/ISO/VVC");
@@ -147,6 +151,7 @@ const static CodecInfo mpeg2CodecInfo(CODEC_V_MPEG2, "MPEG-2", "V_MPEG-2");
 const static CodecInfo mpegAudioCodecInfo(CODEC_A_MPEG_AUDIO, "MPEG-Audio", "A_MP3");
 const static CodecInfo dvbSubCodecInfo(CODEC_S_SUP, "SUP", "S_SUP");
 const static CodecInfo pgsCodecInfo(CODEC_S_PGS, "PGS", "S_HDMV/PGS");
+const static CodecInfo igsCodecInfo(CODEC_S_IGS, "IGS", "S_HDMV/IGS");
 const static CodecInfo srtCodecInfo(CODEC_S_SRT, "SRT", "S_TEXT/UTF8");
 const static CodecInfo aribCodecInfo(CODEC_S_MKVCOPY, "ARIB", "S_ARIBSUB");
 const static CodecInfo av1CodecInfo(CODEC_V_AV1, "AV1", "V_AV1");

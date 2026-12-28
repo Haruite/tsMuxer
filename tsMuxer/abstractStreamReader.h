@@ -7,6 +7,7 @@
 
 #include <string>
 
+#include "abstractDemuxer.h"
 #include "avCodecs.h"
 #include "avPacket.h"
 #include "pesPacket.h"
@@ -17,6 +18,14 @@
 // PTS and DTS of the returned AV packet is measured in nanoseconds.
 
 static constexpr int PTS_CONST_OFFSET = 0;
+
+// A pause that the picture closed with the sound: how long it was (internal ticks), and the time of the source it
+// ended at (INT64_MIN: not known), as the demuxer counts it, or for a track of sound in ns from its first PES
+struct ClosedAt
+{
+    int64_t length;
+    int64_t end;
+};
 
 class AbstractStreamReader : public BaseAbstractStreamReader
 {
@@ -66,11 +75,11 @@ class AbstractStreamReader : public BaseAbstractStreamReader
         m_bufEnd = m_buffer + dataLen;
     }
     virtual int getTmpBufferSize() { return MAX_AV_PACKET_SIZE; }
-    virtual int readPacket(AVPacket& avPacket) = 0;
-    virtual int flushPacket(AVPacket& avPacket) = 0;
+    virtual int readPacket(MediaPacket& avPacket) = 0;
+    virtual int flushPacket(MediaPacket& avPacket) = 0;
     virtual int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) { return 0; }
     [[nodiscard]] virtual int getStreamHDR() const { return 0; }
-    virtual void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) {}
+    virtual void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) {}
     virtual void setStreamIndex(const int index) { m_streamIndex = index; }
     [[nodiscard]] int getStreamIndex() const { return m_streamIndex; }
     // The source this reader was given, so a failure part way through a file can say WHICH file
@@ -91,11 +100,24 @@ class AbstractStreamReader : public BaseAbstractStreamReader
         if (gapNs >= 0)
             addTimeGap(atNs, gapNs);
     }
+    // Where a core frame or a unit of TrueHD is that begins behind a joint (AbstractDemuxer::FramePlace), before the
+    // reader gets its data
+    virtual void addFramePlace(const AbstractDemuxer::FramePlace& place) {}
+    // So many bytes of the track are damaged, and are not given to the reader: it counts them with those it cannot use
+    virtual void addDamagedBytes(int64_t bytes) {}
     // How far PES marks moved the clock on since asked last, in internal ticks (SimplePacketizerReader): the packet
     // after such a gap waits for the other streams as after the gap of a join (METADemuxer)
     virtual int64_t takeMarkGap() { return 0; }
     // The data of the next setBuffer begins a later file of a join of files read one after the other
     virtual void onJoinedFileStart() {}
+    // The track waited for the other streams of its file (its read answered DATA_DELAYED), and the next setBuffer
+    // brings its first data behind that wait
+    virtual void afterWait() {}
+    // The packet given last is a piece of a longer one, and more of it follows with the same times (a PGS segment over
+    // 32 KB): the muxers join the pieces to one PES, or one record of a demux, only while no packet of another track
+    // comes between them, and METADemuxer reads such a track on before any other. A reader that hands out the packets
+    // of a reader it holds answers as that one does.
+    [[nodiscard]] virtual bool morePiecesFollow() const { return false; }
     // The same, placed by the data: a later file of a join begins at byte atByte of the data given to the reader (a
     // join of transport streams or Matroska files, which their demuxer reads as one stream)
     virtual void addJoinStart(int64_t atByte) {}
@@ -106,7 +128,7 @@ class AbstractStreamReader : public BaseAbstractStreamReader
     virtual bool beforeFileCloseEvent(File& file) { return true; }
     virtual void onSplitEvent() {}
     virtual void setDemuxMode(const bool value) { m_demuxMode = value; }
-    virtual bool isPriorityData(AVPacket* packet) { return false; }
+    virtual bool isPriorityData(MediaPacket* packet) { return false; }
     [[nodiscard]] virtual bool needSPSForSplit() const { return false; }
     virtual bool isSecondary() { return m_secondary; }
     // Why a track of the right codec gave no frame at all, when the reader can tell (a stream that lacks a unit every

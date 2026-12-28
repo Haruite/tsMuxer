@@ -145,6 +145,12 @@ bool VorbisStreamReader::parseSetup(const uint8_t* data, const int size)
                         bits.skip(5);
             }
             const uint32_t lookup = bits.get(4);
+            // ** A CODEBOOK OF VECTORS WITHOUT DIMENSIONS IS A SETUP HEADER THAT CANNOT BE READ. ** For lookup type 1
+            // the number of values is the largest r whose dimensions-th power is at most the entries: with dimensions
+            // 0 every power is 1, so no r was ever the last, and a setup header of 25 bytes kept the program there for
+            // good. Vectors of no values are no codebook to look up, and such a header is now refused as a damaged one.
+            if (lookup == 1 && dimensions == 0)
+                return false;
             if (lookup == 1 || lookup == 2)
             {
                 bits.skip(64);  // minimum and delta
@@ -390,7 +396,7 @@ int VorbisStreamReader::oggPageHeader(uint8_t* dst, const uint8_t* dstEnd, const
     return headerSize;
 }
 
-int VorbisStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int VorbisStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                           PriorityDataInfo* priorityData)
 {
     if (!m_demuxMode)
@@ -421,13 +427,13 @@ int VorbisStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, A
     }
     // The packet's page: the muxer writes the packet itself after it. Its granule position is the number of samples
     // decoded once the packet is: none for the first packet.
-    if (avPacket.data != nullptr && avPacket.size > 0)
+    if (avPacket.payload != nullptr && avPacket.payloadSize > 0)
     {
         // From the packet itself, as the reader may already be further on: its mode gives its block, and it adds a
         // quarter of the block before it and a quarter of its own.
-        if ((avPacket.data[0] & 1) == 0 && !m_modeLong.empty())
+        if ((avPacket.payload[0] & 1) == 0 && !m_modeLong.empty())
         {
-            const uint32_t mode = m_modeBits ? (avPacket.data[0] >> 1) & ((1u << m_modeBits) - 1) : 0;
+            const uint32_t mode = m_modeBits ? (avPacket.payload[0] >> 1) & ((1u << m_modeBits) - 1) : 0;
             if (mode < m_modeLong.size())
             {
                 const int block = m_blockSize[m_modeLong[mode] ? 1 : 0];
@@ -436,9 +442,10 @@ int VorbisStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, A
                 m_oggPrevBlock = block;
             }
         }
-        const int h = oggPageHeader(dst, dstEnd, {avPacket.size}, 0, m_granulePos, avPacket.data, avPacket.size);
+        const int h =
+            oggPageHeader(dst, dstEnd, {avPacket.payloadSize}, 0, m_granulePos, avPacket.payload, avPacket.payloadSize);
         m_lastPage.assign(dst, dst + h);
-        m_lastPage.insert(m_lastPage.end(), avPacket.data, avPacket.data + avPacket.size);
+        m_lastPage.insert(m_lastPage.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
         m_lastPageHeader = h;
         dst += h;
     }

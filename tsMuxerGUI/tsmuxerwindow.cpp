@@ -6,12 +6,19 @@
 #include <windows.h>
 
 #include <mmsystem.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "tsmuxerwindow.h"
 
 #include "ac3CoreDialog.h"
 
+#include <QAbstractSpinBox>
+#include <QApplication>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
@@ -43,27 +50,34 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSharedPointer>
+#include <QShortcut>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QStorageInfo>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryFile>
+#include <QTextEdit>
+#include <QThread>
 #include <QTime>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <filesystem>
 #include <unordered_set>
+#include <utility>
 
 #include "checkboxedheaderview.h"
 #include "codecinfo.h"
@@ -162,6 +176,58 @@ QString toBibliographicLang(const QString& code)
         if (pair.current && code == QLatin1String(pair.terminological))
             return QLatin1String(pair.bibliographic);
     return code;
+}
+
+// Every two-letter code of ISO 639-1 with its terminological ISO 639-2 code, as the muxer has them (metaDemuxer.cpp,
+// ISO639_1): "Languages to take" takes fr for a track of fra, as --languages= does. The two must change together.
+struct TwoLetterLang
+{
+    const char* twoLetter;
+    const char* terminological;
+};
+
+constexpr TwoLetterLang TWO_LETTER_LANGS[] = {
+    {"aa", "aar"}, {"ab", "abk"}, {"ae", "ave"}, {"af", "afr"}, {"ak", "aka"}, {"am", "amh"}, {"an", "arg"},
+    {"ar", "ara"}, {"as", "asm"}, {"av", "ava"}, {"ay", "aym"}, {"az", "aze"}, {"ba", "bak"}, {"be", "bel"},
+    {"bg", "bul"}, {"bi", "bis"}, {"bm", "bam"}, {"bn", "ben"}, {"bo", "bod"}, {"br", "bre"}, {"bs", "bos"},
+    {"ca", "cat"}, {"ce", "che"}, {"ch", "cha"}, {"co", "cos"}, {"cr", "cre"}, {"cs", "ces"}, {"cu", "chu"},
+    {"cv", "chv"}, {"cy", "cym"}, {"da", "dan"}, {"de", "deu"}, {"dv", "div"}, {"dz", "dzo"}, {"ee", "ewe"},
+    {"el", "ell"}, {"en", "eng"}, {"eo", "epo"}, {"es", "spa"}, {"et", "est"}, {"eu", "eus"}, {"fa", "fas"},
+    {"ff", "ful"}, {"fi", "fin"}, {"fj", "fij"}, {"fo", "fao"}, {"fr", "fra"}, {"fy", "fry"}, {"ga", "gle"},
+    {"gd", "gla"}, {"gl", "glg"}, {"gn", "grn"}, {"gu", "guj"}, {"gv", "glv"}, {"ha", "hau"}, {"he", "heb"},
+    {"hi", "hin"}, {"ho", "hmo"}, {"hr", "hrv"}, {"ht", "hat"}, {"hu", "hun"}, {"hy", "hye"}, {"hz", "her"},
+    {"ia", "ina"}, {"id", "ind"}, {"ie", "ile"}, {"ig", "ibo"}, {"ii", "iii"}, {"ik", "ipk"}, {"io", "ido"},
+    {"is", "isl"}, {"it", "ita"}, {"iu", "iku"}, {"ja", "jpn"}, {"jv", "jav"}, {"ka", "kat"}, {"kg", "kon"},
+    {"ki", "kik"}, {"kj", "kua"}, {"kk", "kaz"}, {"kl", "kal"}, {"km", "khm"}, {"kn", "kan"}, {"ko", "kor"},
+    {"kr", "kau"}, {"ks", "kas"}, {"ku", "kur"}, {"kv", "kom"}, {"kw", "cor"}, {"ky", "kir"}, {"la", "lat"},
+    {"lb", "ltz"}, {"lg", "lug"}, {"li", "lim"}, {"ln", "lin"}, {"lo", "lao"}, {"lt", "lit"}, {"lu", "lub"},
+    {"lv", "lav"}, {"mg", "mlg"}, {"mh", "mah"}, {"mi", "mri"}, {"mk", "mkd"}, {"ml", "mal"}, {"mn", "mon"},
+    {"mr", "mar"}, {"ms", "msa"}, {"mt", "mlt"}, {"my", "mya"}, {"na", "nau"}, {"nb", "nob"}, {"nd", "nde"},
+    {"ne", "nep"}, {"ng", "ndo"}, {"nl", "nld"}, {"nn", "nno"}, {"no", "nor"}, {"nr", "nbl"}, {"nv", "nav"},
+    {"ny", "nya"}, {"oc", "oci"}, {"oj", "oji"}, {"om", "orm"}, {"or", "ori"}, {"os", "oss"}, {"pa", "pan"},
+    {"pi", "pli"}, {"pl", "pol"}, {"ps", "pus"}, {"pt", "por"}, {"qu", "que"}, {"rm", "roh"}, {"rn", "run"},
+    {"ro", "ron"}, {"ru", "rus"}, {"rw", "kin"}, {"sa", "san"}, {"sc", "srd"}, {"sd", "snd"}, {"se", "sme"},
+    {"sg", "sag"}, {"si", "sin"}, {"sk", "slk"}, {"sl", "slv"}, {"sm", "smo"}, {"sn", "sna"}, {"so", "som"},
+    {"sq", "sqi"}, {"sr", "srp"}, {"ss", "ssw"}, {"st", "sot"}, {"su", "sun"}, {"sv", "swe"}, {"sw", "swa"},
+    {"ta", "tam"}, {"te", "tel"}, {"tg", "tgk"}, {"th", "tha"}, {"ti", "tir"}, {"tk", "tuk"}, {"tl", "tgl"},
+    {"tn", "tsn"}, {"to", "ton"}, {"tr", "tur"}, {"ts", "tso"}, {"tt", "tat"}, {"tw", "twi"}, {"ty", "tah"},
+    {"ug", "uig"}, {"uk", "ukr"}, {"ur", "urd"}, {"uz", "uzb"}, {"ve", "ven"}, {"vi", "vie"}, {"vo", "vol"},
+    {"wa", "wln"}, {"wo", "wol"}, {"xh", "xho"}, {"yi", "yid"}, {"yo", "yor"}, {"za", "zha"}, {"zh", "zho"},
+    {"zu", "zul"}};
+
+// The terminological ISO 639-2 code an entry of "Languages to take" stands for: a two-letter code, a three-letter one
+// of either form, or the language of a tag (fr-CA); empty for anything else
+QString langOfEntry(const QString& entry)
+{
+    const QString primary = entry.section('-', 0, 0);
+    if (primary.size() == 2)
+    {
+        for (const auto& row : TWO_LETTER_LANGS)
+            if (primary == QLatin1String(row.twoLetter))
+                return QLatin1String(row.terminological);
+        return {};
+    }
+    return primary.size() == 3 ? toTerminologicalLang(primary) : QString();
 }
 
 using FileFilterVec = std::vector<std::pair<QString, std::vector<const char*>>>;
@@ -326,7 +392,8 @@ enum FileCustomData
     VideoStartRole,  // the listing's "Video start" and "Video end", set only when it printed them
     VideoEndRole,
     DvdTitleRole,  // a DVD title: its disc number (QtvCodecInfo::dvdTitle); FileNameRole holds the disc
-    AngleRole      // the angle of a disc title or playlist (QtvCodecInfo::angle), 1 for the first
+    AngleRole,     // the angle of a disc title or playlist (QtvCodecInfo::angle), 1 for the first
+    ClipStartRole  // a playlist whose clips are cut to the parts played: the listing's "start-time" (45 kHz)
 };
 
 static const QString FILE_JOIN_PREFIX(" ++ ");
@@ -471,6 +538,41 @@ QString changeFileExt(const QString& value, const QString& newExt)
         return unquoteStr(QtCompat::strLeft(value, value.length() - fi.suffix().length()) + newExt);
     else
         return unquoteStr(value) + "." + newExt;
+}
+
+// ** A NAME OF THE WINDOW'S OWN. ** The meta file and the report of a run went into the folder for temporary files
+// under the output's name alone, tsMuxeR_<name>.meta and tsMuxeR_<name>_report.txt. Two windows writing outputs of one
+// name (c.ts in two folders) shared them: the second start overwrote the meta file of the first, its end removed it
+// while the first still ran, and the report of the first began with the whole report of the second. The window's
+// process number goes into both names, as into the report of a sample.
+QString runTempName(const QString& output, const QString& end)
+{
+    return QDir::toNativeSeparators(QDir::tempPath()) + QDir::separator() + "tsMuxeR_" +
+           QFileInfo(output).completeBaseName() + '_' + QString::number(QCoreApplication::applicationPid()) + end;
+}
+
+// The extension of a file name as tsMuxeR takes it, with its dot: from the last dot, but none for a name whose only dot
+// is its first character
+QString cliExtension(const QString& fileName)
+{
+    const qsizetype dot = fileName.lastIndexOf('.');
+    return dot > 0 ? fileName.mid(dot) : QString();
+}
+
+// The start of the temporary name tsMuxeR writes an output file under when one of that name is there already: the stem
+// (the name without cliExtension), cut short at a character where that is needed for its longest side name,
+// "<stem>.tsmuxer-new-<process>.split.99999.layerbreak.txt" with the extension, to stay within 255 bytes, and
+// ".tsmuxer-new-<process>"
+QString tempOutputPrefix(const QString& fileName, const qint64 pid)
+{
+    const QByteArray ext = cliExtension(fileName).toUtf8();
+    const QByteArray stem = fileName.left(fileName.size() - cliExtension(fileName).size()).toUtf8();
+    const QByteArray tag = ".tsmuxer-new-" + QByteArray::number(pid);
+    const qsizetype longest = tag.size() + qsizetype(sizeof(".split.99999.layerbreak.txt")) - 1 + ext.size();
+    qsizetype keep = longest < 255 ? qMin(stem.size(), 255 - longest) : 0;
+    while (keep > 0 && keep < stem.size() && (static_cast<uchar>(stem[keep]) & 0xC0) == 0x80)
+        --keep;  // not inside a UTF-8 sequence
+    return QString::fromUtf8(stem.left(keep) + tag);
 }
 
 QString fpsTextToFpsStr(const QString& fpsText)
@@ -732,15 +834,18 @@ static bool isChapterTime(const QString& t)
     return seconds <= 100000.0 * 3600.0;
 }
 
+// The name of the property that holds the field's own tooltip, as the tooltip itself can be the reason
+static constexpr const char* PLAIN_TOOLTIP = "plainToolTip";
+
 // A red frame and the reason as the tooltip, or the field as it was
 static void markWrongValue(QWidget* field, const QString& problem)
 {
-    if (!field->property("plainToolTip").isValid())
-        field->setProperty("plainToolTip", field->toolTip());
+    if (!field->property(PLAIN_TOOLTIP).isValid())
+        field->setProperty(PLAIN_TOOLTIP, field->toolTip());
     if (problem.isEmpty())
     {
         field->setStyleSheet(QString());
-        field->setToolTip(field->property("plainToolTip").toString());
+        field->setToolTip(field->property(PLAIN_TOOLTIP).toString());
     }
     else
     {
@@ -987,16 +1092,28 @@ TsMuxerWindow::TsMuxerWindow()
         if (!readSettings())
         {
             QSettings* ini = settings;
-            settings = m_seedSettings = new QSettings();
             // Settings left by a version before the name change are only under the old company name, and the copy
             // to the new name (main.cpp) is not made while an ini exists: the empty ini took over nothing.
-            if (m_seedSettings->allKeys().isEmpty())
+            // ** AN EMPTY INI MAKES NO REGISTRY KEY. ** Settings opened on a name make its registry key on Windows,
+            // so an empty ini left both keys behind, empty. A name is looked at only when its key is there.
+            for (const QString& company : {QStringLiteral("tsMuxeR"), QStringLiteral("Network Optix")})
             {
-                delete m_seedSettings;
-                settings = m_seedSettings = new QSettings(QStringLiteral("Network Optix"), QStringLiteral("tsMuxeR"));
+                if (!settingsKeyExists(company))
+                    continue;
+                auto* seed = new QSettings(company, QStringLiteral("tsMuxeR"));
+                if (!seed->allKeys().isEmpty())
+                {
+                    m_seedSettings = seed;
+                    break;
+                }
+                delete seed;
             }
-            readSettings();
-            settings = ini;
+            if (m_seedSettings)
+            {
+                settings = m_seedSettings;
+                readSettings();
+                settings = ini;
+            }
         }
     }
     else
@@ -1007,13 +1124,13 @@ TsMuxerWindow::TsMuxerWindow()
 
     ui->outFileName->setText(getDefaultOutputFileName());
 
-    m_header = new QnCheckBoxedHeaderView(this);
+    m_header = new TrackTickHeader(this);
     ui->trackLV->setHorizontalHeader(m_header);
     ui->trackLV->horizontalHeader()->setStretchLastSection(true);
     m_header->setVisible(true);
     m_header->setSectionsClickable(true);
 
-    connect(m_header, &QnCheckBoxedHeaderView::checkStateChanged, this, &TsMuxerWindow::at_sectionCheckstateChanged);
+    connect(m_header, &TrackTickHeader::tickStateChanged, this, &TsMuxerWindow::at_sectionCheckstateChanged);
 
     /////////////////////////////////////////////////////////////
     for (int i = 0; i <= 3600; i += 5 * 60) ui->memoChapters->insertPlainText(floatToTime(i, '.') + '\n');
@@ -1186,10 +1303,16 @@ TsMuxerWindow::TsMuxerWindow()
     // 109 is the default because it is what a UHD Blu-ray is mastered to: two conformant UHD
     // sources measured here sit exactly on it. HD has one figure, 48, so the choice is offered only for V3.
     // The value is kbit/s, which is what --maxbitrate takes.
-    ui->comboRateLimit->addItem(tr("109 Mbit/s (66 or 100 GB)"), 109000);
-    ui->comboRateLimit->addItem(tr("81.7 Mbit/s (50 GB, or the inner zone of a larger disc)"), 81700);
-    ui->comboRateLimit->addItem(tr("64 Mbit/s (the inner zone of a 50 GB disc)"), 64000);
-    ui->comboRateLimit->addItem(tr("127.9 Mbit/s (high transfer rate zone)"), 127900);
+    for (const int limit : {109000, 81700, 64000, 127900}) ui->comboRateLimit->addItem(QString(), limit);
+    const auto rateLimitTexts = [this]()
+    {
+        ui->comboRateLimit->setItemText(0, tr("109 Mbit/s (66 or 100 GB)"));
+        ui->comboRateLimit->setItemText(1, tr("81.7 Mbit/s (50 GB, or the inner zone of a larger disc)"));
+        ui->comboRateLimit->setItemText(2, tr("64 Mbit/s (the inner zone of a 50 GB disc)"));
+        ui->comboRateLimit->setItemText(3, tr("127.9 Mbit/s (high transfer rate zone)"));
+    };
+    rateLimitTexts();
+    m_retranslateHooks.push_back(rateLimitTexts);
     connect(ui->comboRateLimit, comboBoxIndexChanged, this, &TsMuxerWindow::updateMetaLines);
     // ** THE MADE DOLBY VISION LAYER. ** tsMuxeR makes the second layer of a single layer Dolby Vision track on a
     // Blu-ray output by default (docs/DOLBY_VISION.md), and the window had no word for it: the layer could not be left
@@ -1233,6 +1356,7 @@ TsMuxerWindow::TsMuxerWindow()
     connect(ui->radioButtonCustomChapters, &QAbstractButton::clicked, this, &TsMuxerWindow::onChapterParamsChanged);
     connect(ui->spinEditChapterLen, spinBoxValueChanged, this, &TsMuxerWindow::onChapterParamsChanged);
     connect(ui->memoChapters, &QPlainTextEdit::textChanged, this, &TsMuxerWindow::onChapterParamsChanged);
+    connect(ui->demuxChaptersCheck, &QAbstractButton::toggled, this, &TsMuxerWindow::updateMetaLines);
     connect(ui->noSplit, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->splitByDuration, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->splitBySize, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
@@ -1326,10 +1450,14 @@ TsMuxerWindow::TsMuxerWindow()
         texts();
         m_retranslateHooks.push_back(texts);
         // the settings were read before this box was made
-        settings->beginGroup("main");
+        // ** AN EMPTY INI TAKES OVER THE LANGUAGES TOO. ** They were read from the ini, which had none yet, and the
+        // empty box was written back. The box now takes them from the settings taken over, as the choices are taken
+        // (restoreChoices).
+        QSettings& from = m_seedSettings ? *m_seedSettings : *settings;
+        from.beginGroup("main");
         // a value with commas may come back as a list
-        m_languagesEdit->setText(settings->value("takeLanguages").toStringList().join(", "));
-        settings->endGroup();
+        m_languagesEdit->setText(from.value("takeLanguages").toStringList().join(", "));
+        from.endGroup();
         connect(m_languagesEdit, &QLineEdit::editingFinished, this, [this]() { writeSettings(); });
     }
     // ** SOUND A BLU-RAY DOES NOT CARRY. ** AAC, MPEG audio, Opus, Vorbis, FLAC, ALAC, WavPack and LPCM at a rate a
@@ -1536,16 +1664,40 @@ TsMuxerWindow::TsMuxerWindow()
     connect(&proc, processFinished, this, &TsMuxerWindow::onProcessFinished);
     void (QProcess::*processError)(QProcess::ProcessError) = &QProcess::errorOccurred;
     connect(&proc, processError, this, &TsMuxerWindow::onProcessError);
+    // ** AN EXAMINATION CAN BE STOPPED. ** While a file was examined, "add", "add disc" and "join" waited for its end,
+    // and one that did not end (a failing disc, a share that no longer answers) left closing the window as the only way
+    // out. Esc ends it now, as the window's title says while it runs; a box then names the files not added. The key is
+    // taken only while a file is examined (setProbeBusy), and Esc in a text box first leaves the box, so that a key
+    // pressed while typing does not end a long examination.
+    m_stopShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    m_stopShortcut->setEnabled(false);
+    // one press, one step: a held key neither gets past a text box nor closes the box that follows unread
+    m_stopShortcut->setAutoRepeat(false);
+    connect(m_stopShortcut, &QShortcut::activated, this,
+            [this]()
+            {
+                if (!m_probeBusy || proc.state() == QProcess::NotRunning || m_probeStopped)
+                    return;
+                const QWidget* focus = QApplication::focusWidget();
+                const auto* line = qobject_cast<const QLineEdit*>(focus);
+                const auto* spin = qobject_cast<const QAbstractSpinBox*>(focus);
+                const auto* plain = qobject_cast<const QPlainTextEdit*>(focus);
+                const auto* rich = qobject_cast<const QTextEdit*>(focus);
+                if ((line && !line->isReadOnly()) || (spin && !spin->isReadOnly()) || (plain && !plain->isReadOnly()) ||
+                    (rich && !rich->isReadOnly()))
+                {
+                    // out of the box, to a part on the screen; the next Esc stops the examination
+                    if (ui->inputFilesLV->isVisible())
+                        ui->inputFilesLV->setFocus();
+                    else
+                        ui->tabWidget->tabBar()->setFocus();
+                    return;
+                }
+                m_probeStopped = true;
+                updateWindowTitle();  // a tsMuxeR held by the system ends only when it lets it go
+                proc.kill();
+            });
 
-    // The input file panel explained nothing about itself. Every control on it, the two buttons
-    // and the list, had no tooltip at all, so someone holding a release split across two discs saw
-    // a button called "join" sitting between "add" and "remove" with nothing to say what it joins
-    // or why they would want it. The only description of the feature was one line in a sixty line
-    // list on the About tab. That is what sends people to other tools for something this already
-    // does, so the answer is here rather than in the documentation.
-    ui->addBtn->setToolTip(
-        wrapTip(tr("Add a file as a NEW, separate input. To continue a title with its next "
-                   "part instead, select that part's first file and use join.")));
     // A disc folder or a drive cannot be chosen in the file dialog of "add", which takes files: an image (.iso) can,
     // and any of them can be dropped on the window. This button chooses a folder or a drive; a disc then shows its
     // titles to choose from (onDiscTitlesReceived).
@@ -1566,7 +1718,7 @@ TsMuxerWindow::TsMuxerWindow()
     connect(addDiscBtn, &QPushButton::clicked, this,
             [this]()
             {
-                if (m_fileDialogOpen)
+                if (m_fileDialogOpen || proc.state() != QProcess::NotRunning)  // one run at a time, as "add"
                     return;
                 const QString dir = QFileDialog::getExistingDirectory(this, tr("Choose a disc folder or drive"),
                                                                       getExistingDialogDir(lastInputDir));
@@ -1577,66 +1729,84 @@ TsMuxerWindow::TsMuxerWindow()
                 addFileList = {QUrl::fromLocalFile(QDir::toNativeSeparators(dir))};
                 addFile();
             });
-    ui->mergeAc3TrackSpinBox->setToolTip(
-        wrapTip(tr("A Blu-ray carries a TrueHD track with its AC-3 core braided into the same stream, and a "
-                   "Matroska file has to keep them apart. Give the ROW NUMBER of the AC-3 track in the list "
-                   "above and the two are put back together, which is what a disc needs. 0 leaves them "
-                   "separate. That row keeps its tick and is still shown, it simply travels inside the "
-                   "TrueHD track instead of being written on its own.")));
-    ui->mergeAc3TrackLabel->setToolTip(ui->mergeAc3TrackSpinBox->toolTip());
-    ui->btnAppend->setToolTip(
-        wrapTip(tr("Append another file to the END of the selected one, so the two are muxed as a single "
-                   "continuous title. This is what you want for a film split across two discs or two parts: "
-                   "select part 1, press join, and choose part 2. The appended file is shown indented with "
-                   "++ beneath the one it continues. Every part must have the same file extension.")));
-    ui->inputFilesLV->setToolTip(
-        wrapTip(tr("The files this mux reads. A line indented with ++ is joined onto the "
-                   "file above it and continues it, rather than being a separate input.")));
-    // The two "remove" buttons were missed when the rest of this panel was explained, and between
-    // them they hold the sharpest traps left here. The one under "join" does NOT remove a joined
-    // part along with the file it continues: onRemoveBtnClick strips the ++ from the next line
-    // instead, which quietly turns part 2 into a title of its own. The one beside the track list
-    // sits a few pixels from the tick box that does the reversible version of the same job.
-    ui->removeFile->setToolTip(
-        wrapTip(tr("Remove the selected file, and its tracks with it. Take care with a joined "
-                   "title: a part joined beneath this one with ++ is NOT removed too. It loses "
-                   "the ++ and stays behind as a separate input in its own right, so removing "
-                   "part 1 leaves part 2 muxing on its own.")));
-    ui->removeTrackBtn->setToolTip(
-        wrapTip(tr("Remove the selected track from the mux altogether. To leave a track out "
-                   "without losing it, untick its box in the list instead: that can be "
-                   "undone, this cannot, and the file has to be added again to get the "
-                   "track back.")));
-    ui->w64CheckBox->setToolTip(
-        wrapTip(tr("Write this track as Sony Wave64 rather than as a WAV. A WAV states its sizes "
-                   "in 32 bits, so it cannot describe a file past 4 GiB and a long track has to "
-                   "come out as two, each one playable and with nothing lost. Wave64 is the same "
-                   "audio with 64 bit sizes and stays a single file. tsMuxeR reads both, and so "
-                   "does most software that handles long recordings.")));
-    ui->langCodesComboBox->setToolTip(
-        wrapTip(tr("Which form a language read from a disc or a container is shown in. Twenty "
-                   "languages have two codes in ISO 639-2: Greek is ell or gre, German deu or "
-                   "ger. Discs mostly carry the first kind and eac3to reports the second, so this "
-                   "chooses which you see. It also decides what a mux writes, because the meta "
-                   "file is built from what is shown. A language you type into a file name is "
-                   "left exactly as you typed it. The setting is remembered.")));
-    ui->splitByChapters->setToolTip(
-        wrapTip(tr("Start a new file at every chapter. The marks come from the source: a Blu-ray "
-                   "playlist's own chapters, or a Matroska's chapter list. A list typed on the "
-                   "Blu-ray tab overrides them. A file always begins at a key frame, so a split "
-                   "lands on the first one at or after the mark; on a disc, whose marks already "
-                   "sit on key frames, that is the mark itself.")));
-    ui->buttonOpenMeta->setToolTip(
-        wrapTip(tr("Load a meta file and mux from it as it stands. The text appears in the Meta "
-                   "file box below, and that box is what is handed to the muxer, so anything in "
-                   "the file is used exactly as written. The track list is not filled in from it "
-                   "and will not match: tick Build the meta file from the settings to go back to "
-                   "building the meta from the list.")));
-    ui->removeAllTracksBtn->setToolTip(
-        wrapTip(tr("Empty the list: every input file and every track goes, and the output name "
-                   "and the track settings go back to what they are for a fresh start. Removing "
-                   "them one at a time does the same thing, only slower, because the meta file "
-                   "is rebuilt after each one.")));
+    const auto inputTips = [this]()
+    {
+        // The input file panel explained nothing about itself. Every control on it, the two buttons
+        // and the list, had no tooltip at all, so someone holding a release split across two discs saw
+        // a button called "join" sitting between "add" and "remove" with nothing to say what it joins
+        // or why they would want it. The only description of the feature was one line in a sixty line
+        // list on the About tab. That is what sends people to other tools for something this already
+        // does, so the answer is here rather than in the documentation.
+        ui->addBtn->setToolTip(
+            wrapTip(tr("Add a file as a NEW, separate input. To continue a title with its next "
+                       "part instead, select that part's first file and use join.")));
+        ui->mergeAc3TrackSpinBox->setToolTip(
+            wrapTip(tr("A Blu-ray carries a TrueHD track with its AC-3 core braided into the same stream, and a "
+                       "Matroska file has to keep them apart. Give the ROW NUMBER of the AC-3 track in the list "
+                       "above and the two are put back together, which is what a disc needs. 0 leaves them "
+                       "separate. That row keeps its tick and is still shown, it simply travels inside the "
+                       "TrueHD track instead of being written on its own.")));
+        ui->mergeAc3TrackLabel->setToolTip(ui->mergeAc3TrackSpinBox->toolTip());
+        ui->btnAppend->setToolTip(
+            wrapTip(tr("Append another file to the END of the selected one, so the two are muxed as a single "
+                       "continuous title. This is what you want for a film split across two discs or two parts: "
+                       "select part 1, press join, and choose part 2. The appended file is shown indented with "
+                       "++ beneath the one it continues. Every part must have the same file extension.")));
+        ui->inputFilesLV->setToolTip(
+            wrapTip(tr("The files this mux reads. A line indented with ++ is joined onto the "
+                       "file above it and continues it, rather than being a separate input.")));
+        // The two "remove" buttons were missed when the rest of this panel was explained, and between
+        // them they hold the sharpest traps left here. The one under "join" does NOT remove a joined
+        // part along with the file it continues: onRemoveBtnClick strips the ++ from the next line
+        // instead, which quietly turns part 2 into a title of its own. The one beside the track list
+        // sits a few pixels from the tick box that does the reversible version of the same job.
+        ui->removeFile->setToolTip(
+            wrapTip(tr("Remove the selected file, and its tracks with it. Take care with a joined "
+                       "title: a part joined beneath this one with ++ is NOT removed too. It loses "
+                       "the ++ and stays behind as a separate input in its own right, so removing "
+                       "part 1 leaves part 2 muxing on its own.")));
+        ui->removeTrackBtn->setToolTip(
+            wrapTip(tr("Remove the selected track from the mux altogether. To leave a track out "
+                       "without losing it, untick its box in the list instead: that can be "
+                       "undone, this cannot, and the file has to be added again to get the "
+                       "track back.")));
+        ui->w64CheckBox->setToolTip(
+            wrapTip(tr("Write this track as Sony Wave64 rather than as a WAV. A WAV states its sizes "
+                       "in 32 bits, so it cannot describe a file past 4 GiB and a long track has to "
+                       "come out as two, each one playable and with nothing lost. Wave64 is the same "
+                       "audio with 64 bit sizes and stays a single file. tsMuxeR reads both, and so "
+                       "does most software that handles long recordings.")));
+        ui->langCodesComboBox->setToolTip(
+            wrapTip(tr("Which form a language read from a disc or a container is shown in. Twenty "
+                       "languages have two codes in ISO 639-2: Greek is ell or gre, German deu or "
+                       "ger. Discs mostly carry the first kind and eac3to reports the second, so this "
+                       "chooses which you see. It also decides what a mux writes, because the meta "
+                       "file is built from what is shown. A language you type into a file name is "
+                       "left exactly as you typed it. The setting is remembered.")));
+        ui->demuxChaptersCheck->setToolTip(
+            wrapTip(tr("A demux writes the chapters of the source into two files beside the tracks: "
+                       "chapters.txt and chapters.xml. Untick this to leave them out. The setting is "
+                       "remembered, and no other output looks at it.")));
+        ui->splitByChapters->setToolTip(
+            wrapTip(tr("Start a new file at every chapter. The marks come from the source: a Blu-ray "
+                       "playlist's own chapters, or a Matroska's chapter list. A list typed on the "
+                       "Blu-ray tab overrides them. A file always begins at a key frame, so a split "
+                       "lands on the first one at or after the mark; on a disc, whose marks already "
+                       "sit on key frames, that is the mark itself.")));
+        ui->buttonOpenMeta->setToolTip(
+            wrapTip(tr("Load a meta file and mux from it as it stands. The text appears in the Meta "
+                       "file box below, and that box is what is handed to the muxer, so anything in "
+                       "the file is used exactly as written. The track list is not filled in from it "
+                       "and will not match: tick Build the meta file from the settings to go back to "
+                       "building the meta from the list.")));
+        ui->removeAllTracksBtn->setToolTip(
+            wrapTip(tr("Empty the list: every input file and every track goes, and the output name "
+                       "and the track settings go back to what they are for a fresh start. Removing "
+                       "them one at a time does the same thing, only slower, because the meta file "
+                       "is rebuilt after each one.")));
+    };
+    inputTips();
+    m_retranslateHooks.push_back(inputTips);
 
     ui->DiskLabel->setVisible(false);
     ui->DiskLabelEdit->setVisible(false);
@@ -1652,10 +1822,16 @@ TsMuxerWindow::TsMuxerWindow()
     connect(ui->mkvKeepEditionsCheck, &QCheckBox::checkStateChanged, this, &TsMuxerWindow::updateMetaLines);
     // The disc's title and pictures (BDMV/META/DL, #30), shown for a Blu-ray folder or image only. Not remembered: like
     // the disc label, the folder belongs to one job. A double quote would end the quoted folder in the meta.
-    ui->comboDiscMeta->addItem(tr("From the source disc"));
-    ui->comboDiscMeta->addItem(tr("From a folder"));
-    ui->comboDiscMeta->addItem(tr("No title and no pictures"));
-    ui->discMetaDirEdit->setPlaceholderText(tr("Folder with bdmt_eng.xml and its pictures"));
+    ui->comboDiscMeta->addItems({QString(), QString(), QString()});
+    const auto discMetaTexts = [this]()
+    {
+        ui->comboDiscMeta->setItemText(0, tr("From the source disc"));
+        ui->comboDiscMeta->setItemText(1, tr("From a folder"));
+        ui->comboDiscMeta->setItemText(2, tr("No title and no pictures"));
+        ui->discMetaDirEdit->setPlaceholderText(tr("Folder with bdmt_eng.xml and its pictures"));
+    };
+    discMetaTexts();
+    m_retranslateHooks.push_back(discMetaTexts);
     ui->discMetaDirEdit->setValidator(
         new QRegularExpressionValidator(QRegularExpression(QStringLiteral("[^\"]*")), ui->discMetaDirEdit));
     connect(ui->comboDiscMeta, &QComboBox::currentIndexChanged, this,
@@ -1681,7 +1857,7 @@ TsMuxerWindow::TsMuxerWindow()
     // the same rule that maintains it afterwards rather than from a designer default.
     updateDvProfileVisible();
 
-    ui->label_Donate->installEventFilter(this);
+    ui->label_Project->installEventFilter(this);
     ui->trackLV->installEventFilter(this);
     ui->memoChapters->installEventFilter(this);  // checked when it is left
 
@@ -2623,6 +2799,12 @@ TsMuxerWindow::TsMuxerWindow()
              guardBeforeSpin, orderCheck, keepExtrasCheck, innerOnlyCheck, singleCopy3dCheck, labelEdit,
              readFreeSectors, noGuardCheck, metaCombo, metaEdit, isImage]
             {
+                // ** NOT WHILE tsMuxeR RUNS. ** The button was live during a mux. A click started nothing, as the one
+                // process ran the mux, but it emptied the progress dialog, gave it the title of the image and put the
+                // image in the place of the mux's output, so that Abort then left the mux's unfinished output and
+                // said "No output was written." The button is greyed while tsMuxeR runs (below), as "Start muxing" is.
+                if (proc.state() != QProcess::NotRunning)
+                    return;
                 const QString folder = folderEdit->text().trimmed();
                 const QString iso = isoEdit->text().trimmed();
                 if (folder.isEmpty() || iso.isEmpty())
@@ -2675,7 +2857,16 @@ TsMuxerWindow::TsMuxerWindow()
                     return;
                 muxForm->prepare(tr("Building BD-ROM ISO from BDMV folder"));
                 buildBtn->setEnabled(false);
+                // ** AS FOR A MUX. ** "add", "add disc" and "join" stayed live while the image was made: a file added
+                // then took the run over as if it were its listing, so that the image's lines no longer reached the
+                // dialog and Abort left the unfinished image. And the listing of a file added before still waited for
+                // the end of a run: an image that was made was read as that file's listing, and "Unsupported format"
+                // named the file. A mux has done both from the start.
+                ui->addBtn->setEnabled(false);
+                m_addDiscBtn->setEnabled(false);
+                ui->btnAppend->setEnabled(false);
                 muxForm->show();
+                disconnect();
                 runInMuxMode = true;
                 QStringList args;
                 args << "--bdmv-to-iso";
@@ -2711,8 +2902,7 @@ TsMuxerWindow::TsMuxerWindow()
                     args << "--meta-dir=none";
                 if (ui->checkBoxReport->isChecked())
                 {
-                    const QString report = QDir::toNativeSeparators(QDir::tempPath()) + QDir::separator() + "tsMuxeR_" +
-                                           QFileInfo(iso).completeBaseName() + "_report.txt";
+                    const QString report = runTempName(iso, QStringLiteral("_report.txt"));
                     QFile::remove(report);
                     args << (QLatin1String("--report=") + report);
                     muxForm->setReportFile(report);
@@ -2721,9 +2911,19 @@ TsMuxerWindow::TsMuxerWindow()
                 noteRunOutput(iso, false);
                 tsMuxerExecute(args);
             });
-        // re-enable the Build button whenever the tsMuxer process finishes
+        // re-enable the Build button whenever the tsMuxer process finishes, and grey it while any run goes on: a mux,
+        // the queue, the listing of a file being added
         void (QProcess::*finishedSig)(int, QProcess::ExitStatus) = &QProcess::finished;
         connect(&proc, finishedSig, this, [buildBtn](int, QProcess::ExitStatus) { buildBtn->setEnabled(true); });
+        // ** BUILD ISO AFTER A RUN THAT COULD NOT START. ** Such a run does not finish, and the button stayed greyed
+        // after an image whose tsMuxeR was missing or blocked, until some later run finished. It comes back at once.
+        connect(&proc, &QProcess::errorOccurred, this,
+                [buildBtn](QProcess::ProcessError error)
+                {
+                    if (error == QProcess::FailedToStart)
+                        buildBtn->setEnabled(true);
+                });
+        connect(&proc, &QProcess::started, buildBtn, [buildBtn]() { buildBtn->setEnabled(false); });
 
         // The BDMV to ISO tab is self-contained (it has its own Build ISO button), so hide the main window's
         // mux controls (Output type, File name, Meta file, and the mux/meta buttons) while it is the active
@@ -3152,6 +3352,7 @@ TsMuxerWindow::TsMuxerWindow()
                                "and warns if it does not fit."));
                 fitLabel->setToolTip(fitTip);
                 discSizeCombo->setToolTip(fitTip);
+                dlFreeSectorsLabel->setToolTip(fitTip);
                 guardCheck->setToolTip(wrapTip(
                     tr("On a multi-layer disc the drive switches layers at a fixed point, and those sectors are "
                        "the ones most likely to burn badly. Switch this on to fill them with zeros so no part of "
@@ -3216,7 +3417,19 @@ TsMuxerWindow::TsMuxerWindow()
     // retranslateUi puts back the texts of the .ui file, "Start muxing" and "File name", on every
     // language change, and the saved language itself arrives as one after this constructor: a
     // remembered Demux opened with them, and a language change while Demux was chosen did the same.
-    m_retranslateHooks.push_back([this] { updateOutputModeTexts(); });
+    // The same for the texts that follow from the track that is chosen, and from the output on the Blu-ray tab and in
+    // the track list
+    m_retranslateHooks.push_back(
+        [this]
+        {
+            updateOutputModeTexts();
+            updateBluRayTabEnabled();
+            updateMergeAc3Suffix();
+            if (const QtvCodecInfo* codecInfo = getCurrentCodec())
+                updateCoreTexts(codecInfo);
+            const QSignalBlocker block(ui->trackLV);
+            colorizeAllRows();
+        });
 
     restoreChoices(m_seedSettings ? *m_seedSettings : *settings);
     delete m_seedSettings;  // only read: nothing goes back to the registry
@@ -3236,6 +3449,7 @@ static const char* const CHOICE_WIDGETS[] = {
     // General tab
     "checkBoxVBR", "checkBoxRVBR", "checkBoxCBR", "editMaxBitrate", "editMinBitrate", "editCBRBitrate", "editVBVLen",
     "radioButtonNoChapters", "radioButtonAutoChapter", "radioButtonCustomChapters", "spinEditChapterLen",
+    "demuxChaptersCheck",
     // sound a Blu-ray does not carry
     "convertAudioCombo", "convertChannelsCombo", "convertRateStereoCombo", "convertRateMultiCombo", "convertBitsCombo",
     // Blu-ray tab
@@ -3379,6 +3593,21 @@ QString tsMuxerGuiIniName()
     return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tsMuxerGUI.ini"));
 }
 
+bool settingsKeyExists(const QString& company)
+{
+#ifdef _WIN32
+    // Asked of the registry itself: settings opened on the name would make the key
+    const std::wstring name = (QStringLiteral("Software\\") + company + QStringLiteral("\\tsMuxeR")).toStdWString();
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    RegCloseKey(key);
+#else
+    Q_UNUSED(company)
+#endif
+    return true;
+}
+
 void TsMuxerWindow::showEvent(QShowEvent* event)
 {
     m_wasShown = true;
@@ -3387,9 +3616,32 @@ void TsMuxerWindow::showEvent(QShowEvent* event)
 
 TsMuxerWindow::~TsMuxerWindow()
 {
+    // ** NOTHING OF THE WINDOW RUNS WHILE IT IS TAKEN DOWN. ** Its parts and members are deleted after this
+    // destructor. The track list signals on its way out that its list was reset, and a slot of the window then ran on
+    // parts already deleted: with the meta file edited by hand ("Build the meta file from the settings" unticked) it
+    // read the deleted meta box, and the window crashed at its close. tsMuxeR still examining a file or a disc at the
+    // close was ended by its own destructor, which ran the window's slots on members already gone and opened a message
+    // box inside the closing window. Every connection made with the window as receiver or context, from its child
+    // widgets, from tsMuxeR and from the window itself, is cut first; those of tsMuxeR whatever their context, the
+    // Build ISO button's with them. (Lambdas of other senders with another context, and the fade timer, a member
+    // without a parent, keep theirs: none of those senders signals on its way out, and no event loop runs here.) The
+    // settings are written next, as before, and a tsMuxeR still running is ended last, while every member still exists.
+    for (QObject* part : findChildren<QObject*>()) part->disconnect(this);
+    proc.disconnect();
+    disconnect();
     disableUpdatesCnt = 0;
     writeSettings();
     delete settings;
+    settings = nullptr;  // the file-scope pointer: writeSettings and takeInputDir write nothing without it
+    if (proc.state() != QProcess::NotRunning)
+    {
+        // Killed and waited for up to 5 s. One the system holds longer (a read of a failing disc or a dead network
+        // share) is killed and waited for once more by the process member's own end, up to 30 s (Qt's own wait): the
+        // window is off the screen and its settings are written, but the program stays in the task list until
+        // tsMuxeR has ended or 35 s have passed.
+        proc.kill();
+        proc.waitForFinished(5000);
+    }
 }
 
 void TsMuxerWindow::onTsMuxerCodecInfoReceived()
@@ -3417,6 +3669,8 @@ void TsMuxerWindow::onTsMuxerCodecInfoReceived()
     fileDuration = 0;
     listedWritingApp.clear();
     videoStart = videoEnd = 0;
+    listedClipStart = -1;
+    listedPartsCut = false;
     for (int i = 0; i < procStdOutput.size(); ++i)
     {
         // A Matroska track's name is the file's own text, so it can hold any of the prefixes looked for below. Its
@@ -3608,6 +3862,10 @@ void TsMuxerWindow::onTsMuxerCodecInfoReceived()
             }
             if (description.isEmpty())
                 description = what;  // unknown type: keep whatever the CLI said
+            else if (streamType == 0x91)
+                description = tr("%1 (stream type 0x%2). It can be muxed only from an .mnu file.")
+                                  .arg(description)
+                                  .arg(streamType, 0, 16);
             else
                 description = tr("%1 (stream type 0x%2). Muxing this stream type is not implemented.")
                                   .arg(description)
@@ -3683,9 +3941,19 @@ void TsMuxerWindow::onTsMuxerCodecInfoReceived()
             tmpStr = QtCompat::strMid(procStdOutput[i], 11);
             ui->rightEyeCheckBox->setChecked(tmpStr.trimmed() == "right-eye");
         }
+        // A playlist whose clips are muxed only in the parts it plays; the same line as the mux writes
+        else if (procStdOutput[i].startsWith("Playlist ") &&
+                 procStdOutput[i].trimmed().endsWith("(--playlist-clips=played)."))
+        {
+            listedPartsCut = true;
+        }
         else if (procStdOutput[i].startsWith("start-time: "))
         {
             tmpStr = QtCompat::strMid(procStdOutput[i], 12);
+            // A playlist's: where its FIRST play item starts in its clip, as muxed. The listing repeats that one value
+            // after the name of each clip, so only the first line is taken.
+            if (!mplsFileList.isEmpty() && !tmpStr.contains(':') && listedClipStart < 0)
+                listedClipStart = tmpStr.trimmed().toLongLong();
             if (tmpStr.contains(':'))
             {
                 double secondsF = timeToFloat(tmpStr);
@@ -3982,6 +4250,30 @@ bool TsMuxerWindow::isCodecIncompatibleWithFormat(const QString& programName) co
     return false;
 }
 
+// The box that keeps the core of an HD sound, in the words of the chosen track
+void TsMuxerWindow::updateCoreTexts(const QtvCodecInfo* codecInfo)
+{
+    // ** IT DOES NOT CONVERT ANYTHING. ** These tracks carry a plain core inside the HD
+    // stream, and all this does is keep the core and drop the HD part. Nothing is decoded
+    // and nothing is re-encoded. The old wording promised a conversion, so a track with no
+    // core inside it looked as though it should work, and ticking the box changed nothing.
+    if (codecInfo->displayName == "DTS-HD")
+        ui->dtsDwnConvert->setText(tr("Keep the DTS core, drop the HD part"));
+    else if (codecInfo->displayName == "TRUE-HD")
+        ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the TRUE-HD part"));
+    else if (codecInfo->displayName == "E-AC3 (DD+)")
+        ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the DD+ part"));
+    else
+        ui->dtsDwnConvert->setText(tr("Keep the core, drop the HD part"));
+    // Greyed for a TrueHD track without a core, as from a Matroska file, it did not say why, and the AC-3 that
+    // the file usually has beside it was not pointed to
+    ui->dtsDwnConvert->setToolTip(
+        codecInfo->displayName == "TRUE-HD" && !ui->dtsDwnConvert->isEnabled()
+            ? wrapTip(tr("This TrueHD track carries no AC-3 core. If the file has an AC-3 track, take that one "
+                         "instead."))
+            : QString());
+}
+
 void TsMuxerWindow::colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowIndex)
 {
     if (rowIndex == -1)
@@ -3999,7 +4291,7 @@ void TsMuxerWindow::colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowInd
 
         // Update the codec column to show the warning
         QTableWidgetItem* codecItem = ui->trackLV->item(rowIndex, 2);
-        if (codecItem && !codecItem->text().contains(tr("(incompatible)")))
+        if (codecItem)
             codecItem->setText(codecInfo->displayName + " " + tr("(incompatible)"));
 
         // Set a tooltip on the whole row, codec-specific message
@@ -4032,9 +4324,9 @@ void TsMuxerWindow::colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowInd
         else
             updateCurrentColor(0, 0, 0, rowIndex);
 
-        // Restore the codec column text if it had the warning
+        // The codec column text without the warning
         QTableWidgetItem* codecItem = ui->trackLV->item(rowIndex, 2);
-        if (codecItem && codecItem->text().contains(tr("(incompatible)")))
+        if (codecItem)
             codecItem->setText(codecInfo->displayName);
 
         // Clear tooltip
@@ -4343,6 +4635,7 @@ void TsMuxerWindow::onPulldownCheckBoxChanged()
 
 void TsMuxerWindow::addFiles(const QList<QUrl>& files)
 {
+    takeInputDir(files);
     addFileList.clear();
     addFileList = files;
     addFile();
@@ -4362,6 +4655,8 @@ void TsMuxerWindow::addFile()
 void TsMuxerWindow::listDiscTitles()
 {
     newFileName = m_discSource;  // the name a refusal shows
+    m_pendingAngle = 1;          // no title chosen yet (processAddFileList)
+    m_pendingAngleClips.clear();
     disconnect();
     connect(this, &TsMuxerWindow::tsMuxerSuccessFinished, this, &TsMuxerWindow::onDiscTitlesReceived);
     runInMuxMode = false;
@@ -4637,19 +4932,6 @@ void TsMuxerWindow::trackLVItemSelectionChanged()
             ui->tabWidgetTracks->addTab(ui->tabSheetAudio, TI_DEFAULT_TAB_NAME());
             showMkvTrackOptions(codecInfo);
 
-            // ** IT DOES NOT CONVERT ANYTHING. ** These tracks carry a plain core inside the HD
-            // stream, and all this does is keep the core and drop the HD part. Nothing is decoded
-            // and nothing is re-encoded. The old wording promised a conversion, so a track with no
-            // core inside it looked as though it should work, and ticking the box changed nothing.
-            if (codecInfo->displayName == "DTS-HD")
-                ui->dtsDwnConvert->setText(tr("Keep the DTS core, drop the HD part"));
-            else if (codecInfo->displayName == "TRUE-HD")
-                ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the TRUE-HD part"));
-            else if (codecInfo->displayName == "E-AC3 (DD+)")
-                ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the DD+ part"));
-            else
-                ui->dtsDwnConvert->setText(tr("Keep the core, drop the HD part"));
-
             // ** AND IT IS ONLY OFFERED WHEN THERE IS A CORE TO KEEP. **
             //
             // The old test excluded only "(core 0Kbps)", which is what an E-AC3 track with no core
@@ -4667,13 +4949,7 @@ void TsMuxerWindow::trackLVItemSelectionChanged()
                  (codecInfo->displayName == "DTS-HD" || codecInfo->displayName == "TRUE-HD" ||
                   codecInfo->displayName == "E-AC3 (DD+)")) ||
                 (codecInfo->displayName == "DTS-HD" && codecInfo->descr.contains("High Resolution")));
-            // Greyed for a TrueHD track without a core, as from a Matroska file, it did not say why, and the AC-3 that
-            // the file usually has beside it was not pointed to
-            ui->dtsDwnConvert->setToolTip(
-                codecInfo->displayName == "TRUE-HD" && !ui->dtsDwnConvert->isEnabled()
-                    ? wrapTip(tr("This TrueHD track carries no AC-3 core. If the file has an AC-3 track, take that one "
-                                 "instead."))
-                    : QString());
+            updateCoreTexts(codecInfo);
             // drop-ac3-core applies to the disc form of a TrueHD track, the one that carries an
             // AC-3 core beside the lossless part. A TrueHD track with no core has nothing to drop,
             // and the same description test the box above uses says which is which.
@@ -4792,11 +5068,11 @@ void TsMuxerWindow::trackLVItemChanged(QTableWidgetItem* item)
             uncheckedExist = true;
     }
     if (checkedExist && uncheckedExist)
-        m_header->setCheckState(Qt::PartiallyChecked);
+        m_header->setTickState(Qt::PartiallyChecked);
     else if (checkedExist)
-        m_header->setCheckState(Qt::Checked);
+        m_header->setTickState(Qt::Checked);
     else
-        m_header->setCheckState(Qt::Unchecked);
+        m_header->setTickState(Qt::Unchecked);
     update();
     disableUpdatesCnt--;
 }
@@ -4827,12 +5103,28 @@ void TsMuxerWindow::updateMuxButton()
 
 static const QDir::Filters ALL_ENTRIES = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
 
+// An entry of a disc folder by its path in it (BDMV/PLAYLIST/00000.mpls), as m_runDiscBefore holds it: Windows tells
+// names apart without their case
+static QString discEntry(const QDir& disc, const QString& path)
+{
+#ifdef Q_OS_WIN
+    return disc.relativeFilePath(path).toLower();
+#else
+    return disc.relativeFilePath(path);
+#endif
+}
+
 // tsMuxeR removes what a failed job wrote, but a job stopped with Abort is ended at once (QProcess::kill), so it
 // cannot: the output that was being written stayed. The window removes it, and only what this run made. So what was
 // there is noted before the start, and tsMuxeR's own names for what it writes are used: the output itself, its split
-// parts, names that begin with the output's name and a dot (an image's .layerbreak.txt and --inner-only folder), and
-// the temporary names ".tsmuxer-new-<process id>" that stand for an output that was there before. A folder output
-// that was there keeps everything but the new BDMV and CERTIFICATE folders of a disc and the temporary folder.
+// parts, the side names of an image (its layer break map <name>.iso.layerbreak.txt and the folder --inner-only muxes
+// the disc into first, <name>.tsmuxer-inner-<process id>), and the temporary names ".tsmuxer-new-<process id>" that
+// stand for an output that was there before. A folder output that was there keeps everything but the new BDMV and
+// CERTIFICATE folders of a disc and the temporary folder.
+// ** ONLY THOSE NAMES. ** Every new name that began with the output's name and a dot was taken for a side name, so a
+// chapter list, a project file or an image saved beside a disc folder "Film" while it was muxed (Film.chapters.txt,
+// Film.meta, Film.iso) went with it. The folder of --inner-only does not begin so and stayed, after its step 2 with
+// the whole disc in it, while the dialog said the unfinished output was removed.
 void TsMuxerWindow::noteRunOutput(const QString& output, bool discFolder)
 {
     const QFileInfo out(QDir::cleanPath(QFileInfo(unquoteStr(output.trimmed())).absoluteFilePath()));
@@ -4841,6 +5133,30 @@ void TsMuxerWindow::noteRunOutput(const QString& output, bool discFolder)
     m_runDiscFolder = discFolder && !ui->radioButtonDemux->isChecked();
     m_runDirBefore = out.absoluteDir().entryList(ALL_ENTRIES);
     m_runOutputBefore = out.isDir() ? QDir(m_runOutput).entryList(ALL_ENTRIES) : QStringList();
+    m_runDiscBefore.clear();
+    m_runAddsTitle = false;
+    m_runTitleNumbers = {0, 0, -1};
+    for (const QString& line : metaBoxText().split('\n'))
+        if (m_runDiscFolder && line.trimmed().startsWith(QLatin1String("MUXOPT")))
+        {
+            m_runAddsTitle = m_runAddsTitle || line.contains(QLatin1String("--mplsOffset")) ||
+                             line.contains(QLatin1String("--m2tsOffset"));
+            // the numbers of what the job writes: playlists and clips from the numbers given, and the blank playlist
+            const auto number = [&line](const char* option, const int otherwise)
+            {
+                const auto match = QRegularExpression(QLatin1String(option) + "=([0-9]+)").match(line);
+                return match.hasMatch() ? match.captured(1).toInt() : otherwise;
+            };
+            m_runTitleNumbers = {number("--mplsOffset", 0), number("--m2tsOffset", 0),
+                                 line.contains(QLatin1String("--insertBlankPL")) ? number("--blankOffset", 1900) : -1};
+        }
+    if (m_runDiscFolder && out.isDir())
+    {
+        const QDir disc(m_runOutput);
+        for (const QString& sub : {QStringLiteral("BDMV"), QStringLiteral("CERTIFICATE")})
+            for (QDirIterator it(m_runOutput + '/' + sub, ALL_ENTRIES, QDirIterator::Subdirectories); it.hasNext();)
+                m_runDiscBefore.insert(discEntry(disc, it.next()));
+    }
     m_runMissingFolders.clear();
     // QDir::cdUp() does not go into a folder that is not there, so the names are taken apart instead
     for (QString folder = out.absolutePath(); !QFileInfo::exists(folder);)
@@ -4853,11 +5169,82 @@ void TsMuxerWindow::noteRunOutput(const QString& output, bool discFolder)
     }
 }
 
+// ** THE LOCK FILES OF A STOPPED JOB GO. ** tsMuxeR holds <output>.tsmuxer-lock while it writes an output (beside it
+// or beside what a link names, or inside a folder output at the top of a drive or on a mount point) and one beside each
+// save-srt file, and removes them at its end. A job ended with Abort cannot, and the empty files stayed until the next
+// run of that output took them on. Those of the output and the new ones beside it and in its folder are removed, each
+// when no run holds it any more and its name still is the file locked.
+bool removeFreeLock(const QString& path, const bool justEnded)
+{
+#ifdef Q_OS_WIN
+    const auto name = reinterpret_cast<LPCWSTR>(path.utf16());
+    const auto open = [name]
+    {
+        return CreateFileW(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    const HANDLE h = open();
+    if (h == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_SHARING_VIOLATION;  // open elsewhere without sharing: maybe free in a moment
+    bool again = false;
+    OVERLAPPED ov{};
+    if (LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov))
+    {
+        const HANDLE now = open();
+        BY_HANDLE_FILE_INFORMATION a{};
+        BY_HANDLE_FILE_INFORMATION b{};
+        if (now != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &a) && GetFileInformationByHandle(now, &b) &&
+            a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+            a.nFileIndexLow == b.nFileIndexLow && !DeleteFileW(name))
+        {
+            const DWORD error = GetLastError();
+            again = error == ERROR_SHARING_VIOLATION;
+        }
+        else if (now == INVALID_HANDLE_VALUE)
+            again = GetLastError() == ERROR_SHARING_VIOLATION;
+        if (now != INVALID_HANDLE_VALUE)
+            CloseHandle(now);
+    }
+    else
+        // Windows frees the lock of a process that has ended a moment later, not always by the time the wait for it
+        // has returned. Its lock cannot be told from that of another run, and is tried again.
+        again = justEnded && GetLastError() == ERROR_LOCK_VIOLATION;
+    CloseHandle(h);
+    return again;
+#else
+    Q_UNUSED(justEnded);  // the lock of a run is gone once the run has ended
+    const QByteArray name = QFile::encodeName(path);
+    const int fd = open(name.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    struct stat held = {};
+    struct stat named = {};
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0 && fstat(fd, &held) == 0 && stat(name.constData(), &named) == 0 &&
+        held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+        unlink(name.constData());
+    close(fd);
+    return false;  // a lock held by a run is rightly kept; nothing else here passes with time
+#endif
+}
+
 QString TsMuxerWindow::removeUnfinishedOutput()
 {
     if (m_runOutput.isEmpty())
         return QString();
     const QFileInfo out(m_runOutput);
+    // the output's (and that of the file a link names), and the new ones beside it and in its folder (save-srt)
+    QStringList locks = {m_runOutput + QLatin1String(".tsmuxer-lock"),
+                         QDir(m_runOutput).filePath(QStringLiteral(".tsmuxer-lock"))};
+    if (!out.canonicalFilePath().isEmpty())
+        locks << out.canonicalFilePath() + QLatin1String(".tsmuxer-lock");
+    for (const auto& [folder, before] : {std::pair(out.absolutePath(), m_runDirBefore),
+                                         std::pair(out.isDir() ? m_runOutput : QString(), m_runOutputBefore)})
+        if (!folder.isEmpty())
+            for (const QString& name :
+                 QDir(folder).entryList({QStringLiteral("*.tsmuxer-lock")}, QDir::Files | QDir::Hidden | QDir::System))
+                if (!before.contains(name))
+                    locks << QDir(folder).filePath(name);
+    for (const QString& lock : locks) removeFreeLock(QDir::toNativeSeparators(lock));
     if (out.fileName().isEmpty())  // the root of a drive: nothing there is told apart safely
     {
         m_runOutput.clear();
@@ -4867,6 +5254,9 @@ QString TsMuxerWindow::removeUnfinishedOutput()
     const QRegularExpression splitPart("^" + QRegularExpression::escape(out.completeBaseName() + ".split.") +
                                            "[0-9]+\\." + QRegularExpression::escape(out.suffix()) + "$",
                                        QRegularExpression::CaseInsensitiveOption);
+    const bool image = out.suffix().compare(QLatin1String("iso"), Qt::CaseInsensitive) == 0;
+    const QString layerBreakMap = out.fileName() + QLatin1String(".layerbreak.txt");
+    const QString innerFolder = out.completeBaseName() + QLatin1String(".tsmuxer-inner-") + QString::number(m_runPid);
     QStringList removed;
     QStringList kept;
     const auto removeEntry = [&](const QString& path)
@@ -4878,20 +5268,254 @@ QString TsMuxerWindow::removeUnfinishedOutput()
             kept << QDir::toNativeSeparators(path);
     };
     const QDir dir = out.absoluteDir();
+#ifdef Q_OS_WIN
+    const Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    const Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+    // ** THE END LINE CAME. ** The job had said its output was complete (MuxForm::onAbort): it is kept, and only what
+    // the job removes in its last moments goes: the folder --inner-only muxes the disc into first, and the .srt files
+    // of save-srt still under their temporary names, which are unfinished (an .srt that was there stays).
+    if (muxForm->outputComplete())
+    {
+        if (image && !m_runDirBefore.contains(innerFolder) && QFileInfo::exists(dir.filePath(innerFolder)))
+            QDir(dir.filePath(innerFolder)).removeRecursively();
+        const auto removeTempFiles = [&](const QDir& in, const QStringList& before)
+        {
+            for (const QString& name : in.entryList(QDir::Files | QDir::Hidden | QDir::System))
+                if (!before.contains(name) && name.endsWith(tempTag, cs))
+                    QFile::remove(in.filePath(name));
+        };
+        removeTempFiles(dir, m_runDirBefore);
+        if (out.isDir())
+            removeTempFiles(QDir(m_runOutput), m_runOutputBefore);
+        m_runOutput.clear();
+        return QString();
+    }
+    // ** THE TEMPORARY NAMES AS tsMuxeR WRITES THEM. ** Every new name that held ".tsmuxer-new-" and the job's process
+    // number was taken for one of the job's, so a job of process 42 took ".tsmuxer-new-4217" and ".tsmuxer-new-420"
+    // for its own: the names of other jobs writing into that folder. Only the names tsMuxeR gives this output are
+    // taken now, and names that end with the tag. Beside the output: the file of an output that is there already, under
+    // its stem (cut short as tsMuxeR cuts a long one) and the tag, with its extension, its split parts and the layer
+    // break map of an image; the folder of a disc folder that is there already, its whole name and the tag; the file of
+    // save-srt, its name and the tag. Inside an output folder that is there already: the folder of a demux or a disc,
+    // the tag alone, and the file of save-srt.
+    const QString fileTemp = tempOutputPrefix(out.fileName(), m_runPid);
+    const QString fileExt = cliExtension(out.fileName());
+    const QRegularExpression tempSplitPart(
+        "^" + QRegularExpression::escape(fileTemp + ".split.") + "[0-9]+" + QRegularExpression::escape(fileExt) + "$",
+        cs == Qt::CaseInsensitive ? QRegularExpression::CaseInsensitiveOption : QRegularExpression::NoPatternOption);
+    const auto isTempBeside = [&](const QString& name)
+    {
+        return name.compare(fileTemp + fileExt, cs) == 0 || tempSplitPart.match(name).hasMatch() ||
+               (image && name.compare(fileTemp + fileExt + ".layerbreak.txt", cs) == 0) || name.endsWith(tempTag, cs);
+    };
+    // ** THE OLD DISC GOES BACK. ** A disc folder that is there already is replaced by moving its BDMV and CERTIFICATE
+    // folders into its temporary folder (as old/BDMV, old/CERTIFICATE), the new ones in, and then the temporary folder
+    // with the old ones away; a job that adds a title (--mplsOffset, --m2tsOffset) does the same with the files it
+    // replaces, one by one, and moves the files of its title in. A job ended while they were moved left the output
+    // folder without the old disc, or with only part of what it replaces: before the temporary folder goes, what was
+    // moved aside is moved back, over what had been moved into its place, and what was moved in and was not there
+    // before goes. When one cannot be moved back, the temporary folder stays. A job ended once everything new was moved
+    // in, while what it replaced was being removed, keeps the new disc.
+    // A file of the names a job that adds a title writes: index.bdmv and MovieObject.bdmv and their copies in BACKUP,
+    // and the playlists, clip information files and clips of its numbers. Other new files in the disc folder are not
+    // the job's.
+    const QRegularExpression numbered("^([0-9]{5})[.][A-Za-z0-9]+$");
+    const auto titleFile = [&](const QString& path)
+    {
+        const QStringList parts = QDir(m_runOutput).relativeFilePath(path).split('/');
+        if (parts.size() < 2 || parts.first().compare(QLatin1String("BDMV"), cs) != 0)
+            return false;
+        const QString name = parts.last();
+        const QString in = parts.mid(1, parts.size() - 2).join('/');  // the folders between BDMV and the name
+        const auto is = [&in, cs](const char* folder) { return in.compare(QLatin1String(folder), cs) == 0; };
+        if (in.isEmpty() || is("BACKUP"))
+            return name.compare(QLatin1String("index.bdmv"), cs) == 0 ||
+                   name.compare(QLatin1String("MovieObject.bdmv"), cs) == 0;
+        const auto match = numbered.match(name);
+        const int number = match.hasMatch() ? match.captured(1).toInt() : -1;
+        const bool playlist = is("PLAYLIST") || is("BACKUP/PLAYLIST");
+        const bool clip = is("CLIPINF") || is("BACKUP/CLIPINF") || is("STREAM") || is("STREAM/SSIF");
+        return number >= 0 && (playlist || clip) &&
+               (number >= (playlist ? m_runTitleNumbers.firstPlaylist : m_runTitleNumbers.firstClip) ||
+                number == m_runTitleNumbers.blank);
+    };
+    QString discTemp;   // beside the disc folder, or inside it
+    QString titleTemp;  // the same of a job that adds a title and has moved nothing aside
+    if (m_runDiscFolder && m_runOutputExisted)
+        for (const QString& temp : {dir.filePath(out.fileName() + tempTag), m_runOutput + '/' + tempTag})
+            if (!(temp.startsWith(m_runOutput + '/') ? m_runOutputBefore : m_runDirBefore)
+                     .contains(QFileInfo(temp).fileName()))
+            {
+                if (QFileInfo::exists(temp + QLatin1String("/old")))
+                    discTemp = temp;
+                else if (QFileInfo(temp).isDir())
+                    titleTemp = temp;
+            }
+    // A disc folder that held a disc gets BDMV and CERTIFICATE folders only by the moves below: a new one there is the
+    // old disc's to give back only while those moves were not complete. One that held none was written directly.
+    const bool hadDisc = m_runOutputBefore.contains(QStringLiteral("BDMV"), cs) ||
+                         m_runOutputBefore.contains(QStringLiteral("CERTIFICATE"), cs);
+    const QStringList discParts = {QStringLiteral("BDMV"), QStringLiteral("CERTIFICATE")};
+    bool newDiscIn = false;
+    bool keepDiscTemp = false;
+    if (!discTemp.isEmpty())
+    {
+        const QString aside = discTemp + QLatin1String("/old");
+        newDiscIn = true;  // no file of the new disc is left in the temporary folder
+        for (QDirIterator it(discTemp, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+             newDiscIn && it.hasNext();)
+            newDiscIn = it.next().startsWith(aside + '/');
+        const QDir disc(m_runOutput);
+        // a program that looks at new files (a virus scanner) may hold one a moment after the job has ended
+        const auto move = [](const QString& from, const QString& to)
+        {
+            for (int attempt = 0; attempt < 10; ++attempt)
+            {
+                if (QDir().rename(from, to))
+                    return true;
+                QThread::msleep(100);
+            }
+            return false;
+        };
+        QSet<QString> movedBack;
+        for (const QString& sub : discParts)
+        {
+            // the old folder under the name it had (a disc folder written elsewhere may spell it in small letters)
+            const qsizetype had = m_runOutputBefore.indexOf(QRegularExpression(
+                "^" + sub + "$", cs == Qt::CaseInsensitive ? QRegularExpression::CaseInsensitiveOption
+                                                           : QRegularExpression::NoPatternOption));
+            const QString from = aside + '/' + sub;
+            const QString at = m_runOutput + '/' + (had >= 0 ? m_runOutputBefore[had] : sub);
+            const QString fresh = discTemp + '/' + sub;
+            if (newDiscIn)
+            {
+                // an empty folder of the new disc, not yet moved in
+                if (QFileInfo::exists(fresh) && !QFileInfo::exists(at) && !move(fresh, m_runOutput + '/' + sub))
+                    keepDiscTemp = true;
+            }
+            else if (!QFileInfo::exists(from))
+                continue;
+            else if (!QFileInfo::exists(at))
+                keepDiscTemp = !move(from, at) || keepDiscTemp;
+            else if (!QFileInfo::exists(fresh))
+                // the new folder was moved in whole: it goes back into the temporary folder, the old one into place
+                keepDiscTemp = !move(at, fresh) || !move(from, at) || keepDiscTemp;
+            else
+                // single files were moved aside (a title added): each goes back over what is in its place
+                for (QDirIterator it(from, ALL_ENTRIES, QDirIterator::Subdirectories); it.hasNext();)
+                {
+                    const QString moved = it.next();
+                    const QString to = at + moved.mid(from.size());
+                    movedBack.insert(discEntry(disc, to));
+                    if (QFileInfo(moved).isDir())
+                        QDir().mkpath(to);
+                    else if ((QFileInfo::exists(to) && !QFile::remove(to)) || !move(moved, to))
+                        keepDiscTemp = true;
+                }
+        }
+        // of what was moved in beside the files that were there, what was not there before goes; not when something
+        // could not be put back, as the disc folder is then not the old disc
+        if (!newDiscIn && !keepDiscTemp && !m_runDiscBefore.isEmpty())
+            for (const QString& sub : discParts)
+            {
+                QStringList folders;
+                for (QDirIterator it(m_runOutput + '/' + sub, ALL_ENTRIES, QDirIterator::Subdirectories); it.hasNext();)
+                {
+                    const QString path = it.next();
+                    const QString entry = discEntry(disc, path);
+                    if (m_runDiscBefore.contains(entry) || movedBack.contains(entry))
+                        continue;
+                    if (QFileInfo(path).isDir())
+                        folders << path;
+                    else if (m_runAddsTitle && !titleFile(path))
+                        continue;  // not the job's
+                    else if (!QFile::remove(path))
+                        kept << QDir::toNativeSeparators(path);
+                }
+                std::sort(folders.begin(), folders.end(), std::greater<>());  // the deepest first
+                for (const QString& folder : folders) QDir().rmdir(folder);
+            }
+        if (newDiscIn)
+            kept << QDir::toNativeSeparators(m_runOutput);
+    }
+    // ** A TITLE THAT REPLACES NO FILE GOES TOO. ** A job that adds a title to a disc folder without index.bdmv and
+    // MovieObject.bdmv moves none of its files aside, so its temporary folder has no old/: a job ended while it moved
+    // the files of its title in left the files it had moved. Of what is in BDMV now and was not there before, the files
+    // of the names the job writes go (index.bdmv, MovieObject.bdmv and their copies in BACKUP, and the playlists, clip
+    // information files and clips of its numbers), and the new folders that are then empty, in CERTIFICATE too; where
+    // no file of the title is left in the temporary folder, the title is in place and kept. Other new files there, of
+    // another program, stay.
+    else if (!titleTemp.isEmpty() && m_runAddsTitle && hadDisc)
+    {
+        bool fileLeft = false;
+        for (QDirIterator it(titleTemp, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+             !fileLeft && it.hasNext(); it.next())
+            fileLeft = true;
+        const QDir disc(m_runOutput);
+        QStringList added;
+        QStringList folders;
+        for (const QString& sub : discParts)
+        {
+            if (!m_runOutputBefore.contains(sub, cs) && QFileInfo(m_runOutput + '/' + sub).isDir())
+                folders << m_runOutput + '/' + sub;
+            for (QDirIterator it(m_runOutput + '/' + sub, ALL_ENTRIES, QDirIterator::Subdirectories); it.hasNext();)
+            {
+                const QString path = it.next();
+                if (m_runDiscBefore.contains(discEntry(disc, path)))
+                    continue;
+                if (QFileInfo(path).isDir())
+                    folders << path;
+                else if (titleFile(path))
+                    added << path;
+            }
+        }
+        if (!fileLeft && !added.isEmpty())
+            kept << QDir::toNativeSeparators(m_runOutput);
+        else
+        {
+            for (const QString& path : added)
+                if (!QFile::remove(path))
+                    kept << QDir::toNativeSeparators(path);
+            std::sort(folders.begin(), folders.end(), std::greater<>());  // the deepest first
+            for (const QString& folder : folders) QDir().rmdir(folder);   // only when empty
+        }
+    }
+    const auto removeOrKeep = [&](const QString& path)
+    {
+        if (keepDiscTemp && path.compare(discTemp, cs) == 0)
+            kept << QDir::toNativeSeparators(path);
+        else
+            removeEntry(path);
+    };
     for (const QString& name : dir.entryList(ALL_ENTRIES))
-        if (!m_runDirBefore.contains(name) && (name == out.fileName() || name.startsWith(out.fileName() + '.') ||
-                                               name.contains(tempTag) || splitPart.match(name).hasMatch()))
-            removeEntry(dir.filePath(name));
+        if (!m_runDirBefore.contains(name) &&
+            (name == out.fileName() || isTempBeside(name) || splitPart.match(name).hasMatch() ||
+             (image && (name == layerBreakMap || name == innerFolder))))
+            removeOrKeep(dir.filePath(name));
+    const bool newDiscParts = m_runDiscFolder && (!hadDisc || (!discTemp.isEmpty() && !newDiscIn && !keepDiscTemp));
     if (m_runOutputExisted && out.isDir())
     {
         const QDir outDir(m_runOutput);
         for (const QString& name : outDir.entryList(ALL_ENTRIES))
-            if (!m_runOutputBefore.contains(name) &&
-                (name.contains(tempTag) || (m_runDiscFolder && (name == "BDMV" || name == "CERTIFICATE"))))
-                removeEntry(outDir.filePath(name));
+            if (!m_runOutputBefore.contains(name, cs) &&
+                (name.endsWith(tempTag, cs) || (newDiscParts && (name.compare(QLatin1String("BDMV"), cs) == 0 ||
+                                                                 name.compare(QLatin1String("CERTIFICATE"), cs) == 0))))
+                removeOrKeep(outDir.filePath(name));
     }
     for (const QString& folder : m_runMissingFolders) QDir().rmdir(folder);  // only when empty
     m_runOutput.clear();
+    // ** WHERE THE REST OF THE OLD DISC IS. ** A temporary folder kept because the old disc could not be put back
+    // whole was named among what was kept, as if it were unfinished output: it holds what is missing of the old disc.
+    if (keepDiscTemp && !newDiscIn)
+    {
+        kept.removeAll(QDir::toNativeSeparators(discTemp));
+        const QString line = tr("The old disc could not be put back whole: what is missing of it in %1 is in %2.")
+                                 .arg(QDir::toNativeSeparators(out.absoluteFilePath()),
+                                      QDir::toNativeSeparators(discTemp + QLatin1String("/old")));
+        return kept.isEmpty() ? line : line + ' ' + tr("The unfinished output was kept: %1").arg(kept.join(", "));
+    }
     if (!kept.isEmpty())
         return tr("The unfinished output was kept: %1").arg(kept.join(", "));
     if (!removed.isEmpty())
@@ -4901,7 +5525,13 @@ QString TsMuxerWindow::removeUnfinishedOutput()
 
 void TsMuxerWindow::onMuxStopped()
 {
-    const QString outputLine = removeUnfinishedOutput();
+    QString outputLine = removeUnfinishedOutput();
+    // A queue: the window notes no output of its own (each job has its own), and the line under "The mux was
+    // stopped." stayed empty. The job that ran removes its unfinished output itself when the batch ends (#70).
+    if (m_lastRunQueue && outputLine.isEmpty())
+        outputLine =
+            tr("The job that ran removes its unfinished output. The jobs that had succeeded keep their "
+               "outputs; the others stay in the queue.");
     muxForm->showStopped(ui->radioButtonDemux->isChecked() ? tr("The demux was stopped.") : tr("The mux was stopped."),
                          outputLine);
 }
@@ -4955,7 +5585,7 @@ void TsMuxerWindow::inputFilesLVChanged()
     // A DVD title is not joined: its meta line names the disc and the title, which a join of files cannot carry
     ui->btnAppend->setEnabled(itm->data(MplsItemRole).toInt() != MPLS_M2TS && !itm->data(DvdTitleRole).toInt() &&
                               proc.state() == QProcess::NotRunning);
-    ui->removeFile->setEnabled(itm->data(MplsItemRole).toInt() != MPLS_M2TS);
+    ui->removeFile->setEnabled(itm->data(MplsItemRole).toInt() != MPLS_M2TS && !m_probeBusy);
 }
 
 // A film's name as a file name: a colon, which a Windows name cannot have, becomes a dash
@@ -5019,22 +5649,31 @@ QStringList TsMuxerWindow::takeLanguages() const
 // Whether a track is of a language wanted: the video always, and a track without a language, which cannot be judged.
 // An entry is the language as the track list shows it, the language tag of the file or its first part (fr for fr-CA),
 // or a word of the track's name.
+// ** AS --languages= TAKES THEM. ** fr did not take a track of fra, nor ger one of deu, and a track tagged und was
+// taken as one of a language: the command line takes all three. An entry now takes the tracks of the language it
+// stands for, in either form of the code, and a track whose tag is und is one without a language.
 bool TsMuxerWindow::languageWanted(const QtvCodecInfo& info, const QStringList& wanted) const
 {
     if (wanted.isEmpty() || info.programName.startsWith('V'))
         return true;
     const QString lang = info.lang.trimmed().toLower();
     const QString tag = info.langTag.toLower();
-    if ((lang.isEmpty() || lang == QLatin1String("und")) && tag.isEmpty())
+    if ((lang.isEmpty() || lang == QLatin1String("und")) && (tag.isEmpty() || tag == QLatin1String("und")))
         return true;
     QString name = ' ' + info.trackName.toLower() + ' ';
     for (QChar& c : name)
         if (!c.isLetterOrNumber())
             c = ' ';
     for (const QString& entry : wanted)
+    {
         if (entry == lang || entry == tag || tag.startsWith(entry + '-') ||
             (entry.size() >= 2 && name.contains(' ' + entry + ' ')))
             return true;
+        // a tag with a region (fr-CA) takes only that tag where the track has one
+        if ((!entry.contains('-') || tag.isEmpty()) && !lang.isEmpty() && !langOfEntry(entry).isEmpty() &&
+            langOfEntry(entry) == toTerminologicalLang(lang))
+            return true;
+    }
     return false;
 }
 
@@ -5219,6 +5858,8 @@ void TsMuxerWindow::continueAddFile()
     QListWidgetItem* fileItem = ui->inputFilesLV->item(index);
     if (!mplsFileList.empty())
         fileItem->setData(MplsItemRole, MPLS_PRIMARY);
+    if (!mplsFileList.empty() && listedPartsCut && listedClipStart >= 0)
+        fileItem->setData(ClipStartRole, listedClipStart);
     fileItem->setData(FileNameRole, newFileName);
     fileItem->setData(DvdTitleRole, m_pendingDvdTitle);
     fileItem->setData(AngleRole, m_pendingAngle);
@@ -5282,6 +5923,181 @@ void TsMuxerWindow::continueAddFile()
     emit fileAdded();
 }
 
+// A big-endian number of 1 to 4 bytes in a file read whole; -1 outside it
+static qint64 bytesAt(const QByteArray& b, const qint64 pos, const int len)
+{
+    if (pos < 0 || pos + len > b.size())
+        return -1;
+    qint64 v = 0;
+    for (int i = 0; i < len; ++i) v = (v << 8) | static_cast<uchar>(b[static_cast<int>(pos) + i]);
+    return v;
+}
+
+static QByteArray readSmallFile(const QString& name)
+{
+    QFile file(name);
+    if (file.size() > (64 << 20) || !file.open(QIODevice::ReadOnly))
+        return {};
+    return file.readAll();
+}
+
+struct PlayItemTimes
+{
+    QString clip;              // the clip's name, five digits
+    qint64 in = -1, out = -1;  // IN_time and OUT_time, 45 kHz, as the playlist gives them
+};
+
+// The play items of a playlist file, as it gives them (MPLSParser)
+static QList<PlayItemTimes> playItemTimes(const QString& mpls)
+{
+    QList<PlayItemTimes> items;
+    const QByteArray b = readSmallFile(mpls);
+    if (!b.startsWith("MPLS"))
+        return items;
+    const qint64 list = bytesAt(b, 8, 4);
+    const qint64 count = bytesAt(b, list + 6, 2);
+    qint64 pos = list + 10;
+    for (qint64 i = 0; i < count && pos >= 0 && pos + 22 <= b.size(); ++i)
+    {
+        PlayItemTimes item;
+        item.clip = QString::fromLatin1(b.mid(static_cast<int>(pos) + 2, 5));
+        item.in = bytesAt(b, pos + 14, 4);
+        item.out = bytesAt(b, pos + 18, 4);
+        items << item;
+        const qint64 len = bytesAt(b, pos, 2);
+        pos = len < 0 ? -1 : pos + 2 + len;
+    }
+    return items;
+}
+
+// The times of the key pictures of a clip (90 kHz, less up to 511), from the entry point map of its clip information,
+// as the command line reads them (readClipEntryPoints in tsPacket.cpp); empty where it gives none
+static QList<qint64> clipKeyPictures(const QString& clpi)
+{
+    QList<qint64> keys;
+    const QByteArray b = readSmallFile(clpi);
+    const qint64 seqStart = bytesAt(b, 8, 4);
+    const qint64 cpiStart = bytesAt(b, 16, 4);
+    if (b.size() < 40 || !b.startsWith("HDMV") || seqStart < 0 || cpiStart < 0 || bytesAt(b, seqStart + 5, 1) != 1 ||
+        bytesAt(b, seqStart + 10, 1) != 1 || bytesAt(b, cpiStart, 4) <= 0)
+        return keys;
+    const qint64 epMap = cpiStart + 6;
+    const qint64 streams = bytesAt(b, epMap + 1, 1);
+    for (qint64 k = 0; k < streams; ++k)
+    {
+        const qint64 entry = epMap + 2 + 12 * k;
+        const qint64 typeAndCoarse = bytesAt(b, entry + 2, 4);
+        const qint64 fineCount = bytesAt(b, entry + 5, 3) & 0x3ffff;
+        const qint64 start = bytesAt(b, entry + 8, 4);
+        if (bytesAt(b, entry, 2) < 0 || typeAndCoarse < 0 || bytesAt(b, entry + 5, 3) < 0 || start < 0)
+            return {};
+        if ((typeAndCoarse >> 18 & 0x0f) != 1)  // a video stream
+            continue;
+        const qint64 coarseCount = typeAndCoarse >> 2 & 0xffff;
+        const qint64 one = epMap + start;
+        const qint64 fineStart = bytesAt(b, one, 4);
+        if (fineStart < 0)
+            return {};
+        for (qint64 c = 0; c < coarseCount; ++c)
+        {
+            const qint64 coarse = bytesAt(b, one + 4 + 8 * c, 4);
+            if (coarse < 0 || bytesAt(b, one + 8 + 8 * c, 4) < 0)
+                return {};
+            const qint64 following = c + 1 < coarseCount ? bytesAt(b, one + 4 + 8 * (c + 1), 4) : -1;
+            const qint64 nextFine = following >= 0 ? following >> 14 : fineCount;
+            // the next coarse entry points back into the fine ones: no map is read, as the command line reads none
+            if (following >= 0 && nextFine < coarse >> 14)
+                return {};
+            for (qint64 f = coarse >> 14; f < nextFine && f < fineCount; ++f)
+            {
+                const qint64 fine = bytesAt(b, one + fineStart + 4 * f, 4);
+                if (fine < 0)
+                    return {};
+                keys << ((coarse & 0x3ffe) << 19) + ((fine >> 17 & 0x7ff) << 9);
+            }
+        }
+        return keys;
+    }
+    return {};
+}
+
+// A name made absolute and normal as the command line makes it (std::filesystem::absolute, lexically_normal): the
+// letters are kept as they are written. QFileInfo::absoluteFilePath writes the drive letter in capitals on Windows,
+// where the command line keeps it, and so took "d:" and "D:" for one clip where the command line takes two.
+static QString clipPathAsWritten(const QString& name)
+{
+    QString path = QDir::fromNativeSeparators(name);
+    if (QDir::isRelativePath(path))
+        path = QDir::fromNativeSeparators(QDir::currentPath()) + QLatin1Char('/') + path;
+    // the drive as written, ahead of the rest, which is only made normal (no "." or "..", one slash between names)
+    QString drive;
+    if (path.size() >= 2 && path.at(1) == QLatin1Char(':') && path.at(0).isLetter())
+    {
+        drive = path.left(2);
+        path = path.mid(2);
+    }
+    return drive + QDir::cleanPath(path);
+}
+
+// Whether the command line takes two clip names, as the listing gives them, for one clip file (sameClipFile in
+// metaDemuxer.cpp): the same name, or the same once made absolute and normal, letter for letter. The command line
+// does not yet ask whether two other names lead to one file (a link, or other letters on Windows); when it does, the
+// switch below asks it too, so that the two never disagree.
+static bool sameClipFile(const QString& a, const QString& b)
+{
+    constexpr bool commandLineAsksTheFile = true;
+    if (a == b || clipPathAsWritten(a) == clipPathAsWritten(b))
+        return true;
+    if (!commandLineAsksTheFile)
+        return false;
+    const QString ca = QFileInfo(a).canonicalFilePath();
+    return !ca.isEmpty() && ca == QFileInfo(b).canonicalFilePath();
+}
+
+// The key picture a play item starts at and the one it ends at, as the command line plans the part of the clip it
+// muxes (planPlaylist in metaDemuxer.cpp)
+static void plannedKeys(const QList<qint64>& keys, const PlayItemTimes& item, qsizetype& first, qsizetype& last)
+{
+    first = 0;
+    while (first + 1 < keys.size() && keys[first + 1] <= item.in * 2) ++first;
+    last = first + 1;
+    while (last < keys.size() && keys[last] <= item.out * 2 - 512) ++last;
+}
+
+// ** JOINED PLAYLISTS THAT GO ON FROM EACH OTHER IN ONE CLIP ARE MUXED STRAIGHT THROUGH. ** The command line muxes the
+// clip once where the last play item of a playlist and the first of the next one on the line go on in the same clip
+// (continueParts in metaDemuxer.cpp): the part before then ends where the next one starts, and no longer at the key
+// picture after its own end. Whether the joint is one is decided here by the same test, on the playlists' own play
+// items and the key pictures of the clip. The test needs where the last play item of the first playlist starts in its
+// clip, which the listing gives for the first play item only: a first playlist of several play items is counted by its
+// Duration, as before. clip: the clip file of each of the two play items, as the listing names it.
+static bool playlistGoesOn(const QString& prevPlaylist, const QString& prevClip, const QString& nextPlaylist,
+                           const QString& nextClip)
+{
+    const QList<PlayItemTimes> prevItems = playItemTimes(prevPlaylist);
+    const QList<PlayItemTimes> nextItems = playItemTimes(nextPlaylist);
+    const QString clip = QFileInfo(nextClip).completeBaseName();
+    if (prevItems.size() != 1 || nextItems.isEmpty() || prevItems.last().clip.compare(clip, Qt::CaseInsensitive) != 0 ||
+        nextItems.first().clip.compare(clip, Qt::CaseInsensitive) != 0)
+        return false;
+    // the clip information beside the clip's folder, or in BACKUP, in any letters (findBluRayFile)
+    const QString disc = QFileInfo(QFileInfo(nextClip).absolutePath()).absolutePath();
+    QString clpi = pathNoCase(pathNoCase(disc, QStringLiteral("CLIPINF")), clip + QStringLiteral(".clpi"));
+    if (!QFileInfo::exists(clpi))
+        clpi = pathNoCase(pathNoCase(pathNoCase(disc, QStringLiteral("BACKUP")), QStringLiteral("CLIPINF")),
+                          clip + QStringLiteral(".clpi"));
+    const QList<qint64> keys = clipKeyPictures(clpi);
+    if (keys.isEmpty())
+        return false;
+    qsizetype prevFirst = 0, prevLast = 0, nextFirst = 0, nextLast = 0;
+    plannedKeys(keys, prevItems.last(), prevFirst, prevLast);
+    plannedKeys(keys, nextItems.first(), nextFirst, nextLast);
+    // the two names asked last, as the command line asks them (goesOn): a link or another spelling is looked up on the
+    // disk only where the key pictures already line up
+    return nextFirst >= prevFirst && nextFirst <= prevLast && nextFirst + 1 >= prevLast &&
+           nextItems.first().in > prevItems.last().in && sameClipFile(prevClip, nextClip);
+}
+
 void TsMuxerWindow::updateCustomChapters()
 {
     if (ui->radioButtonCustomChapters->isChecked() && m_customChaptersUserOverride)
@@ -5294,19 +6110,41 @@ void TsMuxerWindow::updateCustomChapters()
     // no video times for counts by its Duration, as before, and a playlist always does. After a file with neither,
     // the chapters of the files joined to it are left out, as the command line leaves them out: they used to be put
     // at the join's start, a wrong place that looks right.
+    // A joined playlist that goes on in the clip where the one before it ends is muxed straight through from it
+    // (playlistGoesOn): its chapters are moved by where it starts in the clip less where the one before starts, as
+    // the listing gives both. They were moved by the Duration of the one before, and came late by the stretch that is
+    // no longer muxed twice, about a second at each joint.
     QSet<qint64> chaptersSet;
     double prevEnd = 0.0;
     double offset = 0.0;
     bool placeable = true;
+    const QListWidgetItem* prevPlaylist = nullptr;  // the playlist before, with the clips listed under it
+    QString prevLastClip;
     for (int i = 0; i < ui->inputFilesLV->count(); ++i)
     {
         QListWidgetItem* item = ui->inputFilesLV->item(i);
         if (item->data(MplsItemRole).toInt() == MPLS_M2TS)
+        {
+            prevLastClip = item->data(FileNameRole).toString();
             continue;
+        }
+        const QListWidgetItem* nextClip =
+            i + 1 < ui->inputFilesLV->count() && ui->inputFilesLV->item(i + 1)->data(MplsItemRole).toInt() == MPLS_M2TS
+                ? ui->inputFilesLV->item(i + 1)
+                : nullptr;
         if (QtCompat::strLeft(item->text(), 4) == FILE_JOIN_PREFIX)
         {
             placeable = placeable && prevEnd > 0.0;
-            offset += prevEnd - item->data(VideoStartRole).toDouble();
+            if (ui->checkBoxPlaylistParts->isChecked() && prevPlaylist && nextClip &&
+                prevPlaylist->data(ClipStartRole).isValid() && item->data(ClipStartRole).isValid() &&
+                playlistGoesOn(unquoteStr(prevPlaylist->data(FileNameRole).toString()), prevLastClip,
+                               unquoteStr(item->data(FileNameRole).toString()),
+                               nextClip->data(FileNameRole).toString()))
+                offset += static_cast<double>(item->data(ClipStartRole).toLongLong() -
+                                              prevPlaylist->data(ClipStartRole).toLongLong()) /
+                          45000.0;
+            else
+                offset += prevEnd - item->data(VideoStartRole).toDouble();
         }
         else
         {
@@ -5322,6 +6160,8 @@ void TsMuxerWindow::updateCustomChapters()
         for (double chapter : chapters) chaptersSet << qRound64((chapter + offset) * 1000.0);
         const QVariant listedEnd = item->data(VideoEndRole);
         prevEnd = listedEnd.isValid() ? listedEnd.toDouble() : item->data(FileDurationRole).toDouble();
+        prevPlaylist = item->data(MplsItemRole).toInt() == MPLS_PRIMARY ? item : nullptr;
+        prevLastClip.clear();
     }
     const QSignalBlocker blocker(ui->memoChapters);
     ui->memoChapters->clear();
@@ -5333,6 +6173,7 @@ void TsMuxerWindow::updateCustomChapters()
     // After a file was joined or removed, the meta line was refreshed BEFORE this list changed and kept the old one:
     // the box showed the joined file's chapters, and a mux started then got only the first file's.
     updateMetaLines();
+    checkCustomChapters();
 }
 
 void splitLines(const QString& str, QList<QString>& strList)
@@ -5357,10 +6198,22 @@ void TsMuxerWindow::addLines(const QByteArray& arr, QList<QString>& outList, boo
     {
         if (strList[i].trimmed().isEmpty())
             continue;
-        // a job of the queue that ended well: "=== Job 2 of 5 done (0:01:23)"
-        if (m_queueRun && strList[i].startsWith(QLatin1String("=== Job ")) &&
-            strList[i].contains(QLatin1String(" done (")))
-            m_queueDone.insert(strList[i].mid(8).section(' ', 0, 0).toInt());
+        // a job of the queue that ended well: "=== Job 2 of 5 done (0:01:23)". The words come right after the count:
+        // the line that starts a job ("=== Job 2 of 5: <its command line>") was taken for it where a name held
+        // " done (", as "Film done (2).ts", and a job that failed left the queue with its meta file deleted.
+        static const QRegularExpression jobDone(QStringLiteral("^=== Job (\\d+) of \\d+ done \\("));
+        if (m_queueRun)
+            if (const QRegularExpressionMatch m = jobDone.match(strList[i]); m.hasMatch())
+                takeDoneJob(m.captured(1).toInt());
+        // A single run that printed the line that ends its work: its output is in place (MuxForm::onAbort). Not the
+        // queue, whose dialog shows these lines of every job while the next one runs, and not a scan, which writes
+        // nothing. An image of the BDMV folder -> ISO tab ends with "bdmv-to-iso complete -> ", which a mux to an
+        // image with --inner-only prints too, before its image has its name.
+        if (runInMuxMode && !m_queueRun && !m_runScan &&
+            (m_runImage ? strList[i].startsWith(QLatin1String("bdmv-to-iso complete -> "))
+                        : strList[i] == QLatin1String("Mux successful complete") ||
+                              strList[i] == QLatin1String("Demux complete.")))
+            muxForm->setOutputComplete(true);
         int p = strList[i].indexOf("% complete");
         if (p >= 0)
         {
@@ -5508,6 +6361,44 @@ void TsMuxerWindow::setProbeBusy(bool busy)
         QGuiApplication::setOverrideCursor(Qt::BusyCursor);
     else
         QGuiApplication::restoreOverrideCursor();
+    if (busy)
+        m_probeStopped = false;
+    m_stopShortcut->setEnabled(busy);
+    updateWindowTitle();
+    // ** ONE FILE IS EXAMINED AT A TIME. ** "add", "add disc" and "join" stayed live while a file was examined. A file
+    // added then cleared what tsMuxeR had printed so far and took the place of the one being examined, whose listing
+    // was then taken for the new file. They wait now until the examination has ended, and a drop with them.
+    ui->addBtn->setEnabled(!busy);
+    m_addDiscBtn->setEnabled(!busy);
+    // "remove" and "remove all" with them: the entry a file being joined goes under stays in the list
+    if (busy)
+    {
+        ui->btnAppend->setEnabled(false);
+        ui->removeFile->setEnabled(false);
+    }
+    else
+        inputFilesLVChanged();
+    updateRemoveAllEnabled();
+}
+
+// The window's title: while a file is examined, which one and how it is stopped (the Esc shortcut set up in the
+// constructor), or that it is being stopped. The name of the file only, so that the end of the title is not cut off; a
+// "[*]" in it is doubled, or Qt would take it for the mark of a changed document and leave it out.
+void TsMuxerWindow::updateWindowTitle()
+{
+    const QString title = QStringLiteral("tsMuxeR GUI " TSMUXER_VERSION);
+    if (!m_probeBusy)
+        setWindowTitle(title);
+    else if (m_probeStopped)
+        setWindowTitle(title + QStringLiteral(" - ") + QObject::tr("terminating tsMuxeR..."));
+    else
+    {
+        QString name = QFileInfo(newFileName).fileName();
+        if (name.isEmpty())  // the top of a drive
+            name = QDir::toNativeSeparators(newFileName);
+        name.replace(QStringLiteral("[*]"), QStringLiteral("[*][*]"));
+        setWindowTitle(title + QStringLiteral(" - ") + tr("Examining \"%1\" (Esc stops it)").arg(name));
+    }
 }
 
 // ** THE TEXT OF THE META BOX, AS IT STANDS. ** The meta file of a job is written from the box. Read as plain text, a
@@ -5554,6 +6445,15 @@ bool TsMuxerWindow::folderOfDiscsBox(const QString& folder)
 void TsMuxerWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
     flushPendingOutput();
+    // ** ENDED AFTER ITS END LINE. ** A job that Abort or the dialog's close ended once it had said its output was
+    // complete (after the wait of MuxForm::onAbort) has its output in place: its end is taken as its own, and only what
+    // it removes in its last moments is removed (removeUnfinishedOutput)
+    if (exitStatus != QProcess::NormalExit && runInMuxMode && muxForm->aborted() && muxForm->outputComplete())
+    {
+        removeUnfinishedOutput();
+        exitCode = 0;
+        exitStatus = QProcess::NormalExit;
+    }
     processFinished = true;
     setProbeBusy(false);
     // a number of a signal can be 7 as well: only a scan that ended by itself says "warnings" with it
@@ -5579,24 +6479,24 @@ void TsMuxerWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitSta
     processExitStatus = exitStatus;
     if (exitStatus == QProcess::NormalExit)
         m_runOutput.clear();  // ended by itself: tsMuxeR has dealt with its output
-    // the queue: the jobs that ended well leave it with their meta files; a failed or stopped one stays for another run
+    // the queue: the jobs that ended well leave it with their meta files, each at its done line (takeDoneJob), or here
+    // when its line could not be written then; a failed or stopped one stays for another run
     if (m_queueRun)
     {
-        QStringList left;
-        const QStringList lines = queueLines();
-        for (int i = 0; i < lines.size(); ++i)
-        {
-            if (!m_queueDone.contains(i + 1))
-                left << lines[i];
-            else
-                removeQueueMeta(lines[i]);
-        }
-        writeQueueLines(left);
+        const QSet<int> done = m_queueDone;
+        for (const int job : done) takeDoneJob(job);
         updateQueueButton();
     }
     const QString finishedWhat = m_queueRun ? tr("Queue") : ui->radioButtonDemux->isChecked() ? tr("Demux") : tr("Mux");
-    muxForm->muxFinished(processExitCode, finishedWhat, scanEnded);
+    // the progress window shows a mux, a scan, an image or the queue: the end of an examination that runs while it
+    // still shows an ended job leaves its buttons as that job set them (they used to be reset by the examination's end)
+    if (runInMuxMode)
+        muxForm->muxFinished(processExitCode, finishedWhat, scanEnded);
+    m_lastRunQueue = m_queueRun;
     m_queueRun = false;
+    m_queueLock.reset();  // another window may run the queue now
+    if (m_queueShown)
+        m_queueShown();
     updateMuxButton();
     ui->addBtn->setEnabled(true);
     m_addDiscBtn->setEnabled(true);
@@ -5636,9 +6536,20 @@ void TsMuxerWindow::showProbeRefusal()
     msgBox.exec();
 }
 
+static bool tsMuxerFileExists();
+
 void TsMuxerWindow::onProcessError(QProcess::ProcessError error)
 {
     flushPendingOutput();
+    // ended by Abort after its end line: onProcessFinished, which comes next, takes it as the job's own end
+    if (error == QProcess::Crashed && runInMuxMode && muxForm->aborted() && muxForm->outputComplete())
+        return;
+    // ** AN ERROR THAT DOES NOT END THE RUN. ** A failed read from tsMuxeR or a failed write to it leaves the run going
+    // on, but the run was taken as ended here: "add", "add disc" and "join" came back while a file was still examined,
+    // and a file added then took its place, and a box "Can't execute tsMuxeR!" stood over a run that went on. The run
+    // is still taken as going on; its end comes with its finish, and says how it went.
+    if (error != QProcess::FailedToStart && error != QProcess::Crashed && proc.state() != QProcess::NotRunning)
+        return;
     processExitCode = -1;
     if (!metaName.isEmpty())
     {
@@ -5653,7 +6564,13 @@ void TsMuxerWindow::onProcessError(QProcess::ProcessError error)
     switch (error)
     {
     case QProcess::FailedToStart:
-        msgBox.setText(tr("tsMuxeR not found!"));
+        // "not found" only when there is no tsMuxeR beside the window; one that is there but cannot be run (not
+        // allowed to, without the right to run it, or not a program for this system) was named "not found" as well
+        msgBox.setText(tsMuxerFileExists() ? tr("Can't execute tsMuxeR!") : tr("tsMuxeR not found!"));
+        if (runInMuxMode)
+            muxForm->startFailed(msgBox.text());
+        m_queueRun = false;  // no run: its end does not come
+        m_queueLock.reset();
         updateMuxButton();
         ui->addBtn->setEnabled(true);
         m_addDiscBtn->setEnabled(true);
@@ -5663,6 +6580,22 @@ void TsMuxerWindow::onProcessError(QProcess::ProcessError error)
         // process killed
         if (runInMuxMode)
             return;
+        // ** AN EXAMINATION STOPPED WITH ESC IS TOLD AS THAT. ** It was told as a fault, "tsMuxeR stopped without
+        // reporting a reason", or with only the lines tsMuxeR had printed; and the files chosen after it were neither
+        // examined nor named. The box says it was stopped and names the files not added, and the add ends there.
+        if (m_probeStopped)
+        {
+            m_probeStopped = false;
+            QStringList notAdded = {QDir::toNativeSeparators(newFileName)};
+            for (const QUrl& url : addFileList) notAdded << QDir::toNativeSeparators(url.toLocalFile());
+            addFileList.clear();
+            msgBox.setWindowTitle(tr("tsMuxeR"));
+            msgBox.setText(tr("The examination was stopped. Not added:"));
+            msgBox.setInformativeText(notAdded.join('\n'));
+            msgBox.setIcon(QMessageBox::Information);
+            msgBox.exec();
+            return;
+        }
         for (int i = 0; i < procErrOutput.size(); ++i)
         {
             if (i > 0)
@@ -5687,6 +6620,16 @@ void TsMuxerWindow::onProcessError(QProcess::ProcessError error)
     msgBox.setIcon(QMessageBox::Critical);
     msgBox.setStandardButtons(QMessageBox::Ok);
     msgBox.exec();
+}
+
+// A tsMuxeR beside the window, whether it can be run or not (getTsMuxerBinaryPath finds only one that can be run)
+static bool tsMuxerFileExists()
+{
+    const QDir folder(QCoreApplication::applicationDirPath());
+    for (const char* name : {"tsmuxer", "tsMuxeR", "tsmuxer.exe", "tsMuxeR.exe"})
+        if (QFileInfo(folder.filePath(QLatin1String(name))).isFile())
+            return true;
+    return false;
 }
 
 static QString getTsMuxerBinaryPath()
@@ -5736,15 +6679,30 @@ void TsMuxerWindow::tsMuxerExecute(const QStringList& args)
         allArgs << QLatin1String("--playlist-clips=whole");
     allArgs << args;
     ui->buttonMux->setEnabled(false);
+    // Scan with it: it stayed live while the queue or an image ran, and a click reset the progress dialog to a scan
+    if (m_scanBtn)
+        m_scanBtn->setEnabled(false);
+    nameWindowTo(proc, batchRun);
     procStdOutput.clear();
     procErrOutput.clear();
     m_pendingStdOut.clear();
     m_pendingStdErr.clear();
     processFinished = false;
     processExitCode = -1;
+    if (runInMuxMode)
+        muxForm->setOutputComplete(false);  // an examination leaves the progress window of an ended job as it is
+    m_runImage = !args.isEmpty() && args.first() == QLatin1String("--bdmv-to-iso");
+    m_runScan = args.contains(QLatin1String("--scan"));
     proc.start(exePath, allArgs);
     m_runPid = proc.processId();
-    if (muxForm->isVisible())
+    // ** THE PROGRESS WINDOW HOLDS A MUX, NOT AN EXAMINATION. ** It kept the process of every run while it was shown,
+    // and of the last job after it: closing it, or the main window, while a file added later was examined ended that
+    // examination with a box "tsMuxeR stopped without reporting a reason", and the file was not added. It has the
+    // process for a run in mux mode that has started, and gives it up when that run has ended (MuxForm::muxFinished)
+    // or could not start (onProcessError: inside start() when there is no tsMuxeR, and on Windows for every failed
+    // start; on Linux and macOS a tsMuxeR that is there but cannot be run is told a moment later, and the process
+    // given here is taken back then).
+    if (runInMuxMode && muxForm->isVisible() && proc.state() != QProcess::NotRunning)
         muxForm->setProcess(&proc);
 }
 
@@ -5775,6 +6733,8 @@ void TsMuxerWindow::doAppendInt(const QString& fileName, const QString& parentFi
     ui->inputFilesLV->insertItem(ui->inputFilesLV->currentRow() + 1, item);
     item->setData(MplsItemRole, mplsRole);
     item->setData(FileNameRole, fileName);
+    if (mplsRole == MPLS_PRIMARY && listedPartsCut && listedClipStart >= 0)
+        item->setData(ClipStartRole, listedClipStart);
     if (duration > 0)
         item->setData(FileDurationRole, duration);
     if (mplsRole != MPLS_M2TS && videoEnd > 0)
@@ -6120,6 +7080,11 @@ QString TsMuxerWindow::getMuxOpts()
     // such word: its marks come only from the two options above.
     if (ui->radioButtonMKV->isChecked() && ui->radioButtonNoChapters->isChecked())
         rez += " --no-chapters";
+    // A demux writes the source's chapters into two files, and has a box of its own to leave them out. It does not
+    // look at the three choices above: they are remembered for the outputs that have chapters in them, and "No
+    // chapters" chosen here for the files would have left the next Matroska file or disc without its chapters.
+    if (ui->radioButtonDemux->isChecked() && !ui->demuxChaptersCheck->isChecked())
+        rez += " --no-chapters";
     // Only write these where they can be honoured. The tick is remembered either way, so choosing
     // an output that cannot split hides the option rather than discarding what was set.
     if (outputCanSplit())
@@ -6441,12 +7406,9 @@ void TsMuxerWindow::onLanguageComboBoxIndexChanged(int idx)
     // European Portuguese has no qtbase catalogue in Qt 6.8, only an old qt_pt_PT without the standard buttons, so its
     // dialogs showed English buttons. The buttons this window uses (Yes, No, OK, Cancel, Close) have the same words in
     // both forms of Portuguese: the Brazilian catalogue is taken where there is no European one.
-    // A window that is one file has them inside it (:/qtbase, the build option TSMUXER_QTBASE_QM_DIR): there is no
-    // file beside it to look for.
     auto loadQtCatalogue = [this](const QString& code)
     {
-        return qtCoreTranslator.load(QString("qtbase_%1").arg(code), QStringLiteral(":/qtbase")) ||
-               qtCoreTranslator.load(QString("qtbase_%1").arg(code), QCoreApplication::applicationDirPath()) ||
+        return qtCoreTranslator.load(QString("qtbase_%1").arg(code), QCoreApplication::applicationDirPath()) ||
                qtCoreTranslator.load(QString("qtbase_%1").arg(code),
                                      QLibraryInfo::path(QLibraryInfo::TranslationsPath));
     };
@@ -7787,12 +8749,23 @@ void TsMuxerWindow::updateBluRayTabEnabled()
     // see getAudioMetaInfo and getSubMetaInfo, which test isDiskOutput() OR MKV, and the muxer,
     // which has written Matroska chapters since 2.16.0.
     const bool mkvOrDisk = disk || ui->radioButtonMKV->isChecked();
+    const bool demux = ui->radioButtonDemux->isChecked();
 
     // Whole groups, because everything inside them shares one condition. Disabling the group leaves
     // each child's own enabled flag untouched, so the rules that govern them individually still
     // apply when the group comes back.
     if (auto* chapters = findChild<QGroupBox*>("groupBox_3"))
-        chapters->setEnabled(mkvOrDisk);  // a custom list is written for MKV as well
+        chapters->setEnabled(mkvOrDisk || demux);  // a custom list is written for MKV as well
+    // A demux has one choice here, whether the chapter files are written, and only a demux has it: the box is shown
+    // for no other output. The choices for the outputs with chapters in them stay grey, as they are for a TS.
+    ui->demuxChaptersCheck->setVisible(demux);
+    ui->radioButtonNoChapters->setEnabled(!demux);
+    ui->radioButtonCustomChapters->setEnabled(!demux);
+    ui->label_9->setEnabled(!demux);
+    ui->memoChapters->setEnabled(!demux && ui->radioButtonCustomChapters->isChecked());
+    for (const char* name : {"chaptersLoadBtn", "chaptersSaveBtn"})
+        if (auto* button = findChild<QPushButton*>(QLatin1String(name)))
+            button->setEnabled(!demux);
     if (auto* threeD = findChild<QGroupBox*>("groupBox_11"))
         threeD->setEnabled(disk);  // --right-eye
     if (auto* defTracks = findChild<QGroupBox*>("defaultTracksGroupBox"))
@@ -7807,8 +8780,7 @@ void TsMuxerWindow::updateBluRayTabEnabled()
     // length are turned off rather than left looking live. The length also has a rule of its own in
     // onChapterParamsChanged, which tests the same two things.
     ui->radioButtonAutoChapter->setEnabled(disk);
-    if (auto* autoLenLabel = findChild<QLabel*>("label_4"))
-        autoLenLabel->setEnabled(disk);
+    ui->label_4->setEnabled(disk);
     ui->spinEditChapterLen->setEnabled(disk && ui->radioButtonAutoChapter->isChecked());
 
     // The Options group is mixed and cannot be greyed as a whole: the mux start time applies to
@@ -7842,7 +8814,7 @@ void TsMuxerWindow::onGeneralSpinboxValueChanged() { updateMetaLines(); }
 
 void TsMuxerWindow::onChapterParamsChanged()
 {
-    ui->memoChapters->setEnabled(ui->radioButtonCustomChapters->isChecked());
+    ui->memoChapters->setEnabled(ui->radioButtonCustomChapters->isChecked() && !ui->radioButtonDemux->isChecked());
     // A length only means something where --auto-chapters is honoured, which is BD and AVCHD.
     ui->spinEditChapterLen->setEnabled(ui->radioButtonAutoChapter->isChecked() && isDiskOutput());
     QObject* snd = sender();
@@ -7964,6 +8936,8 @@ void TsMuxerWindow::onRemoveBtnClick()
 
     const QString removedFile = myUnquoteStr(ui->inputFilesLV->currentItem()->data(FileNameRole).toString());
     delTracksByFileName(removedFile, ui->inputFilesLV->currentItem()->data(DvdTitleRole).toInt());
+    if (ui->inputFilesLV->currentItem() == m_joinTarget)
+        m_joinTarget = nullptr;
     ui->inputFilesLV->takeItem(idx);
     if (idx >= ui->inputFilesLV->count())
         idx--;
@@ -7986,6 +8960,8 @@ void TsMuxerWindow::onRemoveBtnClick()
             if (text.length() >= 4 && QtCompat::strLeft(text, 4) == FILE_JOIN_PREFIX)
             {
                 delTracksByFileName(myUnquoteStr(ui->inputFilesLV->item(idx)->data(FileNameRole).toString()));
+                if (ui->inputFilesLV->item(idx) == m_joinTarget)
+                    m_joinTarget = nullptr;
                 ui->inputFilesLV->takeItem(idx);
             }
             else
@@ -8107,13 +9083,55 @@ void TsMuxerWindow::onAppendButtonClick()
     showAddFilesDialog(tr("Append media files"), [this]() { appendFile(); });
 }
 
+// ** A FILE DROPPED OR GIVEN AT THE START SETS THE FOLDER OF "ADD" AND "JOIN". ** Only a file chosen in a dialog did,
+// so the dialogs still opened where an earlier dialog had been, in the folder of another disc. A dropped file sets it
+// as the dialog does: when it is handed over, the folder of the last file, or the folder itself; only a file or folder
+// that exists (not a mistyped name, not text dragged from another program).
+void TsMuxerWindow::takeInputDir(const QList<QUrl>& files)
+{
+    if (files.isEmpty() || !files.back().isLocalFile())
+        return;
+    const QFileInfo last(files.back().toLocalFile());
+    if (!last.exists())
+        return;
+    lastInputDir = last.isDir() ? last.absoluteFilePath() : last.absolutePath();
+    if (!settings)
+        return;
+    // this one value only: the rest is written as before. Not from inside an open group of the settings (it would
+    // land under it): its callers are the start (addFiles) and the drop, neither while settings are read or written
+    settings->beginGroup("main");
+    settings->setValue("inputDir", lastInputDir);
+    settings->endGroup();
+}
+
 void TsMuxerWindow::appendFile()
 {
     processAddFileList(&TsMuxerWindow::continueAppendFile, &TsMuxerWindow::fileAppended, &TsMuxerWindow::appendFile);
 }
 
+// ** A FILE IS JOINED TO THE ENTRY IT WAS JOINED ON. ** The join went to the entry that was current when the
+// examination of the joined file ended: an entry chosen meanwhile took the file in place of the one "join" was pressed
+// on, and with the entry removed meanwhile the window crashed. The entry is the one current when the examination began
+// (m_joinTarget); "remove" and "remove all" wait for the examination's end, and an entry no longer in the list takes
+// nothing.
 void TsMuxerWindow::continueAppendFile()
 {
+    int targetRow = -1;
+    for (int i = 0; i < ui->inputFilesLV->count() && m_joinTarget; ++i)
+        if (ui->inputFilesLV->item(i) == m_joinTarget)
+            targetRow = i;
+    m_joinTarget = nullptr;
+    if (targetRow < 0)
+    {
+        QMessageBox msgBox(this);
+        msgBox.setWindowTitle(tr("No track selected"));
+        msgBox.setText(tr("No track selected"));
+        msgBox.setIcon(QMessageBox::Information);
+        msgBox.setStandardButtons(QMessageBox::Ok);
+        msgBox.exec();
+        return;
+    }
+    ui->inputFilesLV->setCurrentRow(targetRow);
     QString parentFileName = myUnquoteStr((ui->inputFilesLV->currentItem()->data(FileNameRole).toString()));
     QFileInfo newFi(unquoteStr(newFileName));
     QFileInfo oldFi(unquoteStr(parentFileName));
@@ -8306,6 +9324,9 @@ void TsMuxerWindow::previewTrackDelay(const int row)
         if (!info)
             continue;
         QString line = lines[lineIndex++];
+        // a text subtitle row that is also drawn into pictures has a second line, the drawn one (buildMetaText)
+        if (info->displayName == "SRT" && alsoDrawnApplies())
+            ++lineIndex;
         while (line.startsWith('#')) line.remove(0, 1);
         if (i == row)
             soundLine = line;
@@ -8393,7 +9414,7 @@ void TsMuxerWindow::playInputItem(const QListWidgetItem* itm)
 // still leaves something to clear.
 void TsMuxerWindow::updateRemoveAllEnabled()
 {
-    ui->removeAllTracksBtn->setEnabled(ui->trackLV->rowCount() > 0 || ui->inputFilesLV->count() > 0);
+    ui->removeAllTracksBtn->setEnabled((ui->trackLV->rowCount() > 0 || ui->inputFilesLV->count() > 0) && !m_probeBusy);
 }
 
 // The thread that asked for this button also reported that removing things gets slower the more
@@ -8413,6 +9434,7 @@ void TsMuxerWindow::onRemoveAllTracksButtonClick()
     disableUpdatesCnt++;
     for (int i = ui->trackLV->rowCount() - 1; i >= 0; --i) deleteTrack(i);
     ui->inputFilesLV->clear();
+    m_joinTarget = nullptr;
     lastSourceDir.clear();
     disableUpdatesCnt--;
     // A fresh start, as its tooltip says: a meta file edited by hand kept naming the old files, and the next mux
@@ -9109,16 +10131,17 @@ void TsMuxerWindow::startMuxing()
             line += QLatin1String(" --lang-codes=") + langStyle;
         if (!ui->checkBoxPlaylistParts->isChecked())
             line += QLatin1String(" --playlist-clips=whole");
-        QStringList lines = queueLines();
-        lines << line;
-        writeQueueLines(lines);
+        changeQueue(
+            [&](QStringList& lines)
+            {
+                lines << line;
+                return true;
+            });
         updateQueueButton();
         return;
     }
 
-    QFileInfo fi(ui->outFileName->text());
-    metaName =
-        QDir::toNativeSeparators(QDir::tempPath()) + QDir::separator() + "tsMuxeR_" + fi.completeBaseName() + ".meta";
+    metaName = runTempName(ui->outFileName->text(), QStringLiteral(".meta"));
     if (!saveMetaFile(metaName))
     {
         metaName.clear();
@@ -9151,8 +10174,7 @@ void TsMuxerWindow::startMuxing()
     // keeps a copy
     if (ui->checkBoxReport->isChecked())
     {
-        const QString report = QDir::toNativeSeparators(QDir::tempPath()) + QDir::separator() + "tsMuxeR_" +
-                               fi.completeBaseName() + "_report.txt";
+        const QString report = runTempName(ui->outFileName->text(), QStringLiteral("_report.txt"));
         QFile::remove(report);
         args << (QLatin1String("--report=") + report);
         muxForm->setReportFile(report);
@@ -9179,24 +10201,135 @@ void TsMuxerWindow::removeQueueMeta(const QString& line) const
         QFile::remove(first.absoluteFilePath());
 }
 
+// The text of the job list, without the byte order mark an editor may put first (tsMuxeR --batch skips it as well)
+static QString queueText(const QString& dir)
+{
+    QFile file(dir + "/jobs.txt");
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    QString text = QString::fromUtf8(file.readAll());
+    if (text.startsWith(QChar(0xFEFF)))
+        text.remove(0, 1);
+    return text;
+}
+
 // The job list as tsMuxeR --batch reads it: on each line the meta file and the output in quotes, then the options
 QStringList TsMuxerWindow::queueLines() const
 {
     QStringList lines;
-    QFile file(queueDir() + "/jobs.txt");
-    if (file.open(QIODevice::ReadOnly))
-        for (const QString& line : QString::fromUtf8(file.readAll()).split(QChar(10)))
-            if (!line.trimmed().isEmpty())
-                lines << line.trimmed();
+    for (const QString& line : queueText(queueDir()).split(QChar(10)))
+        if (!line.trimmed().isEmpty())
+            lines << line.trimmed();
     return lines;
 }
 
-void TsMuxerWindow::writeQueueLines(const QStringList& lines)
+// The jobs as tsMuxeR --batch counts them (batchRunner.cpp): a line that is empty, or whose first character after
+// spaces and tabs is #, is no job. Each as queueLines() gives it, so job n of the batch's "=== Job n of m" lines is the
+// line n here.
+QStringList TsMuxerWindow::queueJobLines() const
+{
+    QStringList jobs;
+    for (QString line : queueText(queueDir()).split(QChar(10)))
+    {
+        if (line.endsWith(QChar(13)))
+            line.chop(1);
+        qsizetype i = 0;
+        while (i < line.size() && (line[i] == QChar(32) || line[i] == QChar(9))) ++i;
+        if (i < line.size() && line[i] != QChar('#'))
+            jobs << line.trimmed();
+    }
+    return jobs;
+}
+
+// ** ONE RUN OF THE QUEUE AT A TIME. ** Two windows of one program folder share its queue, and the second could start
+// it while the first ran it: each job was muxed twice at once, the second output replaced the first, and a job failed
+// when the other window's end had removed its meta file. A window holds a lock file in the queue folder while it runs
+// the queue; another window shows the queue as running and does not start it. The lock of a window that has ended,
+// also one ended hard, counts for nothing: it names the window's process. One the window cannot judge (written on
+// another computer, a queue carried on a stick, or cut off) counts for nothing after 30 seconds; the lock of a window
+// that runs the queue cannot be removed while it holds it.
+static const char QUEUE_LOCK[] = "/jobs.lock";
+
+bool TsMuxerWindow::queueRunsElsewhere() const
+{
+    if (m_queueLock || !QFileInfo::exists(queueDir() + QUEUE_LOCK))
+        return false;  // this window runs it, or no window does
+    QLockFile probe(queueDir() + QUEUE_LOCK);
+    if (probe.tryLock(0))
+    {
+        probe.unlock();
+        return false;
+    }
+    return probe.error() == QLockFile::LockFailedError;
+}
+
+// ** A JOB THAT IS DONE LEAVES THE QUEUE AT ONCE. ** The jobs that ended well left jobs.txt only when the whole queue
+// had ended, by their place in it. When the window was ended hard in between, or the batch with it, the jobs done
+// before stayed listed with their meta files and ran again at the next start, over their outputs. Each leaves it now at
+// the line that says it is done, by its text: the first line that is the job's, and its meta file unless another line
+// still names it.
+void TsMuxerWindow::takeDoneJob(const int job)
+{
+    m_queueDone.insert(job);
+    if (m_queueTaken.contains(job) || job < 1 || job > m_queueJobs.size())
+        return;
+    QString taken;
+    QStringList left;
+    const bool written = changeQueue(
+        [&](QStringList& lines)
+        {
+            const qsizetype at = lines.indexOf(m_queueJobs[job - 1]);
+            if (at < 0)
+                return false;
+            taken = lines.takeAt(at);
+            left = lines;
+            return true;
+        });
+    if (!taken.isEmpty() && !written)
+        return;  // tried again at the end of the run
+    if (written)
+    {
+        const QString meta = taken.section('"', 1, 1);
+        if (std::none_of(left.cbegin(), left.cend(), [&](const QString& l) { return l.section('"', 1, 1) == meta; }))
+            removeQueueMeta(taken);
+    }
+    m_queueTaken.insert(job);
+    updateQueueButton();
+    if (m_queueShown)
+        m_queueShown();
+}
+
+// ** ONE CHANGE OF THE LIST AT A TIME. ** Two windows that changed the list at the same moment (one taking out a job
+// that is done, the other adding one) each wrote the list as it had read it: the line of the other was lost, or a done
+// job came back. A change holds a lock file for the moment it reads and writes the list.
+static const char QUEUE_EDIT_LOCK[] = "/jobs.edit.lock";
+
+bool TsMuxerWindow::changeQueue(const std::function<bool(QStringList&)>& change)
 {
     QDir().mkpath(queueDir());
-    QFile file(queueDir() + "/jobs.txt");
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        for (const QString& line : lines) file.write((line + QChar(10)).toUtf8());
+    QLockFile edit(queueDir() + QUEUE_EDIT_LOCK);
+    edit.tryLock(2000);  // held only for a moment; a folder where no lock can be made changes as before
+    QStringList lines = queueLines();
+    return change(lines) && writeQueueLines(lines);
+}
+
+// ** WRITTEN WHOLE OR NOT AT ALL. ** The list was emptied and then written, so a window ended in between left it empty
+// or cut off. It is written beside and put in its place when complete; while another window reads it, a few times.
+bool TsMuxerWindow::writeQueueLines(const QStringList& lines)
+{
+    QDir().mkpath(queueDir());
+    for (int attempt = 0; attempt < 10; ++attempt)
+    {
+        QSaveFile file(queueDir() + "/jobs.txt");
+        if (file.open(QIODevice::WriteOnly))
+        {
+            for (const QString& line : lines) file.write((line + QChar(10)).toUtf8());
+            if (file.commit())
+                return true;
+        }
+        QThread::msleep(50);
+    }
+    return false;
 }
 
 void TsMuxerWindow::updateQueueButton()
@@ -9213,9 +10346,16 @@ void TsMuxerWindow::showQueue()
     auto* label = new QLabel(tr("The jobs of the queue, in the order they run. Each is shown by its output."), &dialog);
     label->setWordWrap(true);
     layout->addWidget(label);
+    // ** A QUEUE THAT RUNS IS SHOWN SO. ** Its jobs could be taken out while it ran: a job taken out while it waited
+    // still ran (or failed, its meta file gone), and a dialog left open over the end of the run still showed the jobs
+    // that had left it, so that taking out a row took out another job. While the queue runs, in this window or another,
+    // the dialog says so and nothing can be taken out; it reads the queue again whenever it has changed, and its
+    // buttons come back when the run ends. Jobs can still be added.
+    auto* running = new QLabel(tr("Running the queue"), &dialog);
+    running->setObjectName(QStringLiteral("queueRunning"));
+    layout->addWidget(running);
     auto* list = new QListWidget(&dialog);
     list->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    for (const QString& line : queueLines()) list->addItem(line.section('"', 3, 3));
     layout->addWidget(list);
     // Every job runs, also after one that failed; ticked, the queue ends there (--batch-stop-on-error), and the jobs
     // not run stay in it
@@ -9238,28 +10378,50 @@ void TsMuxerWindow::showQueue()
     QPushButton* folder = buttons->addButton(tr("Add a folder..."), QDialogButtonBox::ActionRole);
     buttons->addButton(QDialogButtonBox::Close);
     layout->addWidget(buttons);
+    const auto runs = [this]() { return (m_queueRun && proc.state() != QProcess::NotRunning) || queueRunsElsewhere(); };
     const auto enable = [=, this]()
     {
-        start->setEnabled(list->count() > 0 && proc.state() == QProcess::NotRunning);
-        remove->setEnabled(!list->selectedItems().isEmpty());
-        clear->setEnabled(list->count() > 0);
+        const bool queueRuns = runs();
+        running->setVisible(queueRuns);
+        start->setEnabled(list->count() > 0 && proc.state() == QProcess::NotRunning && !queueRuns);
+        remove->setEnabled(!queueRuns && !list->selectedItems().isEmpty());
+        clear->setEnabled(!queueRuns && list->count() > 0);
     };
-    const auto takeOut = [=, this](const bool all)
+    QStringList shown;  // the lines the list shows, row by row
+    const auto refresh = [=, this, &shown]()
     {
-        QStringList left;
         const QStringList lines = queueLines();
-        for (int i = 0; i < lines.size(); ++i)
+        if (lines != shown)
         {
-            if (!all && !(i < list->count() && list->item(i)->isSelected()))
-                left << lines[i];
-            else
-                removeQueueMeta(lines[i]);
+            shown = lines;
+            list->clear();
+            for (const QString& line : lines) list->addItem(line.section('"', 3, 3));
         }
-        writeQueueLines(left);
-        list->clear();
-        for (const QString& line : left) list->addItem(line.section('"', 3, 3));
-        updateQueueButton();
         enable();
+    };
+    const auto takeOut = [=, this, &shown](const bool all)
+    {
+        QStringList gone;
+        const auto takeRows = [&](QStringList& lines)
+        {
+            // a row is taken out by its place: only from the list as it is shown, and not while a queue run starts
+            if (lines != shown || runs())
+                return false;
+            QStringList left;
+            for (int i = 0; i < lines.size(); ++i)
+            {
+                if (!all && !(i < list->count() && list->item(i)->isSelected()))
+                    left << lines[i];
+                else
+                    gone << lines[i];
+            }
+            lines = left;
+            return true;
+        };
+        if (changeQueue(takeRows))
+            for (const QString& line : gone) removeQueueMeta(line);
+        updateQueueButton();
+        refresh();
     };
     // ** A FOLDER OF SOURCES. ** A job for each file of a folder that tsMuxeR reads as a container, each muxed with
     // all its tracks to a file of the same name in another folder (tsMuxeR <source> <output>): a season of recordings
@@ -9327,8 +10489,13 @@ void TsMuxerWindow::showQueue()
                     }
                     QString line = quoteStr(QDir::toNativeSeparators(file.absoluteFilePath())) + " " +
                                    quoteStr(QDir::toNativeSeparators(output));
+                    // a value with a space is quoted, or the job's line breaks there
                     if (const QStringList languages = takeLanguages(); !languages.isEmpty())
-                        line += " --languages=" + languages.join(',');
+                    {
+                        const QString value = languages.join(',');
+                        line +=
+                            " --languages=" + (value.contains(' ') || value.contains('\t') ? quoteStr(value) : value);
+                    }
                     newLines << line;
                     taken.insert(key(output));
                 }
@@ -9343,21 +10510,31 @@ void TsMuxerWindow::showQueue()
                 }
                 // The queue is read again only now: while a question was open, a queue that was running may have
                 // finished and taken its done jobs out, and the list read before would have put them back
-                const QStringList lines = queueLines() + newLines;
-                writeQueueLines(lines);
-                list->clear();
-                for (const QString& line : lines) list->addItem(line.section('"', 3, 3));
+                changeQueue(
+                    [&](QStringList& lines)
+                    {
+                        lines += newLines;
+                        return true;
+                    });
                 updateQueueButton();
-                enable();
+                refresh();
             });
     connect(list, &QListWidget::itemSelectionChanged, &dialog, enable);
     connect(remove, &QPushButton::clicked, &dialog, [=]() { takeOut(false); });
     connect(clear, &QPushButton::clicked, &dialog, [=]() { takeOut(true); });
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    enable();
+    // read again at each job that is done and at the end of a run of this window (m_queueShown), and each second for a
+    // run of another window
+    m_queueShown = refresh;
+    auto* poll = new QTimer(&dialog);
+    connect(poll, &QTimer::timeout, &dialog, refresh);
+    poll->start(1000);
+    refresh();
     dialog.resize(640, 360);
-    if (dialog.exec() == QDialog::Accepted)
+    const int answer = dialog.exec();
+    m_queueShown = nullptr;
+    if (answer == QDialog::Accepted)
         startQueue();
 }
 
@@ -9367,6 +10544,15 @@ void TsMuxerWindow::startQueue()
 {
     if (queueLines().isEmpty() || proc.state() != QProcess::NotRunning)
         return;
+    // not while another window runs it (queueRunsElsewhere); a folder where no lock can be made runs as before
+    QDir().mkpath(queueDir());
+    auto lock = std::make_unique<QLockFile>(queueDir() + QUEUE_LOCK);
+    if (!lock->tryLock(1000))  // a moment for another window that only looks whether the queue runs
+    {
+        if (lock->error() == QLockFile::LockFailedError)
+            return;
+        lock.reset();
+    }
     muxForm->prepare(tr("Running the queue"));
     ui->buttonMux->setEnabled(false);
     ui->addBtn->setEnabled(false);
@@ -9376,7 +10562,15 @@ void TsMuxerWindow::startQueue()
     disconnect();
     runInMuxMode = true;
     m_queueRun = true;
+    m_queueLock = std::move(lock);
     m_queueDone.clear();
+    m_queueTaken.clear();
+    {
+        // read as no other window changes it: one that takes out a job sees the run under the same lock
+        QLockFile edit(queueDir() + QUEUE_EDIT_LOCK);
+        edit.tryLock(2000);
+        m_queueJobs = queueJobLines();
+    }
     QStringList args = {QStringLiteral("--batch"), QDir::toNativeSeparators(queueDir() + "/jobs.txt")};
     if (m_queueStopOnError)
         args << QStringLiteral("--batch-stop-on-error");
@@ -9524,11 +10718,13 @@ void TsMuxerWindow::updateMetaState()
 void TsMuxerWindow::closeEvent(QCloseEvent* event)
 {
     // Closing the window during a mux ended tsMuxeR without a word and left its unfinished output. It is asked now,
-    // and Yes stops the mux as Abort does, with the same removal of the unfinished output.
+    // and Yes stops the mux as Abort does, with the same removal of the unfinished output. A job that has said its
+    // output is complete is not asked about: it is let end, as Abort lets it (MuxForm::onAbort).
     if (runInMuxMode && proc.state() != QProcess::NotRunning)
     {
-        if (QMessageBox::question(this, tr("tsMuxeR"), tr("A mux is running. Stop it and close the window?")) !=
-            QMessageBox::Yes)
+        if (!muxForm->outputComplete() &&
+            QMessageBox::question(this, tr("tsMuxeR"), tr("A mux is running. Stop it and close the window?")) !=
+                QMessageBox::Yes)
         {
             event->ignore();
             return;
@@ -9551,11 +10747,28 @@ void TsMuxerWindow::changeEvent(QEvent* event)
 {
     if (event->type() == QEvent::LanguageChange)
     {
+        // A field with a wrong value shows the reason in place of its own tooltip: that one is put back, to be
+        // translated, and the value is looked at again
+        QList<QWidget*> checkedFields;
+        for (QWidget* field : {static_cast<QWidget*>(ui->memoChapters), static_cast<QWidget*>(ui->cutStartTimeEdit),
+                               static_cast<QWidget*>(ui->cutEndTimeEdit)})
+            if (field->property(PLAIN_TOOLTIP).isValid())
+            {
+                markWrongValue(field, QString());
+                field->setProperty(PLAIN_TOOLTIP, QVariant());
+                checkedFields << field;
+            }
         ui->retranslateUi(this);
         fontSettingsModel->onLanguageChanged();
         langCodesModel->onLanguageChanged();
         for (const auto& hook : m_retranslateHooks)
             hook();  // re-translate the hand-built BDMV->ISO tab and dual-layer groupbox
+        if (checkedFields.contains(ui->memoChapters))
+            checkCustomChapters();
+        if (checkedFields.contains(ui->cutStartTimeEdit))
+            checkCut();
+        // the title of an examination that runs, in the new language
+        updateWindowTitle();
     }
     QWidget::changeEvent(event);
 }
@@ -9622,11 +10835,17 @@ void TsMuxerWindow::saveChapterFileByDialog()
 // Matroska output that wants to keep the names should be given --chapters-file instead.
 bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
 {
+    // ** A FILE WITHOUT CHAPTER TIMES IS REFUSED. ** A film, a picture or subtitles dropped here filled the list with
+    // their text, and a film was read whole for it. A chapter file is text and small.
+    constexpr qint64 MAX_CHAPTER_FILE = 2 * 1024 * 1024;
     QFile f(fileName);
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text) || f.size() > MAX_CHAPTER_FILE)
         return false;
-    const QString text = QString::fromUtf8(f.readAll());
+    QString text = QString::fromUtf8(f.readAll());
     f.close();
+    while (text.endsWith(QChar(u'\0'))) text.chop(1);
+    if (text.contains(QChar(u'\0')))
+        return false;
 
     QStringList times;
     if (text.contains(QLatin1String("<ChapterTimeStart")))
@@ -9683,11 +10902,119 @@ bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
     }
     else
     {
+        // Lines that only subtitle files have: SubRip's times, a line of text in ASS, a picture in VobSub
+        const QRegularExpression subtitle(QStringLiteral(
+            "^(?:\\d+:[\\d:]+,\\d+\\s*-+>|Dialogue:\\s*(?:Marked=)?\\d+,\\d+:\\d+:\\d|timestamp:\\s*\\d+:\\d)"));
+        const QRegularExpression fromTo(QStringLiteral("^\\d+:[\\d:.]+\\s*-+>"));
+        const QRegularExpression number(QStringLiteral("^\\d+$"));
+        const bool webVtt = text.trimmed().startsWith(QLatin1String("WEBVTT"));
+        bool numbered = false;  // the line before is a whole number
+        const QRegularExpression timeFirst(
+            QStringLiteral("^(\\d+(?::\\d+)+(?:\\.\\d+|,\\d{3}|,\\d+(?=$))?)"
+                           "(?:[^\\w\\s]*\\s.*|[^\\w\\s]*|[-\\x{2013}]+>?\\d+:\\d.*)$"));
+        const QRegularExpression secondTime(QStringLiteral("\\d:\\d"));
+        const QRegularExpression range(QStringLiteral("^\\s*[-\\x{2013}]+>?\\s*\\d+(?::\\d+)+"));
+        const QRegularExpression secondsComma(QStringLiteral("^\\d+,\\d+$"));
+        const QRegularExpression clockTime(QStringLiteral("\\d:\\d"));
+        const QRegularExpression onlyTime(QStringLiteral("^\\d\\P{L}*$"));
+        const QRegularExpression otherTime(QStringLiteral("^\\d+[.,]\\d"));
+        const QRegularExpression otherSign(QStringLiteral("[^\\d\\s:;.,/\\x{2013}-]"));
+        const QRegularExpression digitName(
+            QStringLiteral("^\\d+\\s*[.\\x{2013}-](?:\\s+\\d+)?$|^(?:\\d+\\s+)?[1-9]\\d*[/\\x{2013}-][1-9]\\d*$|"
+                           "^[1-9](?:[/\\x{2013}-][1-9]){2,}$|"
+                           "^(?=\\d{3}|.*[/\\x{2013}-](?:\\d{4}|\\d{3}[/\\x{2013}-]|[6-9]\\d(?!\\d)))"
+                           "[1-9]\\d*(?:[/\\x{2013}-]\\d+){2,}$|"
+                           "^\\d+(?:,\\s+\\d+)+$|^\\d{1,3}(?:\\s\\d{3})+$"));
+        const QRegularExpression thousands(QStringLiteral("^[1-9]\\d{0,2}(?:,\\d{3})+$"));
+        const QRegularExpression zeroSpace(QStringLiteral("^0+\\s+\\d"));
+        const QRegularExpression zeroFirst(QStringLiteral("^0+(?![\\w]|[.,:;]\\d)"));
+        const QRegularExpression zeroTime(QStringLiteral("^0+(?:$|(?:(?::0+)+(?:[.,]0+)?|[.,]0+)(?![\\w:;]|[.,]\\d))"));
+        const QRegularExpression commaTime(QStringLiteral("^\\d+(?::\\d+)+,\\d"));
+        const QRegularExpression millisComma(QStringLiteral("^\\d+,\\d{3}"));
+        const QRegularExpression fraction(QStringLiteral("^[.,]\\d+$"));
+        const QRegularExpression mistyped(QStringLiteral("^\\d+\\s*[:;]\\s*\\d\\d(?!\\d)"));
+        const QRegularExpression semicolon(QStringLiteral("^\\d+(?:[:;]\\d+)+"));
+        const QRegularExpression milliseconds(QStringLiteral("^\\d+\\.\\d{3}"));
+        const QRegularExpression chapterKey(QStringLiteral("^\\s*CHAPTER\\d+\\s*="),
+                                            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression zero(QStringLiteral("^[0:.]+$"));
+        int textLines = 0;
         QList<QString> lines;
         splitLines(text, lines);
+        // A line without a time is a name or a remark. One of digits and marks alone is a time, a mistyped one too, for
+        // the user to see. One that begins with a fraction ("1.5 Intro") is a time in seconds with its name, but where
+        // the times have colons and the names are on lines of their own it is a name ("9.5 Weeks"), if the fraction is
+        // no milliseconds ("30.500 Intro"). Beside such times "100%", "1. 1984", "50/50", "9-11-2001" and,
+        // where the times have no comma, "1,000" are names too, but not "1-15-30", which can be a time.
+        // "0, Intro" is the chapter at 0 with its name, but a name ("0. Prologue") where a line has the time 0.
+        // Where lines with a time alone, from 0 on and rising, and lines with a name take turns, a time in a name
+        // ("Intro (2:15)") is part of the name. But where the times from the first one alone on, with one in a name
+        // among them, all rise, or that of a name is later than all the times alone, it can be a chapter, and stays.
+        const QRegularExpression letter(QStringLiteral("\\p{L}"));
+        const QRegularExpression letterFirst(QStringLiteral("^(?:\\d+[.)]\\s+)?\\p{L}"));
+        const QRegularExpression anyTime(QStringLiteral("\\d+(?::\\d+)+(?:[.,]\\d+)?"));
+        const QRegularExpression inTurns(QStringLiteral("^n?(?:tn)+t?$"));
+        QString turns;
+        double lastTime = -1, lastOwn = -1, latestInName = -1;
+        bool rising = true, ownRising = true, timeInName = false;
+        bool ownLines = false, beside = false, commas = false, atZero = false;
+        for (QString l : lines)
+        {
+            const bool ofKey = chapterKey.match(l).hasMatch();
+            l = l.replace(QChar(u'\u00a0'), QLatin1Char(' ')).remove(chapterKey).trimmed();
+            const bool hasLetter = letter.match(l).hasMatch();
+            const bool ownTime = timeFirst.match(l).hasMatch() && !hasLetter;
+            if (timeFirst.match(l).hasMatch())
+                (hasLetter ? beside : ownLines) = true;
+            if (!l.isEmpty())
+                turns += QLatin1Char(ofKey || !(ownTime || hasLetter) ? 'x' : ownTime ? 't' : 'n');
+            if (const QRegularExpressionMatch m = anyTime.match(l); m.hasMatch())
+            {
+                double time = 0;
+                for (const QString& part :
+                     m.captured().replace(QLatin1Char(','), QLatin1Char('.')).split(QLatin1Char(':')))
+                    time = time * 60 + part.toDouble();
+                if (ownTime || lastOwn >= 0)
+                {
+                    rising = rising && time > lastTime;
+                    lastTime = time;
+                }
+                if (ownTime)
+                {
+                    ownRising = ownRising && (lastOwn < 0 ? time == 0 : time > lastOwn);
+                    lastOwn = time;
+                }
+                else
+                {
+                    latestInName = (std::max)(latestInName, time);
+                    timeInName = timeInName || lastOwn >= 0;
+                }
+            }
+            atZero = atZero || zeroTime.match(l).hasMatch();
+            commas = commas || commaTime.match(l).hasMatch() ||
+                     (secondsComma.match(l).hasMatch() && !thousands.match(l).hasMatch());
+        }
+        const bool clock = ownLines || beside;
+        ownLines = ownLines && !beside;
+        const bool eachNamed = ownLines && !(rising && timeInName) && ownRising && latestInName <= lastOwn &&
+                               inTurns.match(turns).hasMatch();
+        const auto isText = [&](const QString& l)
+        {
+            if (eachNamed && letterFirst.match(l).hasMatch())
+                return true;
+            if (clockTime.match(l).hasMatch() || number.match(l).hasMatch() || mistyped.match(l).hasMatch() ||
+                milliseconds.match(l).hasMatch() || zeroSpace.match(l).hasMatch() ||
+                (!atZero && zeroFirst.match(l).hasMatch()) || (commas && millisComma.match(l).hasMatch()))
+                return false;
+            if (onlyTime.match(l).hasMatch())
+                return otherSign.match(l).hasMatch() ||
+                       (clock && (digitName.match(l).hasMatch() || (!commas && secondsComma.match(l).hasMatch())));
+            return ownLines || !otherTime.match(l).hasMatch();
+        };
         for (QString line : lines)
         {
-            line = line.trimmed();
+            line = line.replace(QChar(u'\u00a0'), QLatin1Char(' ')).trimmed();
+            const bool ofKey = chapterKey.match(line).hasMatch();  // the value of CHAPTERnn=: no name of digits
             if (line.isEmpty())
                 continue;
             if (line.startsWith(QLatin1String("CHAPTER"), Qt::CaseInsensitive))
@@ -9698,20 +11025,81 @@ bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
                 if (QtCompat::strLeft(line, eq).trimmed().endsWith(QLatin1String("NAME"), Qt::CaseInsensitive))
                     continue;
                 line = QtCompat::strMid(line, eq + 1).trimmed();
+                if (line.isEmpty())
+                    continue;
             }
-            if (!line.isEmpty())
-                times << line;
+            if (subtitle.match(line).hasMatch())
+                return false;
+            // The number above the times of a cue: subtitles, but a WebVTT file can hold chapters
+            if (numbered && fromTo.match(line).hasMatch())
+            {
+                if (!webVtt)
+                    return false;
+                times.removeLast();
+            }
+            numbered = number.match(line).hasMatch();
+            // A name or a remark on a line of its own counted as a time of 0, and the chapter at 0 was dropped as its
+            // double
+            if (isText(line) && (!ofKey || letter.match(line).hasMatch()))
+            {
+                ++textLines;
+                continue;
+            }
+            // "0:45 Titles" counted as 0 as well, and was gone beside "0:00 Intro". The time is taken without the name.
+            // A line with more times than the two of a range is left as it is, for the user to see: it may be the whole
+            // list. A semicolon typed for a colon ("0;45", "00:05;00") would part the time into two chapters here. It
+            // is read as the colon, but where it stands between whole times ("0:00;0:45"), before a name ("5:00;24
+            // Hours") or behind a number of the line ("1;5:00 Act"), and not where that would be no time
+            // ("0:00;30;1:00").
+            if (const QRegularExpressionMatch m = semicolon.match(line);
+                clock && m.hasMatch() && m.captured().contains(QLatin1Char(';')) &&
+                m.captured().count(QLatin1Char(';')) + m.captured().count(QLatin1Char(':')) <= 2)
+            {
+                const QStringList parts = m.captured().split(QLatin1Char(';'));
+                const QString rest = QtCompat::strMid(line, m.capturedLength());
+                const auto isClock = [&](const QString& p) { return clockTime.match(p).hasMatch(); };
+                if (rest.isEmpty() || fraction.match(rest).hasMatch()
+                        ? !std::all_of(parts.begin(), parts.end(), isClock)
+                        : std::none_of(parts.begin(), parts.end(), isClock))
+                    line = m.captured().replace(QLatin1Char(';'), QLatin1Char(':')) + rest;
+            }
+            if (secondsComma.match(line).hasMatch())
+                line.replace(QLatin1Char(','), QLatin1Char('.'));
+            else if (const QRegularExpressionMatch m = timeFirst.match(line); m.hasMatch())
+            {
+                const QString time = m.captured(1).replace(QLatin1Char(','), QLatin1Char('.'));
+                const QString rest = QtCompat::strMid(line, m.capturedLength(1)).remove(range);
+                if (isChapterTime(time) && !secondTime.match(rest).hasMatch())
+                    line = time;
+            }
+            times << line;
+        }
+        // a text with a time here and there, but not the chapters of a long description, which begin at 0
+        static constexpr int LINES_FOR_EACH = 10;
+        if (textLines > LINES_FOR_EACH * times.size() && (times.size() < 3 || !zero.match(times.first()).hasMatch()))
+            return false;
+        // the whole list on one line, as --custom-chapters takes it: the cut behind the first fraction left one time
+        if (times.size() == 1)
+        {
+            const QStringList parts = times.first().split(QLatin1Char(';'), Qt::SkipEmptyParts);
+            if (parts.size() > 1 &&
+                std::all_of(parts.begin(), parts.end(), [](const QString& p) { return isChapterTime(p.trimmed()); }))
+            {
+                times.clear();
+                for (const QString& part : parts) times << part.trimmed();
+            }
         }
     }
     if (times.isEmpty())
         return false;
 
     // A nine digit fraction, which Matroska XML uses, is cut to milliseconds: that is what this box
-    // and the meta line both carry.
+    // and the meta line both carry. A semicolon in front of it stays with all that follows, for the user to see: the
+    // cut left two chapters that look right of "1;36:26.500 Act".
     for (QString& t : times)
     {
         const int dot = t.indexOf(QLatin1Char('.'));
-        if (dot > 0 && t.size() > dot + 4)
+        if (dot > 0 && t.size() > dot + 4 && !QtCompat::strLeft(t, dot).contains(QLatin1Char(';')))
             t = QtCompat::strLeft(t, dot + 4);
     }
 
@@ -9730,14 +11118,16 @@ bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
     };
     std::stable_sort(times.begin(), times.end(),
                      [&](const QString& a, const QString& b) { return seconds(a) < seconds(b); });
-    times.erase(std::unique(times.begin(), times.end(),
-                            [&](const QString& a, const QString& b) { return qAbs(seconds(a) - seconds(b)) < 0.0005; }),
-                times.end());
+    // A line that is no time stays, for the user to see: it counted as 0 and went as the double of the chapter at 0.
+    const auto same = [&](const QString& a, const QString& b)
+    { return isChapterTime(a) && isChapterTime(b) && qAbs(seconds(a) - seconds(b)) < 0.0005; };
+    times.erase(std::unique(times.begin(), times.end(), same), times.end());
 
     ui->radioButtonCustomChapters->setChecked(true);
     ui->memoChapters->setPlainText(times.join(QLatin1Char('\n')) + QLatin1Char('\n'));
     m_customChaptersUserOverride = true;
     onChapterParamsChanged();
+    checkCustomChapters();
     return true;
 }
 
@@ -9796,9 +11186,15 @@ void TsMuxerWindow::dropEvent(QDropEvent* event)
     }
 
     if (w && w == ui->btnAppend && w->isEnabled())
+    {
+        takeInputDir(addFileList);
         appendFile();
+    }
     else if (ui->addBtn->isEnabled())
+    {
+        takeInputDir(addFileList);
         addFile();
+    }
 }
 
 void TsMuxerWindow::dragMoveEvent(QDragMoveEvent* event)
@@ -9909,7 +11305,7 @@ void TsMuxerWindow::updateMaxOffsets()
 
 bool TsMuxerWindow::eventFilter(QObject* obj, QEvent* event)
 {
-    if (obj == ui->label_Donate && event->type() == QEvent::MouseButtonPress)
+    if (obj == ui->label_Project && event->type() == QEvent::MouseButtonPress)
     {
         QDesktopServices::openUrl(QUrl("https://github.com/teaching-droid/tsMuxer"));
         return true;
@@ -9950,7 +11346,7 @@ void TsMuxerWindow::at_sectionCheckstateChanged(Qt::CheckState state)
 
 void TsMuxerWindow::writeSettings()
 {
-    if (disableUpdatesCnt > 0)
+    if (disableUpdatesCnt > 0 || !settings)
         return;
 
     disableUpdatesCnt++;
@@ -9984,6 +11380,8 @@ void TsMuxerWindow::writeSettings()
     {
         settings->setValue("windowSize", size());
         settings->setValue("windowPos", pos());
+        settings->setValue("windowGeometry", saveGeometry());
+        settings->setValue("windowGeometryFor", QRect(pos(), size()));  // the two older values it was written with
     }
 
     settings->setValue("addSEIMethod", ui->comboBoxSEI->currentIndex());
@@ -10135,8 +11533,21 @@ bool TsMuxerWindow::readGeneralSettings(const QString& prefix)
 {
     settings->beginGroup(prefix);
 
+    // ** THE WINDOW COMES BACK WHERE IT WAS. ** The position kept was that of the window's frame, and it was given back
+    // before the window had a frame, so the window came back one frame border further to the right at every start. The
+    // window's geometry is kept as the system gives it back now (windowGeometry, a maximized window too). windowSize
+    // and windowPos are still written for older versions, and read when windowGeometry is not there or is refused, and
+    // when an older version that keeps only them has moved the window since: they then differ from the two values
+    // written with windowGeometry (windowGeometryFor), and the window opens where the last session left it: by these
+    // two values, so one frame border to the right once, and not maximized when the older version did not keep it so.
+    const QByteArray geometry = settings->value("windowGeometry").toByteArray();
+    const QRect geometryFor = settings->value("windowGeometryFor").toRect();
+    const bool movedSince = settings->value("windowPos").toPoint() != geometryFor.topLeft() ||
+                            settings->value("windowSize").toSize() != geometryFor.size();
+    const bool geometryRestored = !geometry.isEmpty() && !movedSince && restoreGeometry(geometry);
+
     auto size = settings->value("windowSize");
-    if (size.isValid() && size.canConvert<QSize>())
+    if (!geometryRestored && size.isValid() && size.canConvert<QSize>())
     {
         resize(size.toSize());
     }
@@ -10146,7 +11557,7 @@ bool TsMuxerWindow::readGeneralSettings(const QString& prefix)
     // position saved on a monitor that is no longer attached puts the window somewhere nobody can
     // reach it. So it is only used if some screen still contains it.
     auto storedPos = settings->value("windowPos");
-    if (storedPos.isValid() && storedPos.canConvert<QPoint>())
+    if (!geometryRestored && storedPos.isValid() && storedPos.canConvert<QPoint>())
     {
         const QPoint p = storedPos.toPoint();
         bool onAScreen = false;
@@ -10283,7 +11694,12 @@ void TsMuxerWindow::processAddFileList(OnCodecListReadyFn onCodecListReady, Post
                 return;
             }
     }
+    // ** EVERY EXAMINATION STARTS WITHOUT AN ANGLE. ** The angle chosen with a disc's title was set back only when that
+    // title had been added: a title whose examination was refused, failed or was stopped left it, and the next file
+    // was listed as "angle 2", with ", angle=2" on its meta line and in its output name.
     m_pendingDvdTitle = 0;
+    m_pendingAngle = 1;
+    m_pendingAngleClips.clear();
     // A disc folder, drive or image gave "Unsupported format": its titles are listed now and one is chosen, whose
     // playlist or DVD title is then added as any source is (onDiscTitlesReceived). A disc is added, not joined.
     if (isDiscSource(newFileName))
@@ -10318,6 +11734,7 @@ void TsMuxerWindow::processAddFileList(OnCodecListReadyFn onCodecListReady, Post
     connect(this, postActionSignal, this, postActionFn);
     runInMuxMode = false;
     m_runOutput.clear();
+    m_joinTarget = postActionFn == &TsMuxerWindow::appendFile ? ui->inputFilesLV->currentItem() : nullptr;
     setProbeBusy(true);
     tsMuxerExecute(QStringList() << newFileName);
 }
@@ -10325,7 +11742,7 @@ void TsMuxerWindow::processAddFileList(OnCodecListReadyFn onCodecListReady, Post
 template <typename F>
 void TsMuxerWindow::showAddFilesDialog(QString&& windowTitle, F&& windowOkFn)
 {
-    if (m_fileDialogOpen)
+    if (m_fileDialogOpen || proc.state() != QProcess::NotRunning)  // one run at a time (setProbeBusy)
         return;
 
     auto* dialog = new QFileDialog(this, windowTitle, getExistingDialogDir(lastInputDir), fileDialogFilter());

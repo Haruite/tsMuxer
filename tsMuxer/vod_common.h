@@ -1,4 +1,4 @@
-// Changed by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
+// Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #ifndef VOD_COMMON_H_
 #define VOD_COMMON_H_
@@ -27,17 +27,34 @@ static constexpr size_t MAX_KEPT = 40;
 extern bool keep;
 // set while a file is only looked at for what it is: the warnings of the look are not those of the job
 extern bool silent;
+// More than 0 while a second look at a source reads (Mute). What is said meanwhile is not said, and on this thread
+// only: the second look reads on the thread of the reader it looks ahead for, while that reader waits for it, so every
+// warning of that reader, before and after the look, is said, and once
+inline thread_local int muted = 0;
+struct Mute
+{
+    Mute() { ++muted; }
+    ~Mute() { --muted; }
+    Mute(const Mute&) = delete;
+    Mute& operator=(const Mute&) = delete;
+};
+// Whether a line said now is not shown: one that is given once a file is not used up by it
+[[nodiscard]] inline bool quiet() { return silent || muted > 0; }
 void note(const std::string& line);
 [[nodiscard]] size_t count();
 [[nodiscard]] std::vector<std::string> kept();
 }  // namespace traceWarnings
 // With --report every line goes to the report as well, the ones not shown included (diagnosticReport.h). A file read
 // under a second name is named by its own name (nameAlias.h, nameAlias::shown).
+// ** A LINE IS WRITTEN IN ONE PIECE. ** Errors and warnings go to the error output, the other lines to the standard
+// output. A line was written as its text and then its line end, two writes, so where the two outputs reach one file
+// through pipes of their own, a line of the other output could come between them: the warning lost its line end and
+// the next line followed on the same line. Each line is now written in one piece.
 #define LTRACE(level, errIndex, msg)                                                      \
     do                                                                                    \
     {                                                                                     \
         const bool ltraceShown_ = ((errIndex) & 2) != 0 && (level) <= LT_INFO;            \
-        if (diagReport::active || ltraceShown_)                                           \
+        if (traceWarnings::muted == 0 && (diagReport::active || ltraceShown_))            \
         {                                                                                 \
             std::ostringstream ltrace_;                                                   \
             ltrace_ << msg;                                                               \
@@ -48,7 +65,8 @@ void note(const std::string& line);
                 diagReport::trace((level), (errIndex), ltraceText_);                      \
             else                                                                          \
             {                                                                             \
-                ((level) <= LT_WARN ? std::cerr : std::cout) << ltraceText_ << std::endl; \
+                std::ostream& ltraceStream_ = (level) <= LT_WARN ? std::cerr : std::cout; \
+                ltraceStream_ << ltraceText_ + '\n' << std::flush;                        \
                 sLastMsg = true;                                                          \
             }                                                                             \
         }                                                                                 \
@@ -62,9 +80,10 @@ class Process
 
 #endif
 
-#define FFMAX(a, b) ((a) > (b) ? (a) : (b))
-#define FFMIN(a, b) ((a) > (b) ? (b) : (a))
-#define bswap_32(x) my_ntohl(x)
+// The larger and the smaller of two values. On equal values (and when the comparison is false for any other reason)
+// largerOf gives b and smallerOf gives a. Both operands are compared and returned with the usual conversions of ?:.
+#define largerOf(a, b) (((a) > (b)) ? (a) : (b))
+#define smallerOf(a, b) (((a) > (b)) ? (b) : (a))
 
 static constexpr unsigned DETECT_STREAM_BUFFER_SIZE = 1024 * 1024 * 64;
 static constexpr unsigned TS_PID_NULL = 8191;
@@ -87,10 +106,13 @@ constexpr unsigned PCR_FREQUENCY = 90000;
 static constexpr int64_t INTERNAL_PTS_FREQ = 196 * 27000000ll;
 static constexpr int64_t INT_FREQ_TO_TS_FREQ = INTERNAL_PTS_FREQ / PCR_FREQUENCY;
 static constexpr int64_t INTERNAL_PTS_PER_MS = INTERNAL_PTS_FREQ / 1000;
+// The latest time a subtitle may end, in ms. The internal clock holds INT64_MAX / INTERNAL_PTS_FREQ seconds, about
+// 484 136 hours, and a later time runs over it; 1000 hours of that are left for a timeshift= of the track.
+static constexpr int64_t LATEST_SUBTITLE_MS = (INT64_MAX / INTERNAL_PTS_FREQ - 1000 * 3600) * 1000;
 
 // "this packet has no timestamp". It was private to the Matroska reader; it is here because a
 // filter downstream now has to be able to tell an absent timestamp from a real one.
-static constexpr int64_t AV_NOPTS_VALUE_INTERNAL = 0x8000000000000000LL;
+static constexpr int64_t TIME_UNSET = 0x8000000000000000LL;
 
 static constexpr uint32_t GOP_BUFFER_SIZE = 2 * 1024 * 1024;  // 512*1024;
 
@@ -144,14 +166,6 @@ constexpr int64_t BD25_CAPACITY = 25025314816LL;    // BD-R  SL  (single layer, 
 constexpr int64_t BD50_CAPACITY = 50050629632LL;    // BD-R  DL  (dual layer,    "50 GB")
 constexpr int64_t BD100_CAPACITY = 100103356416LL;  // BD-R XL  (triple layer,  "100 GB")
 constexpr int64_t BD128_CAPACITY = 128001769472LL;  // BD-R XL  (quad layer,    "128 GB")
-
-uint16_t AV_RB16(const uint8_t* buffer);
-uint32_t AV_RB24(const uint8_t* buffer);
-uint32_t AV_RB32(uint8_t* buffer);
-void AV_WB16(uint8_t* buffer, uint16_t value);
-void AV_WB24(uint8_t* buffer, uint32_t value);
-void AV_WB32(uint8_t* buffer, uint32_t value);
-void AV_WB64(uint8_t* buffer, uint64_t value);
 
 std::string floatToTime(double time, char msSeparator = '.');
 double timeToFloat(const std::string& chapterStr);
@@ -227,6 +241,24 @@ constexpr int DEFAULT_GUARD_AFTER_MB = 288;
 // save-srt writes its file under a temporary name beside the name asked for, and the file takes that name only when the
 // job has succeeded. A job that failed after its first subtitle had written over a file of that name.
 std::string saveSrtTempName(const std::string& name);
+// The file save-srt writes: the name given, or the file its symbolic link points to
+std::string saveSrtWrittenName(const std::string& name);
+// The same, worked out now and kept for the rest of the run: called where the lock of the file is taken. The
+// temporary name, the written name and the end of the file then all go by this one place, whatever becomes of a
+// link in between. The one look at the link also says whether it is a link that is not written through (refused,
+// with why as saveSrtLinkRefused gives it): the place is then not kept, and the job ends.
+std::string saveSrtFixPlace(const std::string& name, bool& refused, std::string& why);
+// Whether name is a symbolic link that is not written through: the system does not follow it (why gets the system's
+// reason), or does not follow it to the place its text names (why stays empty), or follows it to something that is
+// no file: a device, a pipe, a socket or a folder (why begins with "no file: " and says which), or it could not be
+// asked where the link leads (why begins with "not asked: "). The job that writes such a name ends before it writes
+// anything, with the line below. The same for an output, the zip of a sample and a save-srt file.
+bool saveSrtLinkRefused(const std::string& name, std::string& why);
+// That line: what is "The output", "The zip" or "The save-srt file", shownName the link as the user gave it
+std::string saveSrtLinkRefusedLine(const std::string& what, const std::string& shownName, const std::string& why);
+// What a name is that is there and is no file: "a folder", "a pipe", "a socket", "a device"; empty for a file and for
+// a name that is not there. On Windows the system tells only a folder from a file, so only "a folder" comes there.
+std::string saveSrtNotAFile(const std::string& name);
 // Called where the job has succeeded, before the readers are closed
 void setSaveSrtJobSucceeded();
 bool saveSrtJobSucceeded();

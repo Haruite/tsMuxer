@@ -17,6 +17,11 @@
 // summary at the end says how each job ended.
 namespace batch
 {
+// The variable that tells a job of a batch which process runs it: the job stops when that one ends (main.cpp,
+// watchBatchParent)
+inline constexpr wchar_t BATCH_PARENT[] = L"TSMUXER_BATCH_PARENT";
+inline constexpr char BATCH_PARENT_NAME[] = "TSMUXER_BATCH_PARENT";
+
 // One line of a job list as the arguments it holds: split at spaces and tabs, a part in double quotes kept whole,
 // the quotes taken off. An empty line, and a line that begins with #, give none.
 std::vector<std::string> splitJobLine(const std::string& line);
@@ -33,9 +38,9 @@ std::string programFile();
 // it prints is not shown, and it opens no window. Returns 0 when it ended (exitCode is what it ended with), 1 when
 // it could not be started, 2 when it was ended here because it ran longer than the limit. With `stoppable`, a stop
 // request (stopSignal) ends it too, within a fifth of a second, and 3 is returned: the caller watches the stop
-// (setStopWatched) while it runs.
+// (setStopWatched) while it runs. What it prints on its error output goes to the file errorOutput, if one is named.
 int runHelper(const std::string& program, const std::vector<std::string>& args, int seconds, int& exitCode,
-              bool stoppable = false);
+              bool stoppable = false, const std::string& errorOutput = {});
 }  // namespace batch
 
 #endif

@@ -8,19 +8,13 @@
 #include <cstring>
 #include <regex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
 #define strcasecmp stricmp
 #endif
 char* strnstr(const char* s1, const char* s2, size_t len);
-
-uint64_t my_ntohll(const uint64_t& original);
-uint64_t my_htonll(const uint64_t& original);
-uint32_t my_ntohl(uint32_t val);
-uint16_t my_ntohs(uint16_t val);
-#define my_htonl(val) my_ntohl(val)
-#define my_htons(val) my_ntohs(val)
 
 int64_t strToInt64(const char*);
 uint64_t strToInt64u(const char*);
@@ -195,6 +189,18 @@ std::vector<wchar_t> toWide(const char*, int sz = -1);
 std::vector<wchar_t> toWide(const std::string&);
 std::string windowsPath(const std::string&);
 std::string toUtf8(const wchar_t*);
+// A UTF-8 name in UTF-16, without a closing zero
+std::wstring wideName(const std::string& utf8);
+// Whether two names are one file name to Windows: capitals and small letters of any script count as the same
+bool sameFileName(const std::wstring& a, const std::wstring& b);
 #endif
+
+// The system's words for an error, in UTF-8. On Windows the library gives them in the system's own code page where
+// the English texts are not there: they are asked of the system in UTF-16 and turned. Used where a refused link and a
+// save-srt file that could not take its name say the reason; other lines still take the library's text.
+std::string systemErrorText(const std::error_code& ec);
+
+// A UTF-8 path as std::filesystem is given it: on Windows a long one in the form of windowsPath, else as it is
+std::u8string filesystemName(const std::string& utf8Path);
 
 #endif  //_T_TYPES_H_

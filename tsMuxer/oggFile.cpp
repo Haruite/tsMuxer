@@ -3,6 +3,8 @@
 #include "oggFile.h"
 
 #include <fs/discImage.h>
+#include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -10,7 +12,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -61,7 +62,7 @@ uint32_t le32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_
 class PageReader
 {
    public:
-    explicit PageReader(std::ifstream& file) : m_file(file) {}
+    explicit PageReader(const File& file) : m_file(file) {}
     // n bytes from the current position on, or false at the end of the file
     bool need(const size_t n)
     {
@@ -73,18 +74,20 @@ class PageReader
         m_pos = 0;
         const size_t want = (std::max)(n, static_cast<size_t>(1 << 20));
         m_buf.resize(want);
-        while (m_len < n && m_file)
+        // (in small blocks: Windows refuses one with a bad spot whole)
+        constexpr size_t BLOCK = 4 * 1024;
+        while (m_len < want && !m_ended)
         {
-            m_file.read(reinterpret_cast<char*>(m_buf.data() + m_len), static_cast<std::streamsize>(want - m_len));
-            m_len += static_cast<size_t>(m_file.gcount());
-            if (m_file.gcount() == 0)
-                break;
+            const int got = m_file.read(m_buf.data() + m_len, static_cast<uint32_t>((std::min)(want - m_len, BLOCK)));
+            m_len += static_cast<size_t>((std::max)(got, 0));
+            m_ended = got <= 0 || m_file.readFailed();
         }
         return m_len - m_pos >= n;
     }
     const uint8_t* at() const { return m_buf.data() + m_pos; }
     void skip(const size_t n) { m_pos += n; }
     int64_t offset() const { return m_offset + static_cast<int64_t>(m_pos); }
+    int64_t bytesRead() const { return m_offset + static_cast<int64_t>(m_len); }
     // Another page begins after the current position, in the data read; after a need() that failed that is all the
     // rest of the file
     bool pageAfter() const
@@ -96,7 +99,8 @@ class PageReader
     }
 
    private:
-    std::ifstream& m_file;
+    const File& m_file;
+    bool m_ended = false;
     std::vector<uint8_t> m_buf;
     size_t m_pos = 0;
     size_t m_len = 0;
@@ -140,6 +144,7 @@ struct Stream
     int channels = 0;
     int mappingFamily = 0;
     int64_t filledSamples = 0;  // the samples of lost pages filled with empty frames
+    int64_t unfilledHoles = 0;  // holes longer than what the file may still fill (MAX_FILLED_SAMPLES)
     int rate = 48000;
     // Vorbis
     std::unique_ptr<VorbisStreamReader> vorbis;
@@ -285,10 +290,15 @@ void addPacket(Stream& s, std::vector<uint8_t>&& packet)
     s.lengths.push_back(length);
 }
 
+// The most sound the empty frames below fill in one file, over all its holes: 24 hours of Opus (48 kHz), about 250 MB
+// in memory at 20 ms a frame. A hole is a stretch of lost pages of a damaged file, seconds to minutes long.
+constexpr int64_t MAX_FILLED_SAMPLES = INT64_C(48000) * 3600 * 24;
+
 // The packets that ended on a page with a granule position are given their start: going on from the packets before,
 // or, at the first page and after lost packets, back from the position, which is the end of the last of them. The
 // last page may end the sound inside its last packet: the samples after its position are cut off (endTrim).
-void placePackets(Stream& s, const int64_t granule, const bool last)
+// fillLeft is what the file may still fill with empty frames.
+void placePackets(Stream& s, const int64_t granule, const bool last, int64_t& fillLeft)
 {
     if (s.kind != Kind::opus && s.kind != Kind::vorbis)
         return;
@@ -305,7 +315,14 @@ void placePackets(Stream& s, const int64_t granule, const bool last)
         // packets, so a hole closed up and everything after it came early by what was lost. For Opus of one or two
         // channels the hole is filled with frames of no bytes (RFC 6716 3.2.1, a frame of length 0), which a decoder
         // fills in by itself; the CELT fullband modes of 20 ms down to 2.5 ms (configurations 31 to 28).
-        if (s.pos != INT64_MIN && start > s.pos && s.kind == Kind::opus && s.mappingFamily == 0)
+        // ** A HOLE IS FILLED UP TO 24 HOURS IN A FILE. ** A page after a lost one could give any granule position,
+        // and the hole up to it was filled whatever its length: 2^36 samples ahead were 71 million empty frames, some
+        // GB in memory and on the output. Past what the file may still fill, a hole is now left as in a Vorbis track
+        // (the sound after it comes that much earlier), and said at the end.
+        const bool hole = s.pos != INT64_MIN && start > s.pos && s.kind == Kind::opus && s.mappingFamily == 0;
+        if (hole && start - s.pos > fillLeft)
+            ++s.unfilledHoles;
+        else if (hole)
         {
             int64_t gap = (start - s.pos + 60) / 120 * 120;
             std::vector<uint32_t> sizes;
@@ -324,7 +341,11 @@ void placePackets(Stream& s, const int64_t granule, const bool last)
             s.data.insert(s.data.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin(), bytes.end());
             s.sizes.insert(s.sizes.begin() + static_cast<std::ptrdiff_t>(s.timed), sizes.begin(), sizes.end());
             s.lengths.insert(s.lengths.begin() + static_cast<std::ptrdiff_t>(s.timed), lengths.begin(), lengths.end());
-            for (const int32_t n : lengths) s.filledSamples += n;
+            for (const int32_t n : lengths)
+            {
+                s.filledSamples += n;
+                fillLeft -= n;
+            }
             start = s.pos;  // the filler comes first, the packets after it at their time
         }
         s.pos = (std::max)(start, INT64_C(0));
@@ -376,9 +397,16 @@ bool prepareOggFile(const std::string& fileName)
     const std::filesystem::path path = sourcePath(name);
     std::error_code ec;
     const auto fileSize = static_cast<int64_t>(std::filesystem::file_size(path, ec));
-    std::ifstream file(path, std::ios::binary);
-    if (ec || !file)
+    File file;
+    if (ec || !file.open(name.c_str(), File::ofRead))
         return false;  // said by whatever opens it, as for any file that cannot be opened
+    // (a read the system refuses is noted by File, with the byte)
+    const auto readShort = [&](const int64_t got)
+    {
+        if (got < fileSize && !file.readFailed())
+            failedReads::note(name + ": the system gave " + std::to_string(got) + " bytes of " +
+                              std::to_string(fileSize));
+    };
     if (fileSize > MAX_OGG_BYTES)
         THROW(ERR_SOURCE, "The Ogg file " << name << " is " << fileSize / (1024 * 1024)
                                           << " MiB. tsMuxeR reads an Ogg file into memory, up to "
@@ -387,6 +415,7 @@ bool prepareOggFile(const std::string& fileName)
     std::vector<Stream> streams;
     PageReader in(file);
     int64_t damagedPages = 0, strayBytes = 0, missingPages = 0;
+    int64_t fillLeft = MAX_FILLED_SAMPLES;
     bool afterDamage = false;
     bool endsInsidePage = false;  // the bytes after a damaged page, up to the next page, are not counted again
     bool audioBegun = false;
@@ -522,12 +551,13 @@ bool prepareOggFile(const std::string& fileName)
             if (s->headers.size() >= s->headersWanted && completed > 0)
                 audioBegun = true;
             if (granule != -1 && s->headers.size() >= s->headersWanted && s->lengths.size() > s->timed)
-                placePackets(*s, granule, eos);
+                placePackets(*s, granule, eos, fillLeft);
         }
         if (eos)
             s->ended = true;
         in.skip(pageSize);
     }
+    readShort(in.bytesRead());
     // a file cut off: the packets of its last page with a position are placed, the rest go on from them
     for (Stream& s : streams)
         if ((s.kind == Kind::opus || s.kind == Kind::vorbis) && s.lengths.size() > s.timed && s.pos != INT64_MIN)
@@ -554,11 +584,14 @@ bool prepareOggFile(const std::string& fileName)
     if (damagedPages > 0 || strayBytes > 0 || missingPages > 0)
     {
         int64_t filled = 0;
-        bool closed = false;  // a hole of a track that could not be filled
+        bool closed = false;   // a hole of a track that could not be filled
+        int64_t unfilled = 0;  // holes of Opus longer than the file may fill
         for (const Stream& s : streams)
         {
             filled = (std::max)(filled, s.filledSamples);
             closed = closed || (s.track > 0 && (s.kind == Kind::vorbis || s.mappingFamily != 0));
+            if (s.track > 0)
+                unfilled += s.unfilledHoles;
         }
         std::ostringstream what;
         if (damagedPages > 0)
@@ -581,8 +614,15 @@ bool prepareOggFile(const std::string& fileName)
                                     std::string(" the sound after it comes that much earlier")
                               : std::string())
                    << ".");
+        if (unfilled > 0)
+            LTRACE(LT_WARN, 2,
+                   "Warning: the Ogg file "
+                       << name << " has " << unfilled << (unfilled == 1 ? " hole" : " holes")
+                       << " in its Opus sound longer than tsMuxeR fills with empty frames ("
+                       << MAX_FILLED_SAMPLES / 48000 / 3600
+                       << " hours in one file). There the sound after the hole comes that much earlier.");
     }
-    if (endsInsidePage)
+    if (endsInsidePage && in.bytesRead() >= fileSize)
         LTRACE(LT_WARN, 2,
                "Warning: the Ogg file " << name
                                         << " ends inside a page: it was cut off there, and the sound of that page is "

@@ -21,7 +21,7 @@ constexpr size_t SEED_UNITS = 32;
 
 bool isTrueHDMajorSync(const uint8_t* data, const size_t size)
 {
-    return size >= MLP_FULL_HEADER_LEN && memcmp(data + 4, "\xf8\x72\x6f\xba", 4) == 0;
+    return size >= TRUEHD_FULL_HEADER_SIZE && memcmp(data + 4, "\xf8\x72\x6f\xba", 4) == 0;
 }
 
 template <class Take>
@@ -29,7 +29,7 @@ bool readUnits(const std::string& name, const int pid, const bool opening, Take 
 {
     return discAudio::readPes(name, pid, opening, [&](int64_t pts, int id, discAudio::Bytes& unit)
     {
-        return id != 0x72 || unit.size() < 8 || MLPCodec::getFrameSize(unit.data()) != static_cast<int>(unit.size()) ||
+        return id != 0x72 || unit.size() < 8 || TrueHdHeader::unitLength(unit.data()) != static_cast<int>(unit.size()) ||
                take(pts, unit);
     });
 }
@@ -78,7 +78,7 @@ std::vector<Restart> restarts(const std::vector<uint8_t>& group)
 {
     if (group.size() < 32 || !isTrueHDMajorSync(group.data(), group.size()))
         return {};
-    const size_t size = MLPCodec::getFrameSize(group.data());
+    const size_t size = TrueHdHeader::unitLength(group.data());
     if (size > group.size())
         return {};
     const int n = group[20] >> 4;
@@ -88,7 +88,7 @@ std::vector<Restart> restarts(const std::vector<uint8_t>& group)
     {
         if (pos + 2 > size || !(group[pos] & 0x20))
             return {};
-        ends.push_back(MLPCodec::getFrameSize(group.data() + pos));
+        ends.push_back(TrueHdHeader::unitLength(group.data() + pos));
         pos += group[pos] & 0x80 ? 4 : 2;
     }
     std::vector<Restart> result;
@@ -125,10 +125,10 @@ std::vector<Restart> restarts(const std::vector<uint8_t>& group)
 }
 
 std::vector<uint8_t> sampleChecks(const std::string& ffmpeg, const std::vector<uint8_t>& group,
-                                  const Restart& r, const MLPCodec& codec)
+                                  const Restart& r, const TrueHdHeader& codec)
 {
-    const auto pcm = audioConvert::decodeTrueHD(ffmpeg, group, r.channels == codec.m_channels ? 0 : r.channels);
-    const size_t step = codec.m_samples * r.channels * 4;
+    const auto pcm = audioConvert::decodeTrueHD(ffmpeg, group, r.channels == codec.channels ? 0 : r.channels);
+    const size_t step = codec.samplesPerUnit * r.channels * 4;
     if (!step || pcm.size() % step)
         return {};
     std::vector<uint8_t> checks;
@@ -168,15 +168,15 @@ TrueHDRepair::TrueHDRepair(const int pid, const std::vector<std::string>& files,
 // original parity all agree. A short payload with missing samples cannot pass this test.
 bool TrueHDRepair::fixLength(uint8_t* data, const size_t size) const
 {
-    if (size < MLP_FULL_HEADER_LEN || size > 8190 || (size & 1) || isTrueHDMajorSync(data, size) ||
-        !m_codec.m_substreams)
+    if (size < TRUEHD_FULL_HEADER_SIZE || size > 8190 || (size & 1) || isTrueHDMajorSync(data, size) ||
+        !m_codec.substreamCount)
         return false;
     size_t pos = 4, end = 0;
-    for (int i = 0; i < m_codec.m_substreams; ++i)
+    for (int i = 0; i < m_codec.substreamCount; ++i)
     {
         if (pos + 2 > size || !(data[pos] & 0x40))
             return false;
-        const int next = MLPCodec::getFrameSize(data + pos);
+        const int next = TrueHdHeader::unitLength(data + pos);
         if (static_cast<size_t>(next) < end)
             return false;
         end = next;
@@ -187,7 +187,7 @@ bool TrueHDRepair::fixLength(uint8_t* data, const size_t size) const
     const uint8_t hi = data[0], lo = data[1];
     data[0] = static_cast<uint8_t>((hi & 0xf0) | (size >> 9));
     data[1] = static_cast<uint8_t>(size >> 1);
-    if (m_codec.isMinorSync(data, data + size))
+    if (m_codec.checkMinorSyncParity(data, data + size))
         return true;
     data[0] = hi;
     data[1] = lo;
@@ -210,7 +210,7 @@ bool TrueHDRepair::recover(MemoryBlock& out, const int missing)
             continue;
         int matches = 0, count = 0;
         Bytes restored;
-        MLPCodec codec = m_codec;
+        TrueHdHeader codec = m_codec;
         const bool ok = readUnits(other, m_pid, false, [&](const int64_t pts, Bytes& data)
         {
             if (pts < m_prev.pts)
@@ -229,9 +229,9 @@ bool TrueHDRepair::recover(MemoryBlock& out, const int missing)
             if (pts == clip.end && (pts >= copy.end || isTrueHDMajorSync(data.data(), data.size()) ||
                                     memcmp(data.data() + data.size() - 6, "\xd2\x34\xe0\x00", 4)))
                 return true;
-            if (count >= missing + 2 || pts > clip.end || data.size() < MLP_FULL_HEADER_LEN ||
-                !codec.decodeFrame(data.data(), data.data() + data.size()) ||
-                codec.m_samplerate != m_codec.m_samplerate || codec.m_channels != m_codec.m_channels)
+            if (count >= missing + 2 || pts > clip.end || data.size() < TRUEHD_FULL_HEADER_SIZE ||
+                !codec.checkUnit(data.data(), data.data() + data.size()) ||
+                codec.sampleRate != m_codec.sampleRate || codec.channels != m_codec.channels)
                 return false;
             restored.insert(restored.end(), data.begin(), data.end());
             ++count;
@@ -253,7 +253,7 @@ bool TrueHDRepair::recover(MemoryBlock& out, const int missing)
 // usable only after verifying the channel assignments, substreams and decoded peak.
 bool TrueHDRepair::findQuietOpening(const std::string& ffmpeg)
 {
-    if (ffmpeg.empty() || m_seed.size() < MLP_FULL_HEADER_LEN)
+    if (ffmpeg.empty() || m_seed.size() < TRUEHD_FULL_HEADER_SIZE)
         return false;
     int tried = 0;
     for (const auto& copy : m_copies.find(m_clips[m_clip], StreamType::AUDIO_TRUE_HD))
@@ -270,7 +270,7 @@ bool TrueHDRepair::findQuietOpening(const std::string& ffmpeg)
             if (candidate.empty())
             {
                 if (!isTrueHDMajorSync(data.data(), data.size()) || memcmp(data.data() + 8, m_seed.data() + 8, 4) ||
-                    (data[20] >> 4) != m_codec.m_substreams)
+                    (data[20] >> 4) != m_codec.substreamCount)
                     return false;
             }
             else if (pts != previous + STEP)
@@ -281,7 +281,7 @@ bool TrueHDRepair::findQuietOpening(const std::string& ffmpeg)
             return offsets.size() <= SEED_UNITS;
         });
         if (offsets.size() == SEED_UNITS + 1 &&
-            audioConvert::quietTrueHD(ffmpeg, candidate, m_codec.m_samplerate, m_codec.m_channels, SEED_UNITS))
+            audioConvert::quietTrueHD(ffmpeg, candidate, m_codec.sampleRate, m_codec.channels, SEED_UNITS))
         {
             m_seed.swap(candidate);
             m_offsets.swap(offsets);
@@ -298,8 +298,8 @@ bool TrueHDRepair::prepareSilence()
     m_seedReady = true;
     m_ffmpeg = dvLayer::ffmpegToUse(m_ffmpeg);
     const auto& ffmpeg = m_ffmpeg;
-    const int rate = m_codec.m_samplerate;
-    const int channels = m_codec.m_channels;
+    const int rate = m_codec.sampleRate;
+    const int channels = m_codec.channels;
     if ((!m_seed.empty() &&
          audioConvert::quietTrueHD(ffmpeg, m_seed, rate, channels, static_cast<int>(m_offsets.size() - 1))) ||
         (channels > 6 && findQuietOpening(ffmpeg)))
@@ -312,16 +312,16 @@ bool TrueHDRepair::prepareSilence()
     if (!audioConvert::quietTrueHD(ffmpeg, encoded, rate, channels, 16) ||
         !isTrueHDMajorSync(encoded.data(), encoded.size()))
         return false;
-    MLPCodec check;
-    if (!check.decodeFrame(encoded.data(), encoded.data() + encoded.size()) || check.m_channels != channels ||
-        check.m_samplerate != rate)
+    TrueHdHeader check;
+    if (!check.checkUnit(encoded.data(), encoded.data() + encoded.size()) || check.channels != channels ||
+        check.sampleRate != rate)
         return false;
     size_t p = 0;
     while (p + 4 <= encoded.size() && m_offsets.size() <= SEED_UNITS)
     {
         if (p && isTrueHDMajorSync(encoded.data() + p, encoded.size() - p))
             break;
-        const int size = MLPCodec::getFrameSize(encoded.data() + p);
+        const int size = TrueHdHeader::unitLength(encoded.data() + p);
         if (size < 8 || p + size > encoded.size())
             return false;
         p += size;
@@ -424,11 +424,11 @@ void TrueHDRepair::write(MemoryBlock& out, const size_t clip, const int64_t pts,
     const bool sync = isTrueHDMajorSync(data, size);
     if (m_first == INT64_MIN)
         m_first = at;
-    if (MLPCodec::getFrameSize(data) != static_cast<int>(size))
+    if (TrueHdHeader::unitLength(data) != static_cast<int>(size))
     {
         if (fixLength(data, size))
             ++m_fixed;
-        else if (MLPCodec::getFrameSize(data) > static_cast<int>(size))
+        else if (TrueHdHeader::unitLength(data) > static_cast<int>(size))
         {
             m_waitForSync = true;
             return;
@@ -459,7 +459,7 @@ void TrueHDRepair::write(MemoryBlock& out, const size_t clip, const int64_t pts,
     }
     if (sync)
     {
-        if (!m_codec.decodeFrame(data, data + size) || m_codec.m_samplerate % 48000 != 0)
+        if (!m_codec.checkUnit(data, data + size) || m_codec.sampleRate % 48000 != 0)
             m_disabled = true;
     }
     // Keep only the latest independently decodable group for a possible splice.
