@@ -1,5 +1,6 @@
 // Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+// Modified in this fork to avoid a Windows header macro collision.
 #ifndef PICTURE_HOLES_H_
 #define PICTURE_HOLES_H_
 
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 #include <vector>
@@ -1889,9 +1891,9 @@ class LossPauses
                 return;
             leaveOutAsked(step);
             // (the silence of two steps close to each other is that of both: asked for them together)
-            constexpr int64_t NEAR = 2;
+            constexpr int64_t JOIN_MARGIN = 2;
             const bool together = !m_asked.empty() && step.from >= m_asked.front().from &&
-                                  step.from <= m_asked.back().to + NEAR * m_second / SoundTimes::BESIDE;
+                                  step.from <= m_asked.back().to + JOIN_MARGIN * m_second / SoundTimes::BESIDE;
             Step whole = step;
             bool own = step.lost;
             int64_t before = 0;
