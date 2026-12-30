@@ -47,6 +47,7 @@ struct Playlist
     DiscTitle title;
     std::vector<Item> items;
     std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> parts;  // the footage of each clip, merged
+    bool losslessAudio = false;
     size_t unbrokenJoins = 0;  // play items joined to the one before without a pause (connection 5 or 6)
     std::string streams;       // the streams it offers: type, PID and language of each
     std::string marks;         // its chapter marks: play item and time of each
@@ -221,6 +222,10 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
     {
         const std::string lang(s.language_code, strnlen(s.language_code, 3));
         p.title.hasAudio = p.title.hasAudio || isAudioStreamType(s.stream_coding_type);
+        if (!s.isSecondary && (s.stream_coding_type == StreamType::AUDIO_LPCM ||
+                               s.stream_coding_type == StreamType::AUDIO_TRUE_HD ||
+                               s.stream_coding_type == StreamType::AUDIO_DTS_HD_MA))
+            p.losslessAudio = true;
         if (isAudioStreamType(s.stream_coding_type) && !lang.empty() &&
             std::find(p.title.audio.begin(), p.title.audio.end(), lang) == p.title.audio.end())
             p.title.audio.push_back(lang);
@@ -570,6 +575,21 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     if (!titles.empty())
     {
         std::vector<Playlist*> mains{titles.front()};
+        // A play-all of SD extras can be longer than the feature. Admit the longest
+        // chaptered HD presentation with lossless sound to the picture comparison
+        // even if the SD compilation pushes it below the normal duration threshold.
+        const DiscTitle& longest = titles.front()->title;
+        const Playlist* hdFeature = nullptr;
+        if (longest.pictureLines > 0 && longest.pictureLines <= 576 && !titles.front()->losslessAudio)
+        {
+            for (const Playlist* p : titles)
+                if (p->title.pictureLines >= 720 && p->losslessAudio && p->title.footage >= 1800 &&
+                    p->title.footage >= longest.footage / 2 && p->title.chapters > longest.chapters)
+                {
+                    hdFeature = p;
+                    break;
+                }
+        }
         std::map<const Playlist*, std::vector<Playlist*>> versionsOf;
         std::vector<Playlist*> others;
         for (size_t i = 1; i < titles.size(); ++i)
@@ -582,8 +602,8 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
                                          });
             if (of != mains.end())
                 versionsOf[*of].push_back(p);
-            else if (p->title.footage >= 0.75 * mains.front()->title.footage && p->title.footage >= 900 &&
-                     (p->title.hasAudio || !mains.front()->title.hasAudio))
+            else if (p == hdFeature || (p->title.footage >= 0.75 * longest.footage && p->title.footage >= 900 &&
+                                       (p->title.hasAudio || !longest.hasAudio)))
                 mains.push_back(p);
             else
                 others.push_back(p);
