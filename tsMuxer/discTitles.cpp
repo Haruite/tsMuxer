@@ -565,6 +565,33 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
                              return a->title.footage > b->title.footage;
                          return a->title.chapters > b->title.chapters;
                      });
+    // A commentary or a stripped copy can have the lowest number or a little more
+    // black at the end. Compare only the same ordered picture, never different cuts.
+    if (!titles.empty())
+    {
+        const Playlist& first = *titles.front();
+        auto best = titles.begin();
+        for (auto it = titles.begin() + 1; it != titles.end(); ++it)
+        {
+            const Playlist& p = **it;
+            if (!p.title.hasAudio || p.items.empty() || p.items.size() != first.items.size() ||
+                p.title.footage < 0.99 * first.title.footage ||
+                p.title.pictureLines != first.title.pictureLines || p.title.dynamicRange != first.title.dynamicRange ||
+                p.title.dolbyVisionLayer != first.title.dolbyVisionLayer || p.title.angleClips != first.title.angleClips ||
+                p.title.videoPid != first.title.videoPid || p.title.is3d != first.title.is3d)
+                continue;
+            const auto& last = p.items.back();
+            const auto& end = first.items.back();
+            if (last.clip != end.clip || last.in != end.in || last.out > end.out || end.out - last.out > 2 * 45000 ||
+                !std::equal(p.items.begin(), p.items.end() - 1, first.items.begin()))
+                continue;
+            const Playlist& current = **best;
+            if ((current.title.chapters <= 2 && p.title.chapters > 2 && (!current.losslessAudio || p.losslessAudio)) ||
+                (p.losslessAudio && !current.losslessAudio && p.items == current.items && p.marks == current.marks))
+                best = it;
+        }
+        std::rotate(titles.begin(), best, best + 1);
+    }
     // A disc can hold more than one main title: the episodes of a series, or several films. Another title is one too
     // when it plays footage of its own (it is no version of a main title) for at least 75 % of the footage of the main
     // film and at least 15 minutes. Each is listed with its versions after it. The main film comes first and title=main
