@@ -54,7 +54,8 @@ struct Playlist
     std::set<std::tuple<StreamType, int, std::string>> tracks;  // primary audio and PG of a single clip
     size_t unbrokenJoins = 0;  // play items joined to the one before without a pause (connection 5 or 6)
     std::string streams;       // the streams it offers: type, PID and language of each
-    std::string marks;         // its chapter marks: play item and time of each
+    std::vector<std::pair<int, uint32_t>> marks;  // play item and time of each chapter mark
+    bool sharedEndStop = false;  // a separate start/stop list confirms the chaptered cut
     std::string unread;        // why the system refused to read it
 };
 
@@ -202,7 +203,7 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
     p.title.clips = p.items.size();
     p.title.chapters = parser.m_marks.size();
     for (const auto& m : parser.m_marks)
-        p.marks += std::to_string(m.m_playItemID) + ':' + std::to_string(m.m_markTime) + ' ';
+        p.marks.emplace_back(m.m_playItemID, m.m_markTime);
     for (const auto& s : parser.m_streamInfo)
         p.streams += std::to_string(static_cast<int>(s.stream_coding_type)) + ':' + std::to_string(s.streamPID) + ':' +
                      std::string(s.language_code, strnlen(s.language_code, 3)) + ' ';
@@ -552,6 +553,17 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
         {
             if (p == kept)
                 continue;
+            // The same single clip can also be authored with only the opening and end stop.
+            // Verify both marks and the cut before using this as evidence for a shorter ending.
+            if (kept->items.size() == 1 && kept->marks.size() > 2 && p->marks.size() == 2 &&
+                p->marks.front() == kept->marks.front() && p->marks.back() == kept->marks.back())
+            {
+                const auto& item = kept->items.front();
+                const auto& [index, stop] = kept->marks.back();
+                if (index == 0 && kept->marks.front().first == 0 && kept->marks.front().second == item.in &&
+                    stop > item.in && stop <= item.out && item.out - stop <= 2 * 45000)
+                    kept->sharedEndStop = true;
+            }
             if (p->items != kept->items)
                 p->title.note = "the same clips as " + kept->title.name + " in another order";
             else if (p->marks != kept->marks)
@@ -614,8 +626,14 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
                 continue;
             const auto& last = p.items.back();
             const auto& end = first.items.back();
-            if (last.clip != end.clip || last.in != end.in || last.out > end.out || end.out - last.out > 2 * 45000 ||
+            if (last.clip != end.clip || last.in != end.in || last.out > end.out ||
                 !std::equal(p.items.begin(), p.items.end() - 1, first.items.begin()))
+                continue;
+            // A full-length clip with only an opening mark can run past the authored ending.
+            // Beyond the usual tolerance require the same streams and two matching end stops.
+            if (end.out - last.out > 2 * 45000 &&
+                !(first.marks.size() == 1 && first.marks.front().second == end.in && p.sharedEndStop &&
+                  first.firstAudioPid >= 0 && p.firstAudioPid >= 0 && p.streams == first.streams))
                 continue;
             const Playlist& current = **best;
             if (current.title.chapters <= 2 && p.title.chapters > 2 && (!current.losslessAudio || p.losslessAudio))
