@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 #include "dvdTitles.h"
 #include "hevcStreamReader.h"
@@ -48,6 +49,8 @@ struct Playlist
     std::vector<Item> items;
     std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> parts;  // the footage of each clip, merged
     bool losslessAudio = false;
+    int firstAudioPid = -1;
+    std::set<std::tuple<StreamType, int, std::string>> tracks;  // primary audio and PG of a single clip
     size_t unbrokenJoins = 0;  // play items joined to the one before without a pause (connection 5 or 6)
     std::string streams;       // the streams it offers: type, PID and language of each
     std::string marks;         // its chapter marks: play item and time of each
@@ -218,9 +221,18 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
     for (const auto& subPath : parser.m_subPaths)
         if (subPath.type == 10)
             p.title.dolbyVisionLayer = true;
+    // A single STN describes the whole title only on a single clip without subpaths.
+    const bool simple = p.items.size() == 1 && parser.m_subPaths.empty() && !p.title.is3d && p.title.angles == 1;
     for (const auto& s : parser.m_streamInfo)
     {
         const std::string lang(s.language_code, strnlen(s.language_code, 3));
+        if (simple && !s.isSecondary && !s.isPiP &&
+            (isAudioStreamType(s.stream_coding_type) || s.stream_coding_type == StreamType::SUB_PGS))
+        {
+            if (p.firstAudioPid < 0 && isAudioStreamType(s.stream_coding_type))
+                p.firstAudioPid = s.streamPID;
+            p.tracks.emplace(s.stream_coding_type, s.streamPID, lang);
+        }
         p.title.hasAudio = p.title.hasAudio || isAudioStreamType(s.stream_coding_type);
         if (!s.isSecondary && (s.stream_coding_type == StreamType::AUDIO_LPCM ||
                                s.stream_coding_type == StreamType::AUDIO_TRUE_HD ||
@@ -499,8 +511,8 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     // 2. The same play items as another playlist, or the same ones in another order, with the same streams: the same
     // clips with other audio, as a version of the film in another language, are titles of their own. Of each group the
     // one kept is the one whose play items join without a pause most often: clips put in another order cannot join so,
-    // and on some discs the film has a higher number than its reordered copies. Then the lowest number. A copy with
-    // other chapter marks is a copy all the same, and is said so.
+    // and on some discs the film has a higher number than its reordered copies. Keep the chaptered copy of that
+    // exact clip order when the lower number has only a start and an optional end stop.
     std::map<std::pair<std::vector<Item>, std::string>, std::vector<Playlist*>> bySet;
     for (Playlist* p : left)
     {
@@ -514,7 +526,9 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
             continue;
         Playlist* kept = group.front();
         for (Playlist* p : group)
-            if (p->unbrokenJoins > kept->unbrokenJoins)
+            if (p->unbrokenJoins > kept->unbrokenJoins ||
+                (p->unbrokenJoins == kept->unbrokenJoins && kept->title.chapters <= 2 && p->title.chapters > 2 &&
+                 p->items == kept->items))
                 kept = p;
         for (Playlist* p : group)
         {
@@ -586,9 +600,18 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
                 !std::equal(p.items.begin(), p.items.end() - 1, first.items.begin()))
                 continue;
             const Playlist& current = **best;
-            if ((current.title.chapters <= 2 && p.title.chapters > 2 && (!current.losslessAudio || p.losslessAudio)) ||
-                (p.losslessAudio && !current.losslessAudio && p.items == current.items && p.marks == current.marks))
+            if (current.title.chapters <= 2 && p.title.chapters > 2 && (!current.losslessAudio || p.losslessAudio))
                 best = it;
+            else if (p.items == current.items && p.marks == current.marks)
+            {
+                // A regional playlist may hide tracks. Keep its first audio and every original PID, codec and
+                // language when choosing a more complete stream table for the exact same picture and chapters.
+                if ((p.losslessAudio && !current.losslessAudio) ||
+                    (current.firstAudioPid >= 0 && p.firstAudioPid == current.firstAudioPid &&
+                     p.tracks.size() > current.tracks.size() &&
+                     std::includes(p.tracks.begin(), p.tracks.end(), current.tracks.begin(), current.tracks.end())))
+                    best = it;
+            }
         }
         std::rotate(titles.begin(), best, best + 1);
     }
