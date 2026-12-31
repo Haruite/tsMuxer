@@ -201,9 +201,16 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
         }
     }
     p.title.clips = p.items.size();
-    p.title.chapters = parser.m_marks.size();
+    // Only reachable marks can distinguish or rank titles. An end stop at OUT_time is valid.
     for (const auto& m : parser.m_marks)
-        p.marks.emplace_back(m.m_playItemID, m.m_markTime);
+    {
+        if (m.m_playItemID < 0 || static_cast<size_t>(m.m_playItemID) >= parser.m_playItems.size())
+            continue;
+        const MPLSPlayItem& item = parser.m_playItems[m.m_playItemID];
+        if (item.IN_time <= m.m_markTime && m.m_markTime <= item.OUT_time)
+            p.marks.emplace_back(m.m_playItemID, m.m_markTime);
+    }
+    p.title.chapters = p.marks.size();
     for (const auto& s : parser.m_streamInfo)
         p.streams += std::to_string(static_cast<int>(s.stream_coding_type)) + ':' + std::to_string(s.streamPID) + ':' +
                      std::string(s.language_code, strnlen(s.language_code, 3)) + ' ';
