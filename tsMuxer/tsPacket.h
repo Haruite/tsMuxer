@@ -838,10 +838,10 @@ struct MPLSParser
     void AppInfoPlayList(BitStreamReader& reader);
     void composeAppInfoPlayList(BitStreamWriter& writer) const;
     static void UO_mask_table(BitStreamReader& reader);
-    void parsePlayList(uint8_t* buffer, int len);
-    void parsePlayItem(BitStreamReader& reader, int PlayItem_id);
+    void parsePlayList(uint8_t* buffer, int len, int marksOffset);
+    int parsePlayItem(BitStreamReader& reader, int PlayItem_id);
     void parsePlayListMark(uint8_t* buffer, int len);
-    void STN_table(BitStreamReader& reader, int PlayItem_id);
+    bool STN_table(BitStreamReader& reader, int PlayItem_id);
 
     void composePlayList(BitStreamWriter& writer);
     // void composePlayItem(BitStreamWriter& writer);
@@ -860,7 +860,7 @@ struct MPLSParser
 
     std::vector<MPLSStnTable> m_stnTables;
     size_t m_chosenStnItem = 0;  // the play item whose STN table m_streamInfo is (chooseRepresentativeStnTable)
-    void parseSubPaths(const uint8_t* data, int len, int count);
+    bool parseSubPaths(const uint8_t* data, int len, int count);
     void parseStnTableSSItem(BitStreamReader& reader);
 };
 

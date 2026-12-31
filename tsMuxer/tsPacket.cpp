@@ -1569,7 +1569,8 @@ void MPLSParser::parse(uint8_t* buffer, const int len)
         const int extensionData_start_address = static_cast<int>(extensionDataStart);
         for (int i = 0; i < 5; i++) reader.skipBits(32);  // reserved_for_future_use
         AppInfoPlayList(reader);
-        parsePlayList(buffer + playList_start_address, len - playList_start_address);
+        parsePlayList(buffer + playList_start_address, len - playList_start_address,
+                      playListMark_start_address - playList_start_address);
         parsePlayListMark(buffer + playListMark_start_address, len - playListMark_start_address);
         // The 3D extensions update the representative table in place.
         chooseRepresentativeStnTable();
@@ -1856,23 +1857,32 @@ void leavePart(BitStreamReader& reader, const int start, const int length, const
 }
 }  // namespace
 
-void MPLSParser::parsePlayList(uint8_t* buffer, const int len)
+void MPLSParser::parsePlayList(uint8_t* buffer, const int len, const int marksOffset)
 {
     BitStreamReader reader{};
     reader.setBuffer(buffer, buffer + len);
-    reader.skipBits(32);  // length
+    const auto length = reader.getBits<uint32_t>(32);
     reader.skipBits(16);  // reserved_for_future_use
     const int number_of_PlayItems = reader.getBits<int>(16);
     number_of_SubPaths = reader.getBits<int>(16);
+    int lastGrowth = 0;
     for (int PlayItem_id = 0; PlayItem_id < number_of_PlayItems; PlayItem_id++)
-    {
-        parsePlayItem(reader, PlayItem_id);
-    }
+        lastGrowth = parsePlayItem(reader, PlayItem_id);
     // The sub paths follow the play items, found by the play items' own lengths: a play item can hold more than its
     // reading takes
     int subPathsStart = 10;
     for (int i = 0; i < number_of_PlayItems && subPathsStart + 2 <= len; i++)
         subPathsStart += 2 + (buffer[subPathsStart] << 8 | buffer[subPathsStart + 1]);
+    // A reauthored final STN can grow without either enclosing length being updated.
+    // The full stream table and all subpaths must end exactly at the mark section.
+    const int consumed = reader.getBitsCount() / 8;
+    if (lastGrowth > 0 && consumed - subPathsStart == lastGrowth && marksOffset <= len && consumed <= marksOffset &&
+        static_cast<int64_t>(length) + 4 + lastGrowth == marksOffset &&
+        parseSubPaths(buffer + consumed, marksOffset - consumed, number_of_SubPaths))
+    {
+        playItemOverrun = false;
+        return;
+    }
     if (subPathsStart < len)
         parseSubPaths(buffer + subPathsStart, len - subPathsStart, number_of_SubPaths);
 }
@@ -1881,19 +1891,20 @@ void MPLSParser::parsePlayList(uint8_t* buffer, const int len)
 // at a stream of ANOTHER clip, as a disc's text subtitles always are and other subtitles, audio or video can be, and
 // its PID is that clip's, not the play item's. Read only as far as the listing and the mux need: the kind of each
 // sub path and the clips it plays. A damaged sub path ends the reading, and the playlist is still read as before.
-void MPLSParser::parseSubPaths(const uint8_t* data, const int len, const int count)
+bool MPLSParser::parseSubPaths(const uint8_t* data, const int len, const int count)
 {
     m_subPaths.clear();
     int pos = 0;
+    bool complete = true;
     for (int i = 0; i < count; ++i)
     {
         if (pos + 10 > len)
-            return;
+            return false;
         const int64_t length =
             static_cast<int64_t>(data[pos]) << 24 | data[pos + 1] << 16 | data[pos + 2] << 8 | data[pos + 3];
         const int64_t end = pos + 4 + length;
         if (end > len)
-            return;
+            return false;
         MPLSSubPath subPath;
         subPath.type = data[pos + 5];
         const int subPlayItems = data[pos + 9];
@@ -1907,6 +1918,8 @@ void MPLSParser::parseSubPaths(const uint8_t* data, const int len, const int cou
             subPath.clips.emplace_back(reinterpret_cast<const char*>(data + q + 2), 5);
             auto& clips = subPath.subClips.emplace_back();
             clips.push_back(subPath.clips.back());
+            if ((data[q + 14] & 1) && (itemLength < 29 || 29 + 10 * (data[q + 30] - 1) > itemLength))
+                complete = false;
             if ((data[q + 14] & 1) && q + 32 <= itemEnd)
                 for (int j = 1, p = q + 32; j < data[q + 30] && p + 10 <= itemEnd; ++j, p += 10)
                     clips.emplace_back(reinterpret_cast<const char*>(data + p), 5);
@@ -1925,9 +1938,12 @@ void MPLSParser::parseSubPaths(const uint8_t* data, const int len, const int cou
             }
             q += 2 + itemLength;
         }
+        if (q != end || static_cast<int>(subPath.items.size()) != subPlayItems)
+            complete = false;
         m_subPaths.push_back(subPath);
         pos = static_cast<int>(end);
     }
+    return complete && pos == len;
 }
 
 // A playlist joins clips, and nothing obliges those clips to carry the same streams. A short
@@ -2785,7 +2801,7 @@ void MPLSParser::composeExtensionData(BitStreamWriter& writer, const vector<ExtD
     storeBE32(lengthPos, writer.getBitsCount() / 8 - initPos);
 }
 
-void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
+int MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
 {
     MPLSPlayItem newItem;
     const int itemLength = reader.getBits<int>(16);
@@ -2826,10 +2842,16 @@ void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
             m_playItems.back().angleFiles.emplace_back(clip_Information_file_name);
         }
     }
-    STN_table(reader, PlayItem_id);
-    if (reader.getBitsCount() > itemStart + itemLength * 8)
+    const bool exactTable = STN_table(reader, PlayItem_id);
+    const int growth = (reader.getBitsCount() - itemStart) / 8 - itemLength;
+    if (growth > 0)
+    {
+        const bool recoverable = !playItemOverrun && exactTable && itemLength + growth <= 0xffff;
         playItemOverrun = true;
+        return recoverable ? growth : 0;
+    }
     leavePart(reader, itemStart, itemLength, 0, -1);
+    return 0;
 }
 
 void MPLSParser::composePlayItem(BitStreamWriter& writer, const size_t playItemNum,
@@ -3181,7 +3203,7 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
     storeBE16(lengthPos, static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
 }
 
-void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
+bool MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
 {
     // the entries are read inside the table, which ends where its length says
     const int tableStart = reader.getBitsCount() + 16;
@@ -3306,6 +3328,7 @@ void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
         streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
     }
+    return reader.getBitsCount() == tableEnd;
 }
 
 // ------------- M2TSStreamInfo -----------------------
