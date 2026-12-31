@@ -49,6 +49,7 @@ struct Playlist
     std::vector<Item> items;
     std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> parts;  // the footage of each clip, merged
     bool losslessAudio = false;
+    bool playItemOverrun = false;
     int firstAudioPid = -1;
     std::set<std::tuple<StreamType, int, std::string>> tracks;  // primary audio and PG of a single clip
     size_t unbrokenJoins = 0;  // play items joined to the one before without a pause (connection 5 or 6)
@@ -149,6 +150,7 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
             p.unread = "cannot open " + path;  // it is in the folder's list
         return p;
     }
+    p.playItemOverrun = parser.playItemOverrun;
     for (size_t i = 0; i < parser.m_playItems.size(); ++i)
     {
         const MPLSPlayItem& pi = parser.m_playItems[i];
@@ -477,7 +479,9 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
 {
     DiscTitles result;
     result.minSeconds = minSeconds;
-    const std::string dir = discFolder(discFolder(root, "BDMV"), "PLAYLIST") + getDirSeparator();
+    const std::string bdmv = discFolder(root, "BDMV");
+    const std::string dir = discFolder(bdmv, "PLAYLIST") + getDirSeparator();
+    std::string backupDir;
     std::vector<std::string> names;
     findFiles(dir, "*", &names, false);
     names.erase(std::remove_if(names.begin(), names.end(),
@@ -492,6 +496,20 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     for (const auto& name : names)
     {
         lists.push_back(readPlaylist(dir + name, name));
+        // A stale PlayItem length can also leave a readable list with the wrong chapters.
+        // Keep a readable original unless the mirrored playlist parses within its own bounds.
+        Playlist& playlist = lists.back();
+        if (playlist.unread.empty() && (!playlist.title.note.empty() || playlist.playItemOverrun))
+        {
+            if (backupDir.empty())
+                backupDir = discFolder(discFolder(bdmv, "BACKUP"), "PLAYLIST") + getDirSeparator();
+            if (fileExists(backupDir + name))
+            {
+                Playlist copy = readPlaylist(backupDir + name, name);
+                if (!copy.items.empty() && !copy.playItemOverrun)
+                    playlist = std::move(copy);
+            }
+        }
         if (result.unread.empty())
             result.unread = lists.back().unread;
     }

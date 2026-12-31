@@ -2827,6 +2827,8 @@ void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
         }
     }
     STN_table(reader, PlayItem_id);
+    if (reader.getBitsCount() > itemStart + itemLength * 8)
+        playItemOverrun = true;
     leavePart(reader, itemStart, itemLength, 0, -1);
 }
 

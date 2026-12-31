@@ -800,6 +800,7 @@ struct MPLSParser
     uint32_t IN_time;
     uint32_t OUT_time;
     std::vector<MPLSPlayItem> m_playItems;
+    bool playItemOverrun = false;  // the stream table ran into the following item or subpath
 
     std::vector<MPLSStreamInfo> m_streamInfo;
     std::vector<MPLSStreamInfo> m_streamInfoMVC;
