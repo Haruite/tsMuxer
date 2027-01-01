@@ -50,6 +50,10 @@ struct Playlist
     std::vector<Item> items;
     std::map<std::string, std::vector<std::pair<uint32_t, uint32_t>>> parts;  // the footage of each clip, merged
     bool losslessAudio = false;
+    // A commentary can break each episode into pieces and switch audio on the inserts.
+    std::vector<std::vector<int>> itemAudio;
+    bool surround = false;
+    bool loopReel = false;
     bool playItemOverrun = false;
     int firstAudioPid = -1;
     std::set<std::tuple<StreamType, int, std::string>> tracks;  // primary audio and PG of a single clip
@@ -110,10 +114,55 @@ double sharedFootage(const Playlist& a, const Playlist& b)
     return shared / 45000.0;
 }
 
+// Removing the inserts must give back every source interval in order, at the exact cut points.
+// The interrupted presentation selects only an alternate audio PID on the shared pictures.
+bool interruptedProgram(const Playlist& extended, const Playlist& program)
+{
+    size_t count = program.items.size();
+    if (count && program.items.back().out - program.items.back().in <= 30 * 45000)
+        --count;  // short exit card
+    if (count < 2 || !program.surround || program.title.footage < extended.title.footage * 0.75 ||
+        program.title.pictureLines != extended.title.pictureLines || extended.title.angles != 1 ||
+        program.title.angles != 1 || (extended.losslessAudio && !program.losslessAudio))
+        return false;
+    size_t index = 0, cuts = 0;
+    uint32_t position = program.items.front().in;
+    for (size_t i = 0; i < extended.items.size(); ++i)
+    {
+        if (index == count)
+            return false;
+        const auto& part = program.items[index];
+        const auto& segment = extended.items[i];
+        if (segment.clip != part.clip)
+        {
+            if (program.parts.count(segment.clip) || position == part.in)
+                return false;
+            ++cuts;
+            continue;
+        }
+        const auto& audio = program.itemAudio[index];
+        if (part.out - part.in < 600 * 45000 || segment.in != position || segment.out <= position ||
+            segment.out > part.out || audio.size() < 2 || extended.itemAudio[i].size() != 1 ||
+            std::find(audio.begin() + 1, audio.end(), extended.itemAudio[i].front()) == audio.end())
+            return false;
+        position = segment.out;
+        if (position == part.out)
+        {
+            if (cuts < 2)
+                return false;
+            cuts = 0;
+            if (++index < count)
+                position = program.items[index].in;
+        }
+    }
+    return index == count;
+}
+
 // Runs of one play item, three or more in a row, making up 90 percent of the playlist: a menu's background or a
 // short clip queued again and again. Empty when the playlist is no such loop; else the reason.
-std::string repeatedReason(const std::vector<Item>& items)
+std::string repeatedReason(Playlist& p)
 {
+    const auto& items = p.items;
     if (items.size() < 3)
         return {};
     std::set<Item> repeated;
@@ -129,6 +178,12 @@ std::string repeatedReason(const std::vector<Item>& items)
         }
         i = j;
     }
+    // A reel may mix several independent loops with short, non-looping
+    // transitions. This is only a hint until the disc confirms a series.
+    p.loopReel = !p.surround && p.title.seconds < 60 * items.size() &&
+                 std::count_if(repeated.begin(), repeated.end(), [](const Item& item) {
+                     return item.out > item.in && item.out - item.in <= 60 * 45000;
+                 }) >= 2;
     if (queued * 10 < items.size() * 9)
         return {};
     if (repeated.size() == 1)
@@ -158,6 +213,14 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
         const MPLSPlayItem& pi = parser.m_playItems[i];
         const uint32_t out = (std::max)(pi.IN_time, pi.OUT_time);
         p.items.push_back({strToUpperCase(pi.fileName), pi.IN_time, out});
+        auto& audio = p.itemAudio.emplace_back();
+        for (const auto& s : parser.streamsForItem(i))
+            if (!s.isSecondary && !s.isPiP && isAudioStreamType(s.stream_coding_type))
+            {
+                audio.push_back(s.streamPID);
+                if (s.audio_presentation_type == 6 || s.audio_presentation_type == 12)
+                    p.surround = true;
+            }
         // a part of several angles: where it is in the title, and the clip of each angle
         if (pi.angles > 1)
         {
@@ -558,7 +621,7 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     for (auto& p : lists)
     {
         if (p.title.note.empty())
-            p.title.note = repeatedReason(p.items);
+            p.title.note = repeatedReason(p);
         if (p.title.note.empty() && p.items.size() >= 100 && p.title.seconds / p.items.size() < 60)
             p.title.note = std::to_string(p.items.size()) + " short pieces";
         if (p.title.note.empty())
@@ -683,6 +746,22 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
             std::rotate(titles.begin(), first, first + 1);
         }
     }
+    if (titles.size() > 1 && !titles.front()->surround && titles.front()->items.size() >= 10)
+    {
+        auto match = titles.end();
+        for (auto it = titles.begin() + 1; it != titles.end(); ++it)
+            if (interruptedProgram(*titles.front(), **it))
+            {
+                if (match != titles.end())
+                {
+                    match = titles.end();
+                    break;
+                }
+                match = it;
+            }
+        if (match != titles.end())
+            std::rotate(titles.begin(), match, match + 1);
+    }
     // A commentary or a stripped copy can have the lowest number or a little more
     // black at the end. Compare only the same ordered picture, never different cuts.
     if (!titles.empty())
@@ -725,6 +804,38 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
         }
         std::rotate(titles.begin(), best, best + 1);
     }
+    // A loop reel can outlast each separate episode. Require at least three
+    // distinct, chaptered programs of comparable length and a combined
+    // running time exceeding the reel. Keep unchaptered extras accessible.
+    const auto episode = [](const Playlist* p) {
+        return p->items.size() == 1 && p->title.chapters >= 3 && p->surround && p->itemAudio.front().size() >= 2 &&
+               p->title.footage >= 600 && p->title.footage <= 3600;
+    };
+    bool series = false;
+    const auto firstEpisode = std::find_if(titles.begin(), titles.end(), episode);
+    if (firstEpisode != titles.end() && std::any_of(lists.begin(), lists.end(), [](const Playlist& p) {
+            return p.loopReel;
+        }))
+    {
+        const double seconds = (*firstEpisode)->title.footage;
+        std::set<std::string> clips;
+        double longestReel = 0;
+        for (const Playlist& p : lists)
+            if (p.loopReel)
+                longestReel = (std::max)(longestReel, p.title.footage);
+        for (const Playlist* p : titles)
+            if (episode(p) && p->title.footage >= 0.9 * seconds &&
+                p->title.pictureLines == (*firstEpisode)->title.pictureLines)
+                clips.insert(p->items.front().clip);
+        if (clips.size() >= 3 && clips.size() * 0.9 * seconds > longestReel &&
+            std::none_of(titles.begin(), titles.end(), [seconds](const Playlist* p) {
+                return !p->loopReel && p->title.footage > seconds * 1.2;
+            }))
+        {
+            series = true;
+            std::rotate(titles.begin(), firstEpisode, firstEpisode + 1);
+        }
+    }
     // A disc can hold more than one main title: the episodes of a series, or several films. Another title is one too
     // when it plays footage of its own (it is no version of a main title) for at least 75 % of the footage of the main
     // film and at least 15 minutes. Each is listed with its versions after it. The main film comes first and title=main
@@ -755,7 +866,8 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
         for (size_t i = 1; i < titles.size(); ++i)
         {
             Playlist* p = titles[i];
-            if (preferMotion && p->title.footage >= 0.75 * longest.footage && slideShow(p))
+            if ((preferMotion && p->title.footage >= 0.75 * longest.footage && slideShow(p)) ||
+                (series && (p->loopReel || (!p->surround && p->title.chapters <= 2))))
             {
                 others.push_back(p);
                 continue;
