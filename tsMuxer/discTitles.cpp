@@ -114,6 +114,32 @@ double sharedFootage(const Playlist& a, const Playlist& b)
     return shared / 45000.0;
 }
 
+// A chaptered reel of credit sequences can be almost as long as an
+// episode. Require independent, similarly timed episodes and a chapter
+// at the start of every short clip. The finale can have extended credits.
+bool isCreditReel(const Playlist& reel, const std::vector<Playlist*>& mains)
+{
+    const size_t count = reel.items.size();
+    if (mains.size() < 3 || count < 6 || reel.parts.size() != count || reel.marks.size() < count ||
+        reel.title.seconds >= 0.9 * mains.front()->title.footage)
+        return false;
+    const auto duration = reel.items.front().out - reel.items.front().in;
+    if (duration < 85 * 45000 || duration > 95 * 45000)
+        return false;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto& item = reel.items[i];
+        if (reel.marks[i].first != static_cast<int>(i) || reel.marks[i].second != item.in ||
+            item.out - item.in > 180 * 45000 || (i + 1 < count && item.out - item.in != duration))
+            return false;
+    }
+    const double longest = mains.front()->title.footage;
+    return std::count_if(mains.begin(), mains.end(), [longest](const Playlist* p) {
+               return p->items.size() == 1 && p->title.chapters >= 3 && p->title.hasAudio &&
+                      p->title.footage >= 0.9 * longest && p->title.footage <= 3600;
+           }) >= 3;
+}
+
 // Two editions can present the same episode twice in succession. Extra chapter
 // marks from an exact replay should not outrank a complete single pass.
 bool singlePassOf(const Playlist& program, const Playlist& replay)
@@ -918,7 +944,7 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
             if (of != mains.end())
                 versionsOf[*of].push_back(p);
             else if (p == hdFeature || (p->title.footage >= 0.75 * longest.footage && p->title.footage >= 900 &&
-                                       (p->title.hasAudio || !longest.hasAudio)))
+                                       (p->title.hasAudio || !longest.hasAudio) && !isCreditReel(*p, mains)))
                 mains.push_back(p);
             else
                 others.push_back(p);
