@@ -448,11 +448,24 @@ std::string blurayDiscRoot(const std::string& path)
         return {};
     const size_t sep = p.find_last_of("/\\");
     const std::string last = strToUpperCase(sep == std::string::npos ? p : p.substr(sep + 1));
-    if (last == "BDMV" && isFolder(p))
+    const std::string bdmv = last == "BDMV" ? p : discFolder(p, "BDMV");
+    if (!isFolder(bdmv))
+        return {};
+    // The outer directory of a disc copy can itself be named BDMV. Only descend
+    // through that wrapper when the inner directory owns the playlist table.
+    const auto hasPlaylists = [](const std::string& folder) {
+        return isFolder(discFolder(folder, "PLAYLIST")) ||
+               isFolder(discFolder(discFolder(folder, "BACKUP"), "PLAYLIST"));
+    };
+    if (!hasPlaylists(bdmv))
+    {
+        const std::string inner = discFolder(bdmv, "BDMV");
+        if (isFolder(inner) && hasPlaylists(inner))
+            return bdmv;
+    }
+    if (last == "BDMV")
         return sep == std::string::npos ? std::string(".") : sep == 0 ? p.substr(0, 1) : p.substr(0, sep);
-    if (isFolder(p + "/BDMV") || isFolder(discFolder(p, "BDMV")))
-        return p;
-    return {};
+    return p;
 }
 
 std::vector<std::pair<std::string, std::string>> discsInFolder(const std::string& folder)
@@ -489,34 +502,50 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     result.minSeconds = minSeconds;
     const std::string bdmv = discFolder(root, "BDMV");
     const std::string dir = discFolder(bdmv, "PLAYLIST") + getDirSeparator();
-    std::string backupDir;
-    std::vector<std::string> names;
-    findFiles(dir, "*", &names, false);
-    names.erase(std::remove_if(names.begin(), names.end(),
-                               [](const std::string& n) { return strToLowerCase(extractFileExt(n)) != "mpls"; }),
-                names.end());
-    std::sort(names.begin(), names.end(),
-              [](const std::string& a, const std::string& b) { return strToUpperCase(a) < strToUpperCase(b); });
+    const std::string backupDir = discFolder(discFolder(bdmv, "BACKUP"), "PLAYLIST") + getDirSeparator();
+    // A partial copy can have a complete backup but only some of the primary playlists.
+    // Group by disc name while retaining the actual spelling for case-sensitive filesystems.
+    struct Copies
+    {
+        std::string primary;
+        std::string backup;
+    };
+    std::map<std::string, Copies> playlists;
+    const auto collect = [&](const std::string& folder, bool backup) {
+        std::vector<std::string> names;
+        findFiles(folder, "*", &names, false);
+        for (const auto& name : names)
+        {
+            if (strToLowerCase(extractFileExt(name)) != "mpls")
+                continue;
+            auto& copies = playlists[strToUpperCase(name)];
+            auto& file = backup ? copies.backup : copies.primary;
+            if (file.empty() || name < file)
+                file = name;
+        }
+    };
+    collect(dir, false);
+    collect(backupDir, true);
 
     // ** ONE PLAYLIST THE SYSTEM CANNOT READ DOES NOT FAIL THE DISC. ** It is left out with its reason, the others are
     // listed, and a listing ends well with a warning that names it
     std::vector<Playlist> lists;
-    for (const auto& name : names)
+    for (const auto& entry : playlists)
     {
-        lists.push_back(readPlaylist(dir + name, name));
+        const auto& files = entry.second;
+        if (files.primary.empty())
+            lists.push_back(readPlaylist(backupDir + files.backup, files.backup));
+        else
+            lists.push_back(readPlaylist(dir + files.primary, files.primary));
         // A stale PlayItem length can also leave a readable list with the wrong chapters.
         // Keep a readable original unless the mirrored playlist parses within its own bounds.
         Playlist& playlist = lists.back();
-        if (playlist.unread.empty() && (!playlist.title.note.empty() || playlist.playItemOverrun))
+        if (!files.primary.empty() && !files.backup.empty() && playlist.unread.empty() &&
+            (!playlist.title.note.empty() || playlist.playItemOverrun))
         {
-            if (backupDir.empty())
-                backupDir = discFolder(discFolder(bdmv, "BACKUP"), "PLAYLIST") + getDirSeparator();
-            if (fileExists(backupDir + name))
-            {
-                Playlist copy = readPlaylist(backupDir + name, name);
-                if (!copy.items.empty() && !copy.playItemOverrun)
-                    playlist = std::move(copy);
-            }
+            Playlist copy = readPlaylist(backupDir + files.backup, files.backup);
+            if (!copy.items.empty() && !copy.playItemOverrun)
+                playlist = std::move(copy);
         }
         if (result.unread.empty())
             result.unread = lists.back().unread;
