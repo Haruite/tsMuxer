@@ -140,6 +140,65 @@ bool isCreditReel(const Playlist& reel, const std::vector<Playlist*>& mains)
            }) >= 3;
 }
 
+int playlistNumber(const std::string& name)
+{
+    const std::string stem = name.substr(0, name.find('.'));
+    return stem.size() == 5 && stem.find_first_not_of("0123456789") == std::string::npos ? std::stoi(stem) : -1;
+}
+
+// A long documentary or an extended episode can leave the other
+// programs below the duration cutoff. Require independent HD clips with
+// a chapter table and several dubbed tracks including lossless sound.
+void checkProgramOrder(std::vector<Playlist*>& mains, std::vector<Playlist*>& others)
+{
+    if (mains.size() != 1)
+        return;
+    Playlist* first = mains.front();
+    const auto& longest = first->title;
+    if (first->items.size() != 1 || longest.pictureLines < 1080 || longest.footage < 1800)
+        return;
+    const auto program = [&](const Playlist* p) {
+        return p->items.size() == 1 && p->title.angles == 1 && p->title.chapters >= 5 && p->losslessAudio &&
+               p->surround && p->title.audio.size() >= 3 && p->title.pictureLines == longest.pictureLines &&
+               p->title.dynamicRange == longest.dynamicRange && p->title.footage >= 1800 &&
+               p->title.footage >= 0.6 * longest.footage;
+    };
+    std::vector<Playlist*> choices;
+    for (Playlist* p : others)
+        if (program(p) && p->items.front().clip != first->items.front().clip)
+            choices.push_back(p);
+    if (!first->losslessAudio && first->itemAudio.front().size() == 1 && choices.size() == 1 &&
+        longest.footage >= 3600 && choices.front()->title.footage < 0.75 * longest.footage)
+    {
+        // Keep the longer title available as a second choice.
+        mains.insert(mains.begin(), choices.front());
+    }
+    else
+    {
+        if (!program(first) || choices.size() < 2)
+            return;
+        choices.push_back(first);
+        std::sort(choices.begin(), choices.end(), [](const Playlist* a, const Playlist* b) {
+            return a->title.name < b->title.name;
+        });
+        std::set<std::string> clips;
+        int previous = -1;
+        for (const Playlist* p : choices)
+        {
+            const int number = playlistNumber(p->title.name);
+            if (number < 0 || (previous >= 0 && number != previous + 1) || p->title.chapters != longest.chapters ||
+                p->title.audio != longest.audio || !clips.insert(p->items.front().clip).second)
+                return;
+            previous = number;
+        }
+        mains = choices;
+    }
+    others.erase(std::remove_if(others.begin(), others.end(), [&](const Playlist* p) {
+                     return std::find(choices.begin(), choices.end(), p) != choices.end();
+                 }),
+                 others.end());
+}
+
 // Two editions can present the same episode twice in succession. Extra chapter
 // marks from an exact replay should not outrank a complete single pass.
 bool singlePassOf(const Playlist& program, const Playlist& replay)
@@ -379,18 +438,15 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
 // Playlist names with their numbers, runs shortened: 00300-00380 for 00300.mpls to 00380.mpls, every one there
 std::string namesText(const std::vector<std::string>& names)
 {
-    const auto numberOf = [](const std::string& n)
-    {
-        const std::string stem = n.substr(0, n.find('.'));
-        return stem.size() == 5 && stem.find_first_not_of("0123456789") == std::string::npos ? std::stoi(stem) : -1;
-    };
     std::string out;
     for (size_t i = 0; i < names.size();)
     {
         size_t j = i;
-        while (j + 1 < names.size() && numberOf(names[j]) >= 0 && numberOf(names[j + 1]) == numberOf(names[j]) + 1) ++j;
+        while (j + 1 < names.size() && playlistNumber(names[j]) >= 0 &&
+               playlistNumber(names[j + 1]) == playlistNumber(names[j]) + 1)
+            ++j;
         out += out.empty() ? "" : " ";
-        if (numberOf(names[i]) < 0)
+        if (playlistNumber(names[i]) < 0)
             out += names[i];
         else
             out += j > i ? names[i].substr(0, 5) + "-" + names[j].substr(0, 5) : names[i].substr(0, 5);
@@ -965,6 +1021,7 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
             std::stable_sort(mains.begin(), mains.end(),
                              [&](const Playlist* a, const Playlist* b) { return picture(a) > picture(b); });
         }
+        checkProgramOrder(mains, others);
         // The others by what they play, the longest first, counted in whole seconds as listed, and those of one length
         // in the order of the disc: the episodes of a series disc came in an order the parts of a second gave
         std::stable_sort(others.begin(), others.end(),
