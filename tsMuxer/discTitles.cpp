@@ -4,6 +4,7 @@
 #include "discTitles.h"
 
 #include "jsonListing.h"
+#include "metaDemuxer.h"
 #include "vodCoreException.h"
 
 #include <fs/directory.h>
@@ -645,6 +646,43 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
                              return a->title.footage > b->title.footage;
                          return a->title.chapters > b->title.chapters;
                      });
+    // A timed or browsable slide show can carry sound and last for hours.
+    // Count each source interval once, as for footage. Keep these titles
+    // accessible, but prefer a motion program when both are available.
+    std::map<std::string, bool> slideClips;
+    const auto slideShow = [&](const Playlist* p) {
+        // A single picture may accompany an entire audio program.
+        if (p->marks.size() < 2)
+            return false;
+        uint64_t slides = 0;
+        for (const auto& [clip, intervals] : p->parts)
+        {
+            auto [it, inserted] = slideClips.try_emplace(clip, false);
+            if (inserted)
+            {
+                const auto path = METADemuxer::findBluRayFile(dir, "CLIPINF", clip + ".clpi");
+                CLPIParser info;
+                if (!path.empty() && info.parse(path.c_str()))
+                    it->second = info.application_type == 2 || info.application_type == 3;
+            }
+            if (it->second)
+                for (const auto& [start, end] : intervals)
+                    slides += end - start;
+        }
+        return 2 * slides > p->title.footage * 45000;
+    };
+    bool preferMotion = false;
+    if (titles.size() > 1)
+    {
+        const auto first = std::find_if(titles.begin(), titles.end(), [&](const Playlist* p) {
+            return p->title.hasAudio == titles.front()->title.hasAudio && !slideShow(p);
+        });
+        if (first != titles.end())
+        {
+            preferMotion = true;
+            std::rotate(titles.begin(), first, first + 1);
+        }
+    }
     // A commentary or a stripped copy can have the lowest number or a little more
     // black at the end. Compare only the same ordered picture, never different cuts.
     if (!titles.empty())
@@ -717,6 +755,11 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
         for (size_t i = 1; i < titles.size(); ++i)
         {
             Playlist* p = titles[i];
+            if (preferMotion && p->title.footage >= 0.75 * longest.footage && slideShow(p))
+            {
+                others.push_back(p);
+                continue;
+            }
             const auto of = std::find_if(mains.begin(), mains.end(),
                                          [p](const Playlist* m) {
                                              return sharedFootage(*p, *m) >= 0.5 * p->title.footage &&
