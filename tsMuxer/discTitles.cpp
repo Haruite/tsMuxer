@@ -114,6 +114,37 @@ double sharedFootage(const Playlist& a, const Playlist& b)
     return shared / 45000.0;
 }
 
+// Two editions can present the same episode twice in succession. Extra chapter
+// marks from an exact replay should not outrank a complete single pass.
+bool singlePassOf(const Playlist& program, const Playlist& replay)
+{
+    if (program.title.footage != replay.title.footage || program.items.size() >= replay.items.size() ||
+        program.title.angles != 1 || replay.title.angles != 1 || !program.title.hasAudio ||
+        program.streams != replay.streams || std::abs(program.title.seconds - program.title.footage) > 0.5 / 45000)
+        return false;
+    const auto chapters = [](const Playlist& p) {
+        std::vector<std::vector<uint32_t>> marks(p.items.size());
+        for (const auto& [index, time] : p.marks)
+            marks[index].push_back(time);
+        return marks;
+    };
+    const auto original = chapters(program);
+    const auto repeated = chapters(replay);
+    size_t index = 0;
+    for (size_t i = 0; i < replay.items.size(); ++i)
+    {
+        const auto& item = replay.items[i];
+        if (i && item == replay.items[i - 1] && item.out - item.in >= 600 * 45000 && repeated[i].size() >= 3 &&
+            repeated[i] == repeated[i - 1] && replay.itemAudio[i] == replay.itemAudio[i - 1])
+            continue;
+        if (index >= program.items.size() || !(item == program.items[index]) ||
+            replay.itemAudio[i] != program.itemAudio[index] || repeated[i] != original[index])
+            return false;
+        ++index;
+    }
+    return index == program.items.size();
+}
+
 // Removing the inserts must give back every source interval in order, at the exact cut points.
 // The interrupted presentation selects only an alternate audio PID on the shared pictures.
 bool interruptedProgram(const Playlist& extended, const Playlist& program)
@@ -745,6 +776,13 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
             preferMotion = true;
             std::rotate(titles.begin(), first, first + 1);
         }
+    }
+    if (titles.size() > 1 && titles.front()->title.seconds - titles.front()->title.footage >= 600 - 0.5 / 45000)
+    {
+        const auto first = std::find_if(titles.begin() + 1, titles.end(),
+                                        [&](const Playlist* p) { return singlePassOf(*p, *titles.front()); });
+        if (first != titles.end())
+            std::rotate(titles.begin(), first, first + 1);
     }
     if (titles.size() > 1 && !titles.front()->surround && titles.front()->items.size() >= 10)
     {
